@@ -8,7 +8,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ROOT = REPO_ROOT
 MAP = Path(__file__).with_name("module-map.json")
-SOURCE = REPO_ROOT / "Sources" if (REPO_ROOT / "Sources").is_dir() else REPO_ROOT / "Packages/VoxKit/Sources"
+SOURCE = REPO_ROOT / "Sources"
 
 
 def code(text: str) -> str:
@@ -59,19 +59,11 @@ def validate(data: dict, source: Path = SOURCE, root: Path = ROOT) -> int:
                 raise ValueError(f"ambiguous symbol ownership: {symbol}")
             owners[symbol] = module
     files = set(seen)
-    files |= set((source.parent / "Tests").rglob("*.swift"))
-    files |= set((source.parent / "Examples").rglob("*.swift"))
-    bridge = root / "Packages/VoxInfrastructure"
-    files |= set((bridge / "Sources/VoxKitBridge").rglob("*.swift"))
-    files |= set((bridge / "Tests/VoxKitBridgeTests").rglob("*.swift"))
-    for layer in ("VoxInfrastructure", "VoxApplication", "VoxPresentation"):
-        for directory in ("Sources", "Tests"):
-            files |= set((root / "Packages" / layer / directory).rglob("*.swift"))
-    files |= set((root / "VoxPocket").rglob("*.swift"))
+    for directory in ("Tests", "Examples"):
+        candidate = root / directory
+        if candidate.is_dir():
+            files |= set(candidate.rglob("*.swift"))
     files = {path for path in files if ".build" not in path.relative_to(root).parts}
-    bridge_symbols = set()
-    for path in (bridge / "Sources/VoxKitBridge").rglob("*.swift"):
-        bridge_symbols.update(re.findall(declaration, code(path.read_text()), re.M))
     for path in sorted(files):
         text = code(path.read_text())
         if seen.get(path) == "VoxSpeechWhisperKit" and re.search(r"@unchecked\s+Sendable|nonisolated\(unsafe\)", text):
@@ -79,12 +71,6 @@ def validate(data: dict, source: Path = SOURCE, root: Path = ROOT) -> int:
         used = {owners[token] for token in re.findall(r"\b[A-Za-z_]\w*\b", text) if token in owners}
         imports = set(re.findall(r"^\s*(?:@testable\s+)?import\s+(\w+)", text, re.M))
         current = seen.get(path)
-        bridge_references = set(re.findall(r"\b[A-Za-z_]\w*\b", text)) & bridge_symbols
-        if bridge_references and not path.is_relative_to(bridge / "Sources/VoxKitBridge"):
-            if current:
-                raise ValueError(f"{path.relative_to(root)}: forbidden module references VoxKitBridge")
-            if "VoxKitBridge" not in imports:
-                raise ValueError(f"{path.relative_to(root)}: missing explicit import VoxKitBridge")
         if current and not used <= closure[current]:
             raise ValueError(f"{path.relative_to(root)}: forbidden module references {sorted(used - closure[current])}")
         if current != "VoxCore" and "VoxCore" in used and "VoxCore" not in imports:

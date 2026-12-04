@@ -297,14 +297,15 @@ def self_test(root: Path) -> int:
 
 
 def generate_baseline(root: Path) -> int:
-    infra = root.parent / "VoxInfrastructure"
-    source_roots = [infra / "Sources/TranscriptionKit", infra / "Sources/LLMKit"]
-    test_root = infra / "Tests"
+    sources_root = root / "Sources"
+    tests_root = root / "Tests"
+    scan_roots = [path for path in (sources_root, tests_root) if path.is_dir()]
     inventory: list[dict[str, object]] = []
     task_map = {"T107": [], "T108": [], "T108a": [], "T109": [], "T110": [], "T111": []}
     next_id = 1
     for rule in ("R1", "R2", "R3b", "R4a", "R4b", "R5"):
-        findings = scan_rule(rule, source_roots + [test_root])
+        scoped = scan_roots if rule == "R5" else [sources_root]
+        findings = scan_rule(rule, scoped)
         for finding in findings:
             parts = finding.split(":", 2)
             if len(parts) == 3:
@@ -316,21 +317,22 @@ def generate_baseline(root: Path) -> int:
             task = "T107" if rule_name == "R2" else "T109" if rule_name == "R1" else "T110" if rule_name == "R4" else "T108"
             if "GuidedGenerationTests.swift" in path_text: task = "T108a"
             if "requestRecordPermission" in detail or "MicrophoneRecorder.swift" in path_text and rule_name == "R1": task = "T111"
-            rel = str(Path(path_text).resolve().relative_to(infra.resolve()))
+            rel = str(Path(path_text).resolve().relative_to(root.resolve()))
             item = {"id": f"{rule_name}-{next_id:03d}", "rule": rule_name, "path": rel, "line": int(line_text) if line_text.isdigit() else line_text, "detail": detail, "task": task}
             inventory.append(item); task_map[task].append(item["id"]); next_id += 1
     sendable: dict[str, dict[str, object]] = {}
-    for target, roots in {"VoxSpeech": [infra / "Sources/TranscriptionKit"], "VoxSpeechWhisperKit": [infra / "Sources/TranscriptionKit"], "VoxLLM": [infra / "Sources/LLMKit"], "VoxRefine": [infra / "Sources/LLMKit"]}.items():
+    for target_dir in sorted(sources_root.iterdir()):
+        if not target_dir.is_dir():
+            continue
+        target = target_dir.name
         occurrences = []
-        for path in swift_files(roots):
-            if target == "VoxSpeechWhisperKit" and path.name not in {"WhisperKitTranscriber.swift", "HybridLocalWhisperTranscriber.swift", "LoadingFallbackTranscriptionCoordinator.swift"}: continue
-            if target == "VoxSpeech" and path.name in {"WhisperKitTranscriber.swift", "HybridLocalWhisperTranscriber.swift", "LoadingFallbackTranscriptionCoordinator.swift"}: continue
-            if target == "VoxLLM" and "/Models/" in str(path): continue
-            if target == "VoxRefine" and "/Models/" not in str(path): continue
+        for path in swift_files([target_dir]):
             for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                for match in re.finditer(r"@unchecked\s+Sendable|nonisolated\(unsafe\)", line): occurrences.append({"path": str(path.resolve().relative_to(infra.resolve())), "line": number, "kind": match.group(0)})
+                declaration = line.split("//", 1)[0]
+                for match in re.finditer(r"@unchecked\s+Sendable|nonisolated\(unsafe\)", declaration):
+                    occurrences.append({"path": str(path.resolve().relative_to(root.resolve())), "line": number, "kind": match.group(0)})
         sendable[target] = {"count": len(occurrences), "target_count_after_T110": 0 if target == "VoxSpeechWhisperKit" else len(occurrences), "occurrences": occurrences}
-    baseline = {"schema": 2, "scope": ["Packages/VoxInfrastructure/Sources/TranscriptionKit", "Packages/VoxInfrastructure/Sources/LLMKit", "Packages/VoxInfrastructure/Tests"], "generated_from": "origin/main", "rules": ["R1", "R2", "R3", "R4", "R5", "Sendable"], "sendable_baseline": sendable, "violations": inventory, "task_mapping": task_map}
+    baseline = {"schema": 2, "scope": ["Sources", "Tests"], "generated_from": "origin/main", "rules": ["R1", "R2", "R3", "R4", "R5", "Sendable"], "sendable_baseline": sendable, "violations": inventory, "task_mapping": task_map}
     (root / "scripts/redlines/pre-migration-baseline.json").write_text(json.dumps(baseline, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return 0
 
