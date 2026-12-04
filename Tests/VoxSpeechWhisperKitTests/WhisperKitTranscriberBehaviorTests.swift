@@ -87,6 +87,81 @@ final class WhisperKitTranscriberBehaviorTests: XCTestCase {
         await assertEventually { liveTexts.withLock { $0.last } == "这个模型不错" }
         XCTAssertEqual(liveTexts.withLock { $0.last }, "这个模型不错")
     }
+
+    func testLivePartialAcceptsLocalConvergenceCorrectionToShorterText() async throws {
+        let engine = ScriptedLocalWhisperEngine()
+        let sut = AsyncTestCoordinator.wrap(WhisperKitTranscriber(
+            config: LocalWhisperKitConfig(preloadOnStart: false),
+            logger: NoopVoxLogger(),
+            recorder: MicrophoneRecorder(logger: NoopVoxLogger(), storageLocations: testStorageLocations),
+            telemetry: NoopVoxTelemetry(),
+            permissionRequester: { true },
+            hasPermissionProvider: { true },
+            engineFactory: { _, _ in engine },
+            autoPreload: false
+        ))
+
+        let liveTexts = Mutex<[String]>([])
+        let finalTexts = Mutex<[String]>([])
+        let partialSub = sut.observePartials({ result in liveTexts.withLock { $0.append(result.text) } })
+        let finalSub = sut.observeFinals({ result in finalTexts.withLock { $0.append(result.text) } })
+        defer {
+            partialSub.cancel()
+            finalSub.cancel()
+        }
+
+        try await sut.start(language: Locale(identifier: "zh-Hans"))
+        await engine.emitPartial("今天今天天气真好")
+        await assertEventually { liveTexts.withLock { $0.last } == "今天今天天气真好" }
+
+        await engine.emitPartial("今天天气真好")
+        await assertEventually { liveTexts.withLock { $0.last } == "今天天气真好" }
+
+        await engine.emitPartial("我们今天今天下午开会讨论一下方案")
+        await assertEventually { liveTexts.withLock { $0.last } == "我们今天今天下午开会讨论一下方案" }
+
+        await engine.emitPartial("我们今天下午开会讨论一下方案")
+        await assertEventually { liveTexts.withLock { $0.last } == "我们今天下午开会讨论一下方案" }
+
+        await sut.stop()
+        await assertEventually { finalTexts.withLock { $0.last } == "我们今天下午开会讨论一下方案" }
+        XCTAssertEqual(finalTexts.withLock { $0.last }, "我们今天下午开会讨论一下方案")
+    }
+
+    func testLivePartialRejectsCliffTruncationOnLongHypothesis() async throws {
+        let engine = ScriptedLocalWhisperEngine()
+        let sut = AsyncTestCoordinator.wrap(WhisperKitTranscriber(
+            config: LocalWhisperKitConfig(preloadOnStart: false),
+            logger: NoopVoxLogger(),
+            recorder: MicrophoneRecorder(logger: NoopVoxLogger(), storageLocations: testStorageLocations),
+            telemetry: NoopVoxTelemetry(),
+            permissionRequester: { true },
+            hasPermissionProvider: { true },
+            engineFactory: { _, _ in engine },
+            autoPreload: false
+        ))
+
+        let liveTexts = Mutex<[String]>([])
+        let finalTexts = Mutex<[String]>([])
+        let partialSub = sut.observePartials({ result in liveTexts.withLock { $0.append(result.text) } })
+        let finalSub = sut.observeFinals({ result in finalTexts.withLock { $0.append(result.text) } })
+        defer {
+            partialSub.cancel()
+            finalSub.cancel()
+        }
+
+        try await sut.start(language: Locale(identifier: "zh-Hans"))
+        // 12 chars (>= 12 threshold): 6 chars is >= 12 / 2 (accepted), 5 chars is < 12 / 2 (rejected)
+        await engine.emitPartial("一二三四五六七八九十甲乙")
+        await assertEventually { liveTexts.withLock { $0.last } == "一二三四五六七八九十甲乙" }
+
+        await engine.emitPartial("一二三四五")
+        await sut.stop()
+
+        await assertEventually { finalTexts.withLock { $0.last } == "一二三四五六七八九十甲乙" }
+        XCTAssertEqual(finalTexts.withLock { $0.last }, "一二三四五六七八九十甲乙")
+        XCTAssertFalse(liveTexts.withLock { $0.contains("一二三四五") })
+    }
 }
 
 private final class FakeLocalWhisperEngine: LocalWhisperEngine {

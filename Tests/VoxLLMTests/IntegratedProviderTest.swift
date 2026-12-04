@@ -1,3 +1,5 @@
+import Foundation
+import Synchronization
 import VoxCore
 import VoxRefine
 import XCTest
@@ -121,5 +123,133 @@ final class IntegratedProviderTest: XCTestCase {
             print("✗ 失败: \(error)\n")
             throw error
         }
+    }
+
+    func testCancelCancelsActiveStreamingTaskAndClearsHandle() async throws {
+        let started = expectation(description: "streaming task started")
+        let underlyingCancelled = expectation(description: "underlying stream cancelled")
+
+        let provider = AppleIntelligenceProvider(
+            logger: NoopVoxLogger(),
+            availabilityOverride: { true },
+            streamResponseGenerator: { _ in
+                let (stream, continuation) = AsyncThrowingStream<String, Error>.makeStream(bufferingPolicy: .unbounded)
+                continuation.onTermination = { termination in
+                    if case .cancelled = termination {
+                        underlyingCancelled.fulfill()
+                    }
+                }
+                started.fulfill()
+                continuation.yield("partial-1")
+                return stream
+            }
+        )
+
+        let stream = try await provider.completeStreaming(prompt: "cancel me")
+        await fulfillment(of: [started], timeout: 2.0)
+        XCTAssertTrue(provider.hasActiveStreamingTask)
+
+        var iterator = stream.makeAsyncIterator()
+        let firstChunk = try await iterator.next()
+        XCTAssertEqual(firstChunk, "partial-1")
+
+        provider.cancel()
+        XCTAssertFalse(provider.hasActiveStreamingTask)
+        await fulfillment(of: [underlyingCancelled], timeout: 2.0)
+
+        do {
+            _ = try await iterator.next()
+            XCTFail("Expected CancellationError after provider.cancel()")
+        } catch is CancellationError {
+            XCTAssertFalse(provider.hasActiveStreamingTask)
+        }
+    }
+
+    func testConsumerOnTerminationCancelsStreamingTaskAndClearsHandle() async throws {
+        let firstYielded = expectation(description: "first chunk yielded")
+        let underlyingCancelled = expectation(description: "underlying stream cancelled on consumer termination")
+
+        let provider = AppleIntelligenceProvider(
+            logger: NoopVoxLogger(),
+            availabilityOverride: { true },
+            streamResponseGenerator: { _ in
+                let (stream, continuation) = AsyncThrowingStream<String, Error>.makeStream(bufferingPolicy: .unbounded)
+                continuation.onTermination = { termination in
+                    if case .cancelled = termination {
+                        underlyingCancelled.fulfill()
+                    }
+                }
+                continuation.yield("chunk-1")
+                firstYielded.fulfill()
+                return stream
+            }
+        )
+
+        do {
+            let stream = try await provider.completeStreaming(prompt: "early break")
+            await fulfillment(of: [firstYielded], timeout: 2.0)
+            XCTAssertTrue(provider.hasActiveStreamingTask)
+
+            for try await chunk in stream {
+                XCTAssertEqual(chunk, "chunk-1")
+                break
+            }
+        }
+
+        await fulfillment(of: [underlyingCancelled], timeout: 2.0)
+        for _ in 0..<50 where provider.hasActiveStreamingTask {
+            await Task.yield()
+        }
+        XCTAssertFalse(provider.hasActiveStreamingTask)
+    }
+
+    func testStartingNewStreamCancelsPreviousActiveStreamAndCleansUpOnFinish() async throws {
+        let firstStarted = expectation(description: "first stream started")
+        let firstCancelled = expectation(description: "first stream cancelled by replacement")
+        let callIndex = Mutex(0)
+
+        let provider = AppleIntelligenceProvider(
+            logger: NoopVoxLogger(),
+            availabilityOverride: { true },
+            streamResponseGenerator: { prompt in
+                let currentCall = callIndex.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                let (stream, continuation) = AsyncThrowingStream<String, Error>.makeStream(bufferingPolicy: .unbounded)
+                if currentCall == 1 {
+                    continuation.onTermination = { termination in
+                        if case .cancelled = termination {
+                            firstCancelled.fulfill()
+                        }
+                    }
+                    continuation.yield("first:\(prompt)")
+                    firstStarted.fulfill()
+                } else {
+                    continuation.yield("second:\(prompt)")
+                    continuation.finish()
+                }
+                return stream
+            }
+        )
+
+        let firstStream = try await provider.completeStreaming(prompt: "one")
+        await fulfillment(of: [firstStarted], timeout: 2.0)
+        XCTAssertTrue(provider.hasActiveStreamingTask)
+
+        let secondStream = try await provider.completeStreaming(prompt: "two")
+        await fulfillment(of: [firstCancelled], timeout: 2.0)
+
+        var secondChunks: [String] = []
+        for try await chunk in secondStream {
+            secondChunks.append(chunk)
+        }
+        XCTAssertEqual(secondChunks, ["second:two"])
+
+        for _ in 0..<50 where provider.hasActiveStreamingTask {
+            await Task.yield()
+        }
+        XCTAssertFalse(provider.hasActiveStreamingTask)
+        _ = firstStream
     }
 }

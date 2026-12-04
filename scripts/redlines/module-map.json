@@ -119,6 +119,5 @@
       "files": ["VoxWorkflowWhisperKit/WhisperKitPresets.swift"]
     }
   },
-  "combine_target": "VoxKitBridge",
   "phase": 3
 }

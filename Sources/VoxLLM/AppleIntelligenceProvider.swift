@@ -1,5 +1,6 @@
 import Foundation
 import FoundationModels
+import Synchronization
 import VoxCore
 import VoxRefine
 
@@ -87,6 +88,15 @@ public actor AppleIntelligenceProvider: LLMProvider {
     public nonisolated let config: LLMProviderConfig
     private let logger: any VoxLogger
 
+    private struct ActiveStreamingEntry: Sendable {
+        let id: UUID
+        let task: Task<Void, Never>
+    }
+
+    private let activeStreamingTask = Mutex<ActiveStreamingEntry?>(nil)
+    private let availabilityOverride: (@Sendable () -> Bool)?
+    private let streamResponseGenerator: (@Sendable (String) -> AsyncThrowingStream<String, Error>)?
+
     public init(
         config: LLMProviderConfig = LLMProviderConfig(
             providerType: .appleIntelligence,
@@ -96,11 +106,44 @@ public actor AppleIntelligenceProvider: LLMProvider {
     ) {
         self.config = config
         self.logger = logger ?? NoopVoxLogger()
+        self.availabilityOverride = nil
+        self.streamResponseGenerator = nil
+    }
+
+    package init(
+        config: LLMProviderConfig = LLMProviderConfig(
+            providerType: .appleIntelligence,
+            modelIdentifier: "apple-intelligence"
+        ),
+        logger: (any VoxLogger)? = nil,
+        availabilityOverride: (@Sendable () -> Bool)? = nil,
+        streamResponseGenerator: (@Sendable (String) -> AsyncThrowingStream<String, Error>)? = nil
+    ) {
+        self.config = config
+        self.logger = logger ?? NoopVoxLogger()
+        self.availabilityOverride = availabilityOverride
+        self.streamResponseGenerator = streamResponseGenerator
+    }
+
+    package nonisolated var hasActiveStreamingTask: Bool {
+        activeStreamingTask.withLock { $0 != nil }
+    }
+
+    deinit {
+        let task = activeStreamingTask.withLock { current -> Task<Void, Never>? in
+            let existing = current?.task
+            current = nil
+            return existing
+        }
+        task?.cancel()
     }
 
     // MARK: - LLMProvider
 
     public nonisolated var isAvailable: Bool {
+        if let availabilityOverride {
+            return availabilityOverride()
+        }
         switch SystemLanguageModel.default.availability {
         case .available:
             return true
@@ -475,7 +518,31 @@ public actor AppleIntelligenceProvider: LLMProvider {
     }
 
     public nonisolated func cancel() {
-        // No-op: task cancellation removed
+        let task = activeStreamingTask.withLock { current -> Task<Void, Never>? in
+            let existing = current?.task
+            current = nil
+            return existing
+        }
+        task?.cancel()
+    }
+
+    private nonisolated func clearStreamingTask(id: UUID) {
+        _ = activeStreamingTask.withLock { current -> Task<Void, Never>? in
+            guard current?.id == id else { return nil }
+            let existing = current?.task
+            current = nil
+            return existing
+        }
+    }
+
+    private nonisolated func cancelStreamingTask(id: UUID, fallback: Task<Void, Never>) {
+        let tracked = activeStreamingTask.withLock { current -> Task<Void, Never>? in
+            guard current?.id == id else { return nil }
+            let existing = current?.task
+            current = nil
+            return existing
+        }
+        (tracked ?? fallback).cancel()
     }
 
     // MARK: - Streaming Methods
@@ -486,27 +553,77 @@ public actor AppleIntelligenceProvider: LLMProvider {
             throw VoxKitError.llmProviderNotConfigured
         }
 
-        // 使用英文指令以确保兼容性
-        let session = LanguageModelSession(
-            model: .default,
-            tools: [],
-            instructions: "Based on the user's voice text, provide the actual needed text. Output only the processed text without any explanation."
-        )
+        let (stream, continuation) = AsyncThrowingStream<String, Error>.makeStream(bufferingPolicy: .unbounded)
+        let taskID = UUID()
+        let streamGenerator = streamResponseGenerator
 
-        return AsyncThrowingStream { continuation in
-            Task {
+        let (previousTask, createdTask) = activeStreamingTask.withLock { current -> (Task<Void, Never>?, Task<Void, Never>) in
+            let previous = current?.task
+            let task = Task { [weak self] in
+                defer {
+                    self?.clearStreamingTask(id: taskID)
+                }
                 do {
-                    let stream = session.streamResponse(to: prompt, options: .init())
-                    // response.content 是累积的完整文本，直接返回完整内容
-                    for try await response in stream {
-                        continuation.yield(response.content)
+                    guard !Task.isCancelled else {
+                        throw CancellationError()
+                    }
+                    if let streamGenerator {
+                        let source = streamGenerator(prompt)
+                        for try await chunk in source {
+                            guard !Task.isCancelled else {
+                                throw CancellationError()
+                            }
+                            continuation.yield(chunk)
+                        }
+                    } else {
+                        // 使用英文指令以确保兼容性
+                        let session = LanguageModelSession(
+                            model: .default,
+                            tools: [],
+                            instructions: "Based on the user's voice text, provide the actual needed text. Output only the processed text without any explanation."
+                        )
+                        let responses = session.streamResponse(to: prompt, options: .init())
+                        // response.content 是累积的完整文本，直接返回完整内容
+                        for try await response in responses {
+                            guard !Task.isCancelled else {
+                                throw CancellationError()
+                            }
+                            continuation.yield(response.content)
+                        }
+                    }
+                    guard !Task.isCancelled else {
+                        throw CancellationError()
                     }
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
                 }
             }
+            current = ActiveStreamingEntry(id: taskID, task: task)
+            return (previous, task)
         }
+        previousTask?.cancel()
+
+        continuation.onTermination = { [weak self] termination in
+            switch termination {
+            case .cancelled:
+                if let self {
+                    self.cancelStreamingTask(id: taskID, fallback: createdTask)
+                } else {
+                    createdTask.cancel()
+                }
+            case .finished:
+                self?.clearStreamingTask(id: taskID)
+            @unknown default:
+                if let self {
+                    self.cancelStreamingTask(id: taskID, fallback: createdTask)
+                } else {
+                    createdTask.cancel()
+                }
+            }
+        }
+
+        return stream
     }
 
     /// 流式优化（先执行 intent/tone 分析，再构建增强 prompt）

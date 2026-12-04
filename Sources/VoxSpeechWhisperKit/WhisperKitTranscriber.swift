@@ -149,8 +149,8 @@ public final class WhisperKitTranscriber: Sendable {
             let current = latest.trimmingCharacters(in: .whitespacesAndNewlines)
             guard sanitized != current else { return nil }
 
-            // 只接受更长或等长但不同的文本，防止 Whisper 回退到更短的 hypothesis 覆盖已有内容
-            if sanitized.count < current.count {
+            // 允许局部收敛纠错变短（如去除重复口误词），仅拦截长句断崖式异常截断回退
+            if current.count >= 12 && sanitized.count < current.count / 2 {
                 return nil
             }
 
