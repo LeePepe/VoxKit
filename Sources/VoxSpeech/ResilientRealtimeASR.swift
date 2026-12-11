@@ -274,6 +274,7 @@ public extension HedgedRealtimeASRRunner {
             if recordAudio, rotation == nil { _ = replay.append(pcm) }
             try await attempt.send(pcm)
         }
+        await Task.yield()
         let result = try await attempt.finish()
         await health.recordSuccess(for: provider)
         return .init(provider: provider, text: result)
