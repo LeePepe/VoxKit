@@ -97,8 +97,19 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
         try FileManager.default.moveItem(at: model, to: activation.appendingPathComponent(modelFileName))
         try FileManager.default.moveItem(at: tokens, to: activation.appendingPathComponent(tokensFileName))
         let active = directory.appendingPathComponent("active")
-        if fileExists(at: active) { try FileManager.default.removeItem(at: active) }
-        try FileManager.default.moveItem(at: activation, to: active)
+        if fileExists(at: active) {
+            let backup = directory.appendingPathComponent(".sensevoice-active-backup-\(UUID().uuidString)")
+            try FileManager.default.moveItem(at: active, to: backup)
+            do {
+                try FileManager.default.moveItem(at: activation, to: active)
+                try? FileManager.default.removeItem(at: backup)
+            } catch {
+                try? FileManager.default.moveItem(at: backup, to: active)
+                throw error
+            }
+        } else {
+            try FileManager.default.moveItem(at: activation, to: active)
+        }
     }
 
     public func sha256(of url: URL) throws -> String {

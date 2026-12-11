@@ -48,6 +48,8 @@ final class SenseVoiceTests: XCTestCase {
     func testInputRequiresMono16k() {
         XCTAssertThrowsError(try SenseVoicePCM16(samples: [0], sampleRate: 8_000))
         XCTAssertThrowsError(try SenseVoicePCM16(samples: [0], sampleRate: 16_000, channelCount: 2))
+        let converted = try? LinearSenseVoiceAudioConverter().convert(monoSamples: [0, 1, 0], sampleRate: 48_000)
+        XCTAssertEqual(converted?.count, 1)
     }
 
     func testLocalFailureFallsBackToAppleAfterLivePreviewAndKeepsQuickRelease() async throws {
