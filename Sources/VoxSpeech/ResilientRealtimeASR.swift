@@ -124,9 +124,8 @@ public actor RotatingRealtimeSession {
     }
 
     public func send(_ pcm: Data) async throws {
-        let sequence = append(pcm)
+        _ = append(pcm)
         try await active?.send(pcm)
-        replay.confirm(upTo: sequence)
         lastAudioAt = clock.now()
     }
 
