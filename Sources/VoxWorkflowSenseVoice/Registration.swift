@@ -21,6 +21,18 @@ public extension Preset {
     )
 }
 
+public struct SenseVoiceWorkflowConfiguration: Sendable {
+    public let sourceFactory: any SpeechSessionFactory
+
+    public init(sourceFactory: any SpeechSessionFactory) {
+        self.sourceFactory = sourceFactory
+    }
+
+    public func speechFactories() -> [NodeKindID: any SpeechSessionFactory] {
+        [.speechSenseVoiceLocal: sourceFactory]
+    }
+}
+
 public enum WorkflowSenseVoice {
     @discardableResult
     public static func registerNodes(in registry: NodeRegistry) -> VoxLabel {

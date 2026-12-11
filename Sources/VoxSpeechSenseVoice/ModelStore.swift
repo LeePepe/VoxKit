@@ -65,6 +65,7 @@ public protocol SenseVoiceFileSystem: Sendable {
     func createDirectory(at url: URL) throws
     func removeItem(at url: URL) throws
     func replaceItem(at destination: URL, with source: URL) throws
+    func atomicallyActivate(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws
     func sha256(of url: URL) throws -> String
 }
 
@@ -88,6 +89,16 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
         } else {
             try FileManager.default.moveItem(at: source, to: destination)
         }
+    }
+
+    public func atomicallyActivate(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws {
+        let activation = directory.appendingPathComponent(".sensevoice-activation-\(UUID().uuidString)")
+        try createDirectory(at: activation)
+        try FileManager.default.moveItem(at: model, to: activation.appendingPathComponent(modelFileName))
+        try FileManager.default.moveItem(at: tokens, to: activation.appendingPathComponent(tokensFileName))
+        let active = directory.appendingPathComponent("active")
+        if fileExists(at: active) { try FileManager.default.removeItem(at: active) }
+        try FileManager.default.moveItem(at: activation, to: active)
     }
 
     public func sha256(of url: URL) throws -> String {
@@ -153,20 +164,24 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, @unchecked 
             setState(.ready)
             return installed
         }
-        if let task = state.withLock({ $0.task }) { return try await task.value }
-
-        let task = Task { [self] in try await install() }
-        state.withLock { $0.task = task }
-        defer { state.withLock { $0.task = nil } }
+        let (task, owner) = state.withLock { state -> (Task<SenseVoiceModelPaths, Error>, Bool) in
+            if let task = state.task { return (task, false) }
+            let task = Task { [self] in try await install() }
+            state.task = task
+            return (task, true)
+        }
+        defer {
+            if owner { state.withLock { $0.task = nil } }
+        }
         do {
             let result = try await task.value
-            setState(.ready)
+            if owner { setState(.ready) }
             return result
         } catch is CancellationError {
-            setState(.idle)
+            if owner { setState(.idle) }
             throw CancellationError()
         } catch {
-            setState(.failed("model_preparation"))
+            if owner { setState(.failed("model_preparation")) }
             throw error
         }
     }
@@ -176,50 +191,50 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, @unchecked 
     }
 
     private var paths: SenseVoiceModelPaths {
-        SenseVoiceModelPaths(
-            modelURL: cacheDirectory.appendingPathComponent(manifest.modelFileName),
-            tokensURL: cacheDirectory.appendingPathComponent(manifest.tokensFileName)
+        let active = cacheDirectory.appendingPathComponent("active", isDirectory: true)
+        return SenseVoiceModelPaths(
+            modelURL: active.appendingPathComponent(manifest.modelFileName),
+            tokensURL: active.appendingPathComponent(manifest.tokensFileName)
         )
     }
 
     private func install() async throws -> SenseVoiceModelPaths {
         try Task.checkCancellation()
         try fileSystem.createDirectory(at: cacheDirectory)
-        let model = paths.modelURL
-        let tokens = paths.tokensURL
-        let modelPart = model.appendingPathExtension("part")
-        let tokensPart = tokens.appendingPathExtension("part")
-        try? fileSystem.removeItem(at: modelPart)
-        try? fileSystem.removeItem(at: tokensPart)
+        let model = cacheDirectory.appendingPathComponent(".sensevoice-model.part")
+        let tokens = cacheDirectory.appendingPathComponent(".sensevoice-tokens.part")
+        try? fileSystem.removeItem(at: model)
+        try? fileSystem.removeItem(at: tokens)
 
         setState(.downloading(progress: 0))
-        try await downloader.download(from: manifest.modelURL, to: modelPart) { [weak self] completed, total in
+        try await downloader.download(from: manifest.modelURL, to: model) { [weak self] completed, total in
             guard let self else { return }
             let fraction = total > 0 ? Double(completed) / Double(total) : 0
             self.setState(.downloading(progress: min(0.5, max(0, fraction * 0.5))))
         }
         try Task.checkCancellation()
-        guard try fileSystem.sha256(of: modelPart) == manifest.modelSHA256 else {
-            try? fileSystem.removeItem(at: modelPart)
+        guard try fileSystem.sha256(of: model) == manifest.modelSHA256 else {
+            try? fileSystem.removeItem(at: model)
             throw SenseVoiceModelStoreError.invalidChecksum(file: .model)
         }
 
-        try await downloader.download(from: manifest.tokensURL, to: tokensPart) { [weak self] completed, total in
+        try await downloader.download(from: manifest.tokensURL, to: tokens) { [weak self] completed, total in
             guard let self else { return }
             let fraction = total > 0 ? Double(completed) / Double(total) : 0
             self.setState(.downloading(progress: 0.5 + min(0.5, max(0, fraction * 0.5))))
         }
         try Task.checkCancellation()
-        guard try fileSystem.sha256(of: tokensPart) == manifest.tokensSHA256 else {
-            try? fileSystem.removeItem(at: modelPart)
-            try? fileSystem.removeItem(at: tokensPart)
+        guard try fileSystem.sha256(of: tokens) == manifest.tokensSHA256 else {
+            try? fileSystem.removeItem(at: model)
+            try? fileSystem.removeItem(at: tokens)
             throw SenseVoiceModelStoreError.invalidChecksum(file: .tokens)
         }
 
         setState(.loading)
         try Task.checkCancellation()
-        try fileSystem.replaceItem(at: model, with: modelPart)
-        try fileSystem.replaceItem(at: tokens, with: tokensPart)
+        try fileSystem.atomicallyActivate(model: model, tokens: tokens, in: cacheDirectory,
+                                          modelFileName: manifest.modelFileName,
+                                          tokensFileName: manifest.tokensFileName)
         return paths
     }
 
