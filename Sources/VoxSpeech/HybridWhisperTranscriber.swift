@@ -217,7 +217,10 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
             self.sessionRelay.send(.partial(TranscriptionResult(text: text, type: .partial, confidence: nil,
                                                            timestamp: Date(), locale: language)))
         })
-        return (pipeline, { await pipeline.cancelQuickRecording() })
+        return (pipeline, { [realtimeSessionMaker] in
+            await realtimeSessionMaker.cancelRightRail()
+            await pipeline.cancelQuickRecording()
+        })
     }
 
     private func startAppleTask(request: SFSpeechAudioBufferRecognitionRequest,

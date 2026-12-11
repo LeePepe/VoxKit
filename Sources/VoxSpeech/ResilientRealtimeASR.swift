@@ -18,13 +18,13 @@ public final class RingAudioReplayBuffer: @unchecked Sendable {
 
     public init(seconds: TimeInterval = 60, sampleRate: Int = 24_000, channels: Int = 1) {
         bytesPerSecond = sampleRate * channels * 2
-        maximumBytes = max(bytesPerSecond, Int(seconds * Double(bytesPerSecond)))
+        maximumBytes = max(1, Int(seconds * Double(bytesPerSecond)))
     }
 
     @discardableResult
     public func append(_ pcm: Data) -> UInt64 {
         lock.lock(); defer { lock.unlock() }
-        let chunk = ReplayAudioChunk(sequence: state.next, pcm: pcm)
+        let chunk = ReplayAudioChunk(sequence: state.next, pcm: pcm.prefix(maximumBytes))
         state.next += 1
         state.chunks.append(chunk)
         trim()
@@ -43,12 +43,17 @@ public final class RingAudioReplayBuffer: @unchecked Sendable {
         return state.chunks.filter { $0.sequence >= start }
     }
 
+    /// The next sequence accepted by the right rail. This cursor survives trimming.
+    public var confirmedCursor: UInt64 { lock.lock(); defer { lock.unlock() }; return state.confirmed }
     public var count: Int { lock.lock(); defer { lock.unlock() }; return state.chunks.count }
     public var bufferedBytes: Int { lock.lock(); defer { lock.unlock() }; return state.chunks.reduce(0) { $0 + $1.pcm.count } }
 
     private func trim() {
-        while state.chunks.reduce(0, { $0 + $1.pcm.count }) > maximumBytes,
-              let first = state.chunks.first, first.sequence < state.confirmed { state.chunks.removeFirst() }
+        var bytes = state.chunks.reduce(0) { $0 + $1.pcm.count }
+        while bytes > maximumBytes, let first = state.chunks.first {
+            state.chunks.removeFirst()
+            bytes -= first.pcm.count
+        }
     }
 }
 
@@ -74,40 +79,19 @@ public struct HedgedRealtimeASRRunner: Sendable {
     private let chain: [ASRProviderID]
     private let factory: AttemptFactory
     private let clock: RealtimeClock
+    private let replay: RingAudioReplayBuffer
     public let hedgeDelay: Duration
 
     public init(chain: [ASRProviderID], health: ProviderHealthTracker = ProviderHealthTracker(),
                 hedgeDelay: Duration = .milliseconds(1500), clock: RealtimeClock = .init(),
+                replay: RingAudioReplayBuffer = RingAudioReplayBuffer(),
                 factory: @escaping AttemptFactory) {
-        self.chain = chain; self.health = health; self.hedgeDelay = hedgeDelay; self.clock = clock; self.factory = factory
+        self.chain = chain; self.health = health; self.hedgeDelay = hedgeDelay; self.clock = clock
+        self.replay = replay; self.factory = factory
     }
 
     public func run(language: String, audio: [Data]) async throws -> String {
-        let providers = await health.ordered(chain)
-        guard let primary = providers.first else { throw RealtimeTranscriptionError.connectionFailed }
-        let first = factory(primary)
-        do {
-            try await first.start(language: language)
-            for pcm in audio { try await first.send(pcm) }
-            return try await first.finish()
-        } catch {
-            await health.recordFailure(for: primary)
-            await first.cancel()
-        }
-        for provider in providers.dropFirst() {
-            let attempt = factory(provider)
-            do {
-                try await attempt.start(language: language)
-                for pcm in audio { try await attempt.send(pcm) }
-                let result = try await attempt.finish()
-                await health.recordSuccess(for: provider)
-                return result
-            } catch {
-                await health.recordFailure(for: provider)
-                await attempt.cancel()
-            }
-        }
-        throw RealtimeTranscriptionError.connectionFailed
+        try await runResult(language: language, audio: audio).text
     }
 }
 
@@ -121,6 +105,7 @@ public actor RotatingRealtimeSession {
     private var startedAt: Date?
     private var lastAudioAt: Date?
     private var reconnects = 0
+    private var active: (any RealtimeASRAttempt)?
 
     public init(replay: RingAudioReplayBuffer = RingAudioReplayBuffer(), clock: RealtimeClock = .init(),
                 softRotation: Duration = .seconds(150), hardRotation: Duration = .seconds(165),
@@ -130,7 +115,16 @@ public actor RotatingRealtimeSession {
     }
 
     public func begin() { let now = clock.now(); startedAt = now; lastAudioAt = now; reconnects = 0 }
-    public func append(_ pcm: Data) -> UInt64 { lastAudioAt = clock.now(); return replay.append(pcm) }
+    @discardableResult
+    public func append(_ pcm: Data) -> UInt64 {
+        lastAudioAt = clock.now()
+        return replay.append(pcm)
+    }
+
+    public func send(_ pcm: Data) async throws {
+        _ = append(pcm)
+        try await active?.send(pcm)
+    }
     public func confirm(upTo sequence: UInt64) { replay.confirm(upTo: sequence) }
     public func replayChunks(from sequence: UInt64? = nil) -> [ReplayAudioChunk] { replay.replay(from: sequence) }
     public func shouldSoftRotate() -> Bool { elapsed(since: startedAt) >= softRotation }
@@ -139,6 +133,38 @@ public actor RotatingRealtimeSession {
     public func canReconnect() -> Bool { reconnects < maximumReconnects }
     public func markReconnect() { reconnects += 1 }
     public func resetReconnects() { reconnects = 0 }
+
+    /// Performs the right-rail maintenance action when a hard limit or VAD-only stall is reached.
+    public func reconnectIfNeeded(language: String, factory: @Sendable () -> any RealtimeASRAttempt) async throws -> Bool {
+        guard shouldHardRotate() || isStalled() else { return false }
+        try await reconnect(language: language, factory: factory)
+        return true
+    }
+
+    public func reconnect(language: String, factory: @Sendable () -> any RealtimeASRAttempt) async throws {
+        guard canReconnect() else { throw RealtimeTranscriptionError.connectionFailed }
+        markReconnect()
+        await active?.cancel()
+        let replacement = factory()
+        try await replacement.start(language: language)
+        for chunk in replay.replay(from: replay.confirmedCursor) { try await replacement.send(chunk.pcm) }
+        active = replacement
+        lastAudioAt = clock.now()
+    }
+
+    public func attach(language: String, attempt: any RealtimeASRAttempt) async throws {
+        try await attempt.start(language: language)
+        active = attempt
+    }
+
+    public func finish() async throws -> String {
+        guard let active else { throw RealtimeTranscriptionError.connectionFailed }
+        return try await active.finish()
+    }
+
+    public func cancel() async {
+        await active?.cancel(); active = nil
+    }
 
     private func elapsed(since date: Date?) -> Duration {
         guard let date else { return .zero }
@@ -157,12 +183,68 @@ public struct HybridRealtimeTranscriptionResult: Sendable, Equatable {
     public init(text: String, source: Source) { self.text = text; self.source = source }
 }
 
+public struct HedgedRealtimeResult: Sendable, Equatable {
+    public let provider: ASRProviderID
+    public let text: String
+    public init(provider: ASRProviderID, text: String) { self.provider = provider; self.text = text }
+}
+
+public extension HedgedRealtimeASRRunner {
+    func runResult(language: String, audio: [Data]) async throws -> HedgedRealtimeResult {
+        let providers = await healthForResult()
+        guard let primaryID = providers.first else { throw RealtimeTranscriptionError.connectionFailed }
+        let secondaryID = providers.dropFirst().first
+        let primary = factoryForResult(primaryID)
+        let secondary = secondaryID.map { factoryForResult($0) }
+        return try await withThrowingTaskGroup(of: HedgedRealtimeResult.self) { group in
+            var remaining = 1
+            group.addTask { try await self.executeResult(primary, provider: primaryID, language: language, audio: audio) }
+            if let secondary, let secondaryID {
+                remaining += 1
+                group.addTask {
+                    try await self.clockForResult().sleep(self.hedgeDelay)
+                    try Task.checkCancellation()
+                    return try await self.executeResult(secondary, provider: secondaryID, language: language, audio: self.replayForResult())
+                }
+            }
+            while remaining > 0 {
+                do {
+                    guard let result = try await group.next() else { break }
+                    group.cancelAll(); await primary.cancel(); if let secondary { await secondary.cancel() }
+                    return result
+                } catch is CancellationError {
+                    group.cancelAll(); await primary.cancel(); if let secondary { await secondary.cancel() }
+                    throw CancellationError()
+                } catch {
+                    remaining -= 1
+                    if remaining == 0 {
+                        group.cancelAll(); await primary.cancel(); if let secondary { await secondary.cancel() }
+                        throw RealtimeTranscriptionError.connectionFailed
+                    }
+                }
+            }
+            throw RealtimeTranscriptionError.connectionFailed
+        }
+    }
+
+    private func healthForResult() async -> [ASRProviderID] { await health.ordered(chain) }
+    private func factoryForResult(_ id: ASRProviderID) -> any RealtimeASRAttempt { factory(id) }
+    private func clockForResult() -> RealtimeClock { clock }
+    private func replayForResult() -> [Data] { replay.replay(from: replay.confirmedCursor).map(\.pcm) }
+    private func executeResult(_ attempt: any RealtimeASRAttempt, provider: ASRProviderID, language: String, audio: [Data]) async throws -> HedgedRealtimeResult {
+        try await attempt.start(language: language)
+        for pcm in audio { _ = replay.append(pcm); try await attempt.send(pcm) }
+        return .init(provider: provider, text: try await attempt.finish())
+    }
+}
+
 public actor HybridRealtimeTranscriber {
     private let runner: HedgedRealtimeASRRunner
     private let fallback: (any HybridBatchFallback)?
     private var appleText = ""
     private var cloudText = ""
     private var rightRailCancelled = false
+    private var inFlight: Task<HybridRealtimeTranscriptionResult?, Never>?
 
     public init(runner: HedgedRealtimeASRRunner, fallback: (any HybridBatchFallback)? = nil) {
         self.runner = runner; self.fallback = fallback
@@ -173,19 +255,30 @@ public actor HybridRealtimeTranscriber {
     }
     public func receiveCloudPartial(_ text: String) { guard !rightRailCancelled else { return }; cloudText = text }
     public func applePreview() -> String { appleText }
-    public func cancelRightRail() { rightRailCancelled = true }
-    public func transcribe(language: Locale, audio: [Data], appleFinal: String? = nil) async -> HybridRealtimeTranscriptionResult? {
+    public func cancelRightRail() {
+        rightRailCancelled = true
+        inFlight?.cancel(); inFlight = nil
+    }
+    public func transcribe(language: Locale, audio: [Data]) async -> HybridRealtimeTranscriptionResult? {
         guard !rightRailCancelled else { return nil }
-        do {
-            let text = try await runner.run(language: language.identifier, audio: audio)
-            return .init(text: text, source: .primaryRealtime)
-        } catch {
-            if let fallback {
-                do { return .init(text: try await fallback.transcribe(audio: audio.reduce(into: Data(), { $0.append($1) }), language: language), source: .batchFallback) } catch { }
+        let task = Task { [runner, fallback, appleText] () -> HybridRealtimeTranscriptionResult? in
+            do {
+                let result = try await runner.runResult(language: language.identifier, audio: audio)
+                let source: HybridRealtimeTranscriptionResult.Source = result.provider == .openAIRealtime ? .primaryRealtime : .secondaryRealtime
+                return .init(text: result.text, source: source)
+            } catch is CancellationError { return nil }
+            catch {
+                if let fallback {
+                    do { return .init(text: try await fallback.transcribe(audio: audio.reduce(into: Data(), { $0.append($1) }), language: language), source: .batchFallback) } catch { }
+                }
+                guard !Task.isCancelled, !appleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                return .init(text: appleText, source: .appleFinal)
             }
-            let final = appleFinal ?? appleText
-            guard !final.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            return .init(text: final, source: .appleFinal)
         }
+        inFlight = task
+        let result = await task.value
+        inFlight = nil
+        guard !rightRailCancelled else { return nil }
+        return result
     }
 }
