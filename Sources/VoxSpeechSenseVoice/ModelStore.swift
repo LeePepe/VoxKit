@@ -210,6 +210,10 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, @unchecked 
         try? fileSystem.removeItem(at: tokens)
 
         setState(.downloading(progress: 0))
+        defer {
+            try? fileSystem.removeItem(at: model)
+            try? fileSystem.removeItem(at: tokens)
+        }
         try await withTaskCancellationHandler {
             try await downloader.download(from: manifest.modelURL, to: model) { [weak self] completed, total in
             guard let self else { return }

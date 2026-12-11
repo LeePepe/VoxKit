@@ -21,7 +21,7 @@ final class SenseVoiceTests: XCTestCase {
 
     func testStoreVerifiesBothFilesBeforeReady() async throws {
         let fileSystem = TestFileSystem()
-        let downloader = TestDownloader()
+        let downloader = TestDownloader(fileSystem: fileSystem)
         let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: downloader, fileSystem: fileSystem)
         let paths = try await store.prepare()
         XCTAssertEqual(store.modelLoadingState, .ready)
@@ -87,8 +87,12 @@ private struct TestRuntime: SherpaOnnxSenseVoiceRuntime {
 
 private final class TestDownloader: SenseVoiceModelDownloading, @unchecked Sendable {
     private(set) var downloaded: [String] = []
+    private let fileSystem: TestFileSystem?
+    init(fileSystem: TestFileSystem? = nil) { self.fileSystem = fileSystem }
     func download(from source: URL, to destination: URL, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
-        downloaded.append(source.absoluteString.contains("model") ? "model" : "tokens")
+        let kind = source.absoluteString.contains("model") ? "model" : "tokens"
+        downloaded.append(kind)
+        fileSystem?.write(kind == "model" ? Data("model-bytes".utf8) : Data("tokens-bytes".utf8), to: destination)
         progress(1, 1)
     }
 }
@@ -104,6 +108,7 @@ private final class TestFileSystem: SenseVoiceFileSystem, @unchecked Sendable {
     func removeItem(at url: URL) throws { installed = false }
     func replaceItem(at destination: URL, with source: URL) throws { installed = true }
     func atomicallyActivate(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws { installed = true }
+    func write(_ data: Data, to url: URL) { }
     func sha256(of url: URL) throws -> String {
         url.lastPathComponent.contains("model") ? expectedModelHash : Self.tokensHash
     }
