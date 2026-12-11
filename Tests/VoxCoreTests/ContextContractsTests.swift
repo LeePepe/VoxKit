@@ -7,7 +7,8 @@ import Testing
     let hints = RecognitionHints(hotwords: entries, locale: Locale(identifier: "en-US"), maximumHotwords: 12)
     #expect(hints.hotwords.count == 12)
     #expect(hints.boundedHotwords(limit: 3).count == 3)
-    #expect(hints.providerWords(limit: 1) == ["word0", "alias0"])
+    #expect(hints.providerWords(limit: 1) == ["word0"])
+    #expect(hints.providerWords(limit: 3) == ["word0", "alias0", "word1"])
 
     let context = RefinementContext(
         matchedHotwords: [entries[0]], secondaryTranscript: "secondary",

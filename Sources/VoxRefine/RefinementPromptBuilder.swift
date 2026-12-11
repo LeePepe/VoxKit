@@ -33,7 +33,13 @@ public enum RefinementPromptBuilder {
         let explicitHotwords = request.context?.matchedHotwords ?? []
         let dictionaryEntries = request.context?.recognitionHints?.hotwords ?? []
         let fuzzyMatches = dictionaryEntries.isEmpty ? [] : DictionaryFuzzyMatcher(entries: dictionaryEntries).matches(for: request.text).map(\.entry)
-        let matchedHotwords = Array(Dictionary(uniqueKeysWithValues: (explicitHotwords + fuzzyMatches).map { ($0.phrase, $0) }).values)
+        var matchedHotwords: [HotwordEntry] = []
+        var seenHotwordKeys = Set<String>()
+        for entry in explicitHotwords + fuzzyMatches {
+            let key = DictionaryFuzzyMatcher.normalized(entry.phrase)
+            guard !key.isEmpty, seenHotwordKeys.insert(key).inserted else { continue }
+            matchedHotwords.append(entry)
+        }
         if !matchedHotwords.isEmpty { payload["matchedHotwords"] = matchedHotwords.map(\.phrase).sorted() }
         let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data()
         let json = String(data: data, encoding: .utf8) ?? "{\"text\":\"\"}"

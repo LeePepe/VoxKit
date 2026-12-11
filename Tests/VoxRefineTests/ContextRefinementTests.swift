@@ -19,7 +19,11 @@ final class ContextRefinementTests: XCTestCase {
         let validator = RefinementOutputValidator()
         XCTAssertEqual(validator.validated("{\"text\":\"fixed\"}", raw: "raw"), "fixed")
         XCTAssertEqual(validator.validated("not json", raw: "raw"), "raw")
-        let context = RefinementContext(matchedHotwords: [HotwordEntry("Swift")], secondaryTranscript: "left rail")
+        let context = RefinementContext(
+            matchedHotwords: [HotwordEntry("Swift"), HotwordEntry("swift")],
+            secondaryTranscript: "left rail",
+            recognitionHints: RecognitionHints(hotwords: [HotwordEntry("Swift")])
+        )
         let prompt = RefinementPromptBuilder.build(request: RefinementRequest(text: "swfit", context: context))
         XCTAssertTrue(prompt.contains("secondaryTranscript"))
         XCTAssertTrue(prompt.contains("\"matchedHotwords\":[\"Swift\"]"))

@@ -45,6 +45,21 @@ import VoxSpeech
     #expect(calls.values.contains { $0.contains("secondaryTranscript") && $0.contains("left rail") })
 }
 
+@Test func testFallbackChainExecutesNextRecoveryNode() async throws {
+    let registry = NodeRegistry()
+    registry.register(NodeSignature(kind: "test.failure.chain", allowedEntries: [.speech], outputType: .text), handler: FailingHandler())
+    registry.register(NodeSignature(kind: "test.recovery.chain", allowedEntries: [.speech], outputType: .text), handler: EchoHandler())
+    let definition = WorkflowDefinition(entry: .speech, nodes: [
+        NodeSpec(id: "first", kind: "test.failure.chain", onFailure: .fallbackChain(["second", "third"])),
+        NodeSpec(id: "second", kind: "test.failure.chain"),
+        NodeSpec(id: "third", kind: "test.recovery.chain", params: ["value": .string("recovered")]),
+        NodeSpec(id: "output", kind: .outputText, inputs: [PortRef(nodeID: "first", port: "text")])
+    ])
+    let events = try await WorkflowRuntime(registry: registry).execute(definition)
+    #expect(events.contains { if case .completed = $0 { true } else { false } })
+}
+
+
 @Test func testDSLJSONAndPresetDefinitionsAreEqualAndRoundTripLosslessly() throws {
     let dsl = WorkflowDefinition(entry: .speech) {
         NodeSpec(id: "capture", kind: .captureMicrophone)
