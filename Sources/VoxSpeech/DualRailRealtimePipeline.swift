@@ -62,6 +62,12 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                     }
                     try await rotation.attach(language: language.identifier, attempt: active, alreadyStarted: true)
                     var primaryFailed = false
+                    var fallbackPublished = false
+                    func publishFallbackOnce() {
+                        guard !fallbackPublished else { return }
+                        fallbackPublished = true
+                        onFallback()
+                    }
                     do {
                         for try await snapshot in stream {
                             try Task.checkCancellation()
@@ -75,6 +81,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                                 catch {
                                     primaryFailed = true
                                     await health.recordFailure(for: .openAIRealtime)
+                                    publishFallbackOnce()
                                     guard let backup else { throw error }
                                     try await backup.send(chunk)
                                 }
@@ -97,6 +104,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                                 catch {
                                     primaryFailed = true
                                     await health.recordFailure(for: .openAIRealtime)
+                                    publishFallbackOnce()
                                     if let backup { try await backup.send(tail) } else { throw error }
                                 }
                                 if let backup { try? await backup.send(tail) }
@@ -113,7 +121,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         await health.recordSuccess(for: primaryFailed ? .azureRealtime : .openAIRealtime)
                         return result
                     } catch {
-                        if !(error is CancellationError) { onFallback() }
+                        if !(error is CancellationError) { publishFallbackOnce() }
                         throw error
                     }
                 } catch {
