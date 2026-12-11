@@ -99,20 +99,33 @@ private final class FallbackSpeechSession: SpeechSession, @unchecked Sendable {
         stream = pair.stream
         active.withLock { $0 = primary }
         task = Task {
+            var latestPreview: TranscriptionResult?
             do {
-                for try await event in primary.events() { pair.continuation.yield(event) }
+                for try await event in primary.events() {
+                    if case .partial(let result) = event { latestPreview = result }
+                    pair.continuation.yield(event)
+                }
                 pair.continuation.finish()
             } catch is CancellationError {
                 pair.continuation.finish(throwing: CancellationError())
             } catch {
-                do {
-                    await primary.stop()
-                    let fallback = try await apple.startSession(language: language)
-                    rail.value = .apple
-                    active.withLock { $0 = fallback }
-                    for try await event in fallback.events() { pair.continuation.yield(event) }
+                await primary.stop()
+                if let latestPreview, !latestPreview.text.isEmpty {
+                    let final = TranscriptionResult(text: latestPreview.text, type: .final,
+                                                     confidence: latestPreview.confidence,
+                                                     timestamp: latestPreview.timestamp,
+                                                     locale: latestPreview.locale)
+                    pair.continuation.yield(.final(final))
                     pair.continuation.finish()
-                } catch { pair.continuation.finish(throwing: error) }
+                } else {
+                    do {
+                        let fallback = try await apple.startSession(language: language)
+                        rail.value = .apple
+                        active.withLock { $0 = fallback }
+                        for try await event in fallback.events() { pair.continuation.yield(event) }
+                        pair.continuation.finish()
+                    } catch { pair.continuation.finish(throwing: error) }
+                }
             }
         }
     }
