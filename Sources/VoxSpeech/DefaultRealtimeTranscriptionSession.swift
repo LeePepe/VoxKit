@@ -6,6 +6,7 @@ actor DefaultRealtimeTranscriptionSession {
     static let minimumAudioBytes = 4800
     private enum Phase { case idle, configuring, streaming, finishing, completed, failed }
     private let config: AzureRealtimeTranscriptionConfig
+    private let adapter: any RealtimeProtocolAdapter
     private let transport: any RealtimeTranscriptionTransport
     private let onPartial: @Sendable (String) -> Void
     private let timeout: Duration
@@ -21,8 +22,10 @@ actor DefaultRealtimeTranscriptionSession {
 
     init(config: AzureRealtimeTranscriptionConfig,
          transport: any RealtimeTranscriptionTransport = DefaultRealtimeTranscriptionTransport(),
+         adapter: (any RealtimeProtocolAdapter)? = nil,
          timeout: Duration = .seconds(8), onPartial: @escaping @Sendable (String) -> Void) {
         self.config = config
+        self.adapter = adapter ?? OpenAIRealtimeAdapter(configuration: config)
         self.transport = transport
         self.timeout = timeout
         self.onPartial = onPartial
@@ -35,14 +38,9 @@ actor DefaultRealtimeTranscriptionSession {
         do {
             try await transport.connect(request: config.request())
             startReceiver()
-            try await send([
-                "type": "session.update",
-                "session": ["type": "transcription", "audio": ["input": [
-                    "format": ["type": "audio/pcm", "rate": 24000],
-                    "turn_detection": NSNull(),
-                    "transcription": ["model": config.deployment, "language": language]
-                ]]]
-            ])
+            for frame in try adapter.openFrames(language: language, hints: .init()) {
+                try await send(frame)
+            }
             try await waitUntilReady()
         } catch {
             let safeError = failure ?? (error as? RealtimeTranscriptionError) ?? .connectionFailed
@@ -57,7 +55,7 @@ actor DefaultRealtimeTranscriptionSession {
             throw RealtimeTranscriptionError.unsupportedAudio
         }
         audioBytes += pcm.count
-        do { try await send(["type": "input_audio_buffer.append", "audio": pcm.base64EncodedString()]) }
+        do { try await send(adapter.audioFrame(pcm)) }
         catch { await fail(.connectionFailed); throw failure ?? RealtimeTranscriptionError.connectionFailed }
     }
 
@@ -69,8 +67,9 @@ actor DefaultRealtimeTranscriptionSession {
             guard audioBytes >= Self.minimumAudioBytes else { await fail(.emptyTranscript); throw RealtimeTranscriptionError.emptyTranscript }
             phase = .finishing
             armDeadline()
-            do { try await send(["type": "input_audio_buffer.commit"]) }
-            catch { await fail(.connectionFailed) }
+            do {
+                for frame in adapter.commitFrames() { try await send(frame) }
+            } catch { await fail(.connectionFailed) }
         }
         return try await withCheckedThrowingContinuation { continuation in
             if let output { continuation.resume(returning: output) }
@@ -81,11 +80,11 @@ actor DefaultRealtimeTranscriptionSession {
 
     func cancel() async { await fail(.cancelled) }
 
-    private func send(_ object: [String: Any]) async throws {
-        let data: Data
-        do { data = try JSONSerialization.data(withJSONObject: object) }
-        catch { throw RealtimeTranscriptionError.invalidEvent }
-        try await transport.send(data)
+    private func send(_ frame: RealtimeWireFrame) async throws {
+        switch frame {
+        case .text(let data): try await transport.send(data)
+        case .binary(let data): try await transport.send(data)
+        }
     }
 
     private func startReceiver() {
