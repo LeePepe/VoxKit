@@ -36,7 +36,7 @@ support:
 | VoxSpeechWhisperKit | Public VoxSpeechWhisperKit SDK module and its tests | `Sources/VoxSpeechWhisperKit/tech-context.md` | VoxCore, VoxSpeech |
 | VoxWorkflow | Public VoxWorkflow SDK module and its tests | `Sources/VoxWorkflow/tech-context.md` | VoxCore, VoxLLM, VoxRefine, VoxSpeech |
 | VoxWorkflowWhisperKit | Public VoxWorkflowWhisperKit SDK module and its tests | `Sources/VoxWorkflowWhisperKit/tech-context.md` | VoxCore, VoxSpeech, VoxSpeechWhisperKit, VoxWorkflow |
-| VoxSpeechSenseVoice | Optional SenseVoice offline ASR adapter and model store | `Sources/VoxSpeechSenseVoice/**` | VoxCore, VoxSpeech |
-| VoxWorkflowSenseVoice | Optional SenseVoice workflow registration and preset | `Sources/VoxWorkflowSenseVoice/**` | VoxCore, VoxSpeech, VoxWorkflow, VoxSpeechSenseVoice |
+| VoxSpeechSenseVoice | Optional SenseVoice offline ASR adapter and model store | `Sources/VoxSpeechSenseVoice/tech-context.md` | VoxCore, VoxSpeech |
+| VoxWorkflowSenseVoice | Optional SenseVoice workflow registration and preset | `Sources/VoxWorkflowSenseVoice/tech-context.md` | VoxCore, VoxSpeech, VoxWorkflow, VoxSpeechSenseVoice |
 
 Tests belong to the layer they exercise. Dependency direction is enforced by Swift imports and redline checks.
