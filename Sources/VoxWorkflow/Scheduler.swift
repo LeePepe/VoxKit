@@ -85,8 +85,9 @@ public final class WorkflowRuntime: Sendable {
             }
         }
         guard let primary else { throw WorkflowRuntimeError.nodeFailed }
+        let context = secondary == primary ? RefinementContext() : RefinementContext(secondaryTranscript: secondary)
         return try await refine(
-            RefinementRequest(text: primary, context: RefinementContext(secondaryTranscript: secondary)),
+            RefinementRequest(text: primary, context: context),
             preset: .quickDictation
         )
     }

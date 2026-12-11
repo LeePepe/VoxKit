@@ -88,6 +88,7 @@ import VoxSpeech
     #expect(calls.values.contains("speech.azure.batch"))
     #expect(calls.values.contains("speech.apple"))
     #expect(calls.values.firstIndex(of: "speech.azure.realtime")! < calls.values.firstIndex(of: "speech.apple")!)
+    #expect(calls.values.contains { $0.contains("azure.realtime") == false && $0.contains("azure.batch") == false && $0.contains("secondaryTranscript") } == false)
 }
 
 @Test func testContextFreeQuickDictationUsesJSONPromptAndValidation() async throws {
