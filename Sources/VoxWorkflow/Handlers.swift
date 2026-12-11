@@ -87,10 +87,9 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
         await session.stop()
         if lastState != .idle { context.emit(.state(.idle)) }
         if context.node.params["quick.dictation"] == .bool(true) {
-            let secondary = context.node.kind == .speechApple ? nil : final.text
-            let primary = context.node.kind == .speechApple ? final.text : nil
-            let contextValue = RefinementContext(secondaryTranscript: secondary)
-            context.emit(.refinementReady(text: primary ?? final.text, context: contextValue))
+            let isAppleSecondary = context.node.kind == .speechApple
+            let contextValue = RefinementContext(secondaryTranscript: isAppleSecondary ? final.text : nil)
+            context.emit(.refinementReady(text: isAppleSecondary ? "" : final.text, context: contextValue))
         }
         return WorkflowNodeValue.transcriptionResult(final)
     }

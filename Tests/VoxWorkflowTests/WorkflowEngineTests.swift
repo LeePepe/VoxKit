@@ -67,7 +67,16 @@ import VoxSpeech
     #expect(response.refinedText == "refined")
     #expect(calls.values.contains("speech.apple"))
     #expect(calls.values.contains("speech.azure.realtime"))
-    #expect(calls.values.contains { $0.contains("secondaryTranscript") && $0.contains("speech.azure.realtime") })
+    #expect(calls.values.contains { $0.contains("secondaryTranscript") && $0.contains("speech.apple") })
+}
+
+@Test func testQuickDictationUsesCloudPrimaryWhenAppleFails() async throws {
+    let calls = WorkflowCalls()
+    let runtime = WorkflowRuntime(configuration: workflowConfiguration(calls: calls, appleFails: true, completionResult: "{\"text\":\"cloud refined\"}"))
+    let response = try await runtime.quickDictation()
+    #expect(response.refinedText == "cloud refined")
+    #expect(calls.values.contains("speech.apple"))
+    #expect(calls.values.contains("speech.azure.realtime"))
 }
 
 @Test func testContextFreeQuickDictationUsesJSONPromptAndValidation() async throws {

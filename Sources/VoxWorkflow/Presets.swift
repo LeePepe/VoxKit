@@ -23,11 +23,12 @@ public extension Preset {
         id: "quick.dictation",
         speech: WorkflowDefinition(entry: .speech) {
             NodeSpec(id: "capture", kind: .captureMicrophone, params: ["quick.dictation": .bool(true)])
-            NodeSpec(id: "apple", kind: .speechApple, inputs: [PortRef(nodeID: "capture", port: "audio")], params: ["quick.dictation": .bool(true)])
+            NodeSpec(id: "apple", kind: .speechApple, inputs: [PortRef(nodeID: "capture", port: "audio")],
+                     params: ["quick.dictation": .bool(true)], onFailure: .defaultValue(.string("")))
             NodeSpec(id: "azureRealtime", kind: .speechAzureRealtime, inputs: [PortRef(nodeID: "capture", port: "audio")], params: ["quick.dictation": .bool(true)],
                      onFailure: .fallbackChain(["azureBatch", "apple"]))
             NodeSpec(id: "azureBatch", kind: .speechAzureBatch, inputs: [PortRef(nodeID: "capture", port: "audio")],
-                     onFailure: .fallback(nodeID: "apple"))
+                     params: ["quick.dictation": .bool(true)], onFailure: .fallback(nodeID: "apple"))
             NodeSpec(id: "select", kind: .selectText,
                      inputs: [PortRef(nodeID: "apple", port: "text"), PortRef(nodeID: "azureRealtime", port: "text")])
             NodeSpec(id: "output", kind: .outputText, inputs: [PortRef(nodeID: "select", port: "text")])
