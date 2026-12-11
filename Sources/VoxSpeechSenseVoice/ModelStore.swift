@@ -98,15 +98,7 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
         try FileManager.default.moveItem(at: tokens, to: activation.appendingPathComponent(tokensFileName))
         let active = directory.appendingPathComponent("active")
         if fileExists(at: active) {
-            let backup = directory.appendingPathComponent(".sensevoice-active-backup-\(UUID().uuidString)")
-            try FileManager.default.moveItem(at: active, to: backup)
-            do {
-                try FileManager.default.moveItem(at: activation, to: active)
-                try? FileManager.default.removeItem(at: backup)
-            } catch {
-                try? FileManager.default.moveItem(at: backup, to: active)
-                throw error
-            }
+            _ = try FileManager.default.replaceItemAt(active, withItemAt: activation)
         } else {
             try FileManager.default.moveItem(at: activation, to: active)
         }
@@ -218,10 +210,14 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, @unchecked 
         try? fileSystem.removeItem(at: tokens)
 
         setState(.downloading(progress: 0))
-        try await downloader.download(from: manifest.modelURL, to: model) { [weak self] completed, total in
+        try await withTaskCancellationHandler {
+            try await downloader.download(from: manifest.modelURL, to: model) { [weak self] completed, total in
             guard let self else { return }
             let fraction = total > 0 ? Double(completed) / Double(total) : 0
             self.setState(.downloading(progress: min(0.5, max(0, fraction * 0.5))))
+            }
+        } onCancel: { [fileSystem, model] in
+            try? fileSystem.removeItem(at: model)
         }
         try Task.checkCancellation()
         guard try fileSystem.sha256(of: model) == manifest.modelSHA256 else {
@@ -229,10 +225,14 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, @unchecked 
             throw SenseVoiceModelStoreError.invalidChecksum(file: .model)
         }
 
-        try await downloader.download(from: manifest.tokensURL, to: tokens) { [weak self] completed, total in
+        try await withTaskCancellationHandler {
+            try await downloader.download(from: manifest.tokensURL, to: tokens) { [weak self] completed, total in
             guard let self else { return }
             let fraction = total > 0 ? Double(completed) / Double(total) : 0
             self.setState(.downloading(progress: 0.5 + min(0.5, max(0, fraction * 0.5))))
+            }
+        } onCancel: { [fileSystem, tokens] in
+            try? fileSystem.removeItem(at: tokens)
         }
         try Task.checkCancellation()
         guard try fileSystem.sha256(of: tokens) == manifest.tokensSHA256 else {
