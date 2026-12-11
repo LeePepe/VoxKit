@@ -38,11 +38,23 @@ actor DefaultRealtimeTranscriptionTransport: RealtimeTranscriptionTransport {
     }
 
     func send(_ data: Data) async throws {
-        guard let socket, let text = String(data: data, encoding: .utf8) else {
+        guard String(data: data, encoding: .utf8) != nil else {
             throw RealtimeTranscriptionError.connectionFailed
         }
-        do { try await socket.send(.string(text)) }
-        catch { throw RealtimeTranscriptionError.connectionFailed }
+        try await send(.text(data))
+    }
+
+    func send(_ frame: RealtimeWireFrame) async throws {
+        guard let socket else { throw RealtimeTranscriptionError.connectionFailed }
+        do {
+            switch frame {
+            case .text(let data):
+                guard let text = String(data: data, encoding: .utf8) else { throw RealtimeTranscriptionError.connectionFailed }
+                try await socket.send(.string(text))
+            case .binary(let data):
+                try await socket.send(.data(data))
+            }
+        } catch { throw RealtimeTranscriptionError.connectionFailed }
     }
 
     func receive() async throws -> Data {

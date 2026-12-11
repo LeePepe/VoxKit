@@ -7,6 +7,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
     private let config: AzureRealtimeTranscriptionConfig
     private let onPartial: @Sendable (String) -> Void
     private let onFallback: @Sendable () -> Void
+    private let health: ProviderHealthTracker
     private let replay = RingAudioReplayBuffer()
     private let stream: AsyncThrowingStream<RealtimeAudioSnapshot, Error>
     private let continuation: AsyncThrowingStream<RealtimeAudioSnapshot, Error>.Continuation
@@ -20,10 +21,12 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
 
     package init(config: AzureRealtimeTranscriptionConfig,
                  onPartial: @escaping @Sendable (String) -> Void,
-                 onFallback: @escaping @Sendable () -> Void) {
+                 onFallback: @escaping @Sendable () -> Void,
+                 health: ProviderHealthTracker = ProviderHealthTracker()) {
         self.config = config
         self.onPartial = onPartial
         self.onFallback = onFallback
+        self.health = health
         let pair = AsyncThrowingStream<RealtimeAudioSnapshot, Error>.makeStream(bufferingPolicy: .bufferingOldest(128))
         stream = pair.stream
         continuation = pair.continuation
@@ -37,9 +40,8 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
         worker.withLock { state in
             guard state.task == nil, !state.cancelled else { return }
             let stream = self.stream
-            state.task = Task { [config, onPartial, onFallback, replay, stream] in
+            state.task = Task { [config, onPartial, onFallback, health, replay, stream] in
                 let converter = RealtimePCMConverter(targetSampleRate: 24_000)
-                let health = ProviderHealthTracker()
                 let rotation = RotatingRealtimeSession(replay: replay)
                 let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime, .azureRealtime], health: health, replay: replay, rotation: rotation) { provider in
                     let adapter: any RealtimeProtocolAdapter = provider == .azureRealtime

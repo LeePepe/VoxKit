@@ -108,6 +108,7 @@ public actor RotatingRealtimeSession {
     private var lastAudioAt: Date?
     private var reconnects = 0
     private var active: (any RealtimeASRAttempt)?
+    private var language = ""
 
     public init(replay: RingAudioReplayBuffer = RingAudioReplayBuffer(), clock: RealtimeClock = .init(),
                 softRotation: Duration = .seconds(150), hardRotation: Duration = .seconds(165),
@@ -116,7 +117,7 @@ public actor RotatingRealtimeSession {
         self.stallTimeout = stallTimeout; self.maximumReconnects = maximumReconnects
     }
 
-    public func begin() { let now = clock.now(); startedAt = now; lastAudioAt = now; reconnects = 0 }
+    public func begin(language: String = "") { let now = clock.now(); startedAt = now; lastAudioAt = now; reconnects = 0; self.language = language }
     @discardableResult
     public func append(_ pcm: Data) -> UInt64 {
         lastAudioAt = clock.now()
@@ -199,7 +200,7 @@ public extension HedgedRealtimeASRRunner {
         let primary = factoryForResult(primaryID)
         let secondary = secondaryID.map { factoryForResult($0) }
         for pcm in audio { _ = replay.append(pcm) }
-        await rotation?.begin()
+        await rotation?.begin(language: language)
         return try await withThrowingTaskGroup(of: HedgedRealtimeResult.self) { group in
             var remaining = 1
             group.addTask { try await self.executeResult(primary, provider: primaryID, language: language, audio: audio, recordAudio: false) }
