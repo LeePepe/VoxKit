@@ -50,6 +50,29 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertThrowsError(try SenseVoicePCM16(samples: [0], sampleRate: 16_000, channelCount: 2))
     }
 
+    func testLocalFailureFallsBackToAppleAfterLivePreviewAndKeepsQuickRelease() async throws {
+        let local = FakeSpeechSource(state: .ready, failureAfterPartial: true)
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+
+        try source.prepareQuickRecording()
+        let snapshot = try source.freezeQuickRecordingRelease()
+        try await source.completeQuickRecordingRelease(snapshot)
+
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        var events: [TranscriptionEvent] = []
+        do {
+            for try await event in session.events() {
+                events.append(event)
+            }
+        } catch { XCTFail("fallback stream should complete after Apple recovery: \(error)") }
+
+        XCTAssertTrue(events.contains { if case .partial(let result) = $0 { return result.text == "live preview" }; return false })
+        XCTAssertTrue(events.contains { if case .final(let result) = $0 { return result.text == "apple final" }; return false })
+        XCTAssertEqual(local.quickReleaseCompletions, 1)
+        XCTAssertEqual(apple.startCount, 1)
+    }
+
     private var manifest: SenseVoiceModelManifest {
         SenseVoiceModelManifest(modelURL: URL(string: "https://example.invalid/model")!, tokensURL: URL(string: "https://example.invalid/tokens")!, modelSHA256: TestFileSystem.modelHash, tokensSHA256: TestFileSystem.tokensHash)
     }
