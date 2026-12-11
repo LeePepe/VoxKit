@@ -81,10 +81,7 @@ actor DefaultRealtimeTranscriptionSession {
     func cancel() async { await fail(.cancelled) }
 
     private func send(_ frame: RealtimeWireFrame) async throws {
-        switch frame {
-        case .text(let data): try await transport.send(data)
-        case .binary(let data): try await transport.send(data)
-        }
+        try await transport.send(frame)
     }
 
     private func startReceiver() {

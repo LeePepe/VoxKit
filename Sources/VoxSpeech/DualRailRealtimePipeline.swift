@@ -43,22 +43,40 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
             state.task = Task { [config, onPartial, onFallback, health, replay, stream] in
                 let converter = RealtimePCMConverter(targetSampleRate: 24_000)
                 let rotation = RotatingRealtimeSession(replay: replay)
-                let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime, .azureRealtime], health: health, replay: replay, rotation: rotation) { provider in
-                    let adapter: any RealtimeProtocolAdapter = provider == .azureRealtime
-                        ? AzureRealtimeAdapter(configuration: config)
-                        : OpenAIRealtimeAdapter(configuration: config)
-                    let session = DefaultRealtimeTranscriptionSession(config: config, adapter: adapter, onPartial: onPartial)
-                    return SessionAttempt(session: session)
-                }
                 do {
+                    await rotation.begin(language: language.identifier)
+                    let primary = SessionAttempt(session: DefaultRealtimeTranscriptionSession(config: config, adapter: OpenAIRealtimeAdapter(configuration: config), onPartial: onPartial))
+                    let secondary = SessionAttempt(session: DefaultRealtimeTranscriptionSession(config: config, adapter: AzureRealtimeAdapter(configuration: config), onPartial: onPartial))
+                    try await primary.start(language: language.identifier)
+                    try await secondary.start(language: language.identifier)
+                    await health.recordSuccess(for: .openAIRealtime)
+                    try await rotation.attach(language: language.identifier, attempt: primary)
                     for try await snapshot in stream {
                         try Task.checkCancellation()
                         let chunk = try converter.convert(snapshot)
-                        if !chunk.isEmpty { _ = replay.append(chunk) }
+                        if !chunk.isEmpty {
+                            _ = replay.append(chunk)
+                            try await primary.send(chunk)
+                            try await secondary.send(chunk)
+                            let stalled = await rotation.isStalled()
+                            let hardRotate = await rotation.shouldHardRotate()
+                            if stalled || hardRotate {
+                                try await rotation.reconnect(language: language.identifier) {
+                                    SessionAttempt(session: DefaultRealtimeTranscriptionSession(config: config, adapter: OpenAIRealtimeAdapter(configuration: config), onPartial: onPartial))
+                                }
+                            }
+                        }
                     }
                     let tail = try converter.finish()
-                    if !tail.isEmpty { _ = replay.append(tail) }
-                    return try await runner.run(language: language.identifier, audio: replay.replay(from: replay.confirmedCursor).map(\.pcm))
+                    if !tail.isEmpty { _ = replay.append(tail); try await primary.send(tail); try await secondary.send(tail) }
+                    let results = try await withThrowingTaskGroup(of: (ASRProviderID, String).self) { group in
+                        group.addTask { (ASRProviderID.openAIRealtime, try await primary.finish()) }
+                        group.addTask { (ASRProviderID.azureRealtime, try await secondary.finish()) }
+                        let result = try await group.next()!
+                        group.cancelAll(); return result
+                    }
+                    await health.recordSuccess(for: results.0)
+                    return results.1
                 } catch {
                     if !(error is CancellationError) { onFallback() }
                     throw error

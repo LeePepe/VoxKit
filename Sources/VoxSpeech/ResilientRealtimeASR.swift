@@ -128,6 +128,13 @@ public actor RotatingRealtimeSession {
         _ = append(pcm)
         try await active?.send(pcm)
     }
+
+    public func sendWithMaintenance(_ pcm: Data, language: String, factory: @Sendable () -> any RealtimeASRAttempt) async throws {
+        if shouldHardRotate() || isStalled() {
+            try await reconnect(language: language, factory: factory)
+        }
+        try await send(pcm)
+    }
     public func confirm(upTo sequence: UInt64) { replay.confirm(upTo: sequence) }
     public func replayChunks(from sequence: UInt64? = nil) -> [ReplayAudioChunk] { replay.replay(from: sequence) }
     public func shouldSoftRotate() -> Bool { elapsed(since: startedAt) >= softRotation }
@@ -192,6 +199,11 @@ public struct HedgedRealtimeResult: Sendable, Equatable {
     public init(provider: ASRProviderID, text: String) { self.provider = provider; self.text = text }
 }
 
+private enum HedgeTaskOutcome: Sendable {
+    case success(HedgedRealtimeResult)
+    case failure(provider: ASRProviderID)
+}
+
 public extension HedgedRealtimeASRRunner {
     func runResult(language: String, audio: [Data]) async throws -> HedgedRealtimeResult {
         let providers = await healthForResult()
@@ -199,49 +211,57 @@ public extension HedgedRealtimeASRRunner {
         let secondaryID = providers.dropFirst().first
         let primary = factoryForResult(primaryID)
         let secondary = secondaryID.map { factoryForResult($0) }
-        for pcm in audio { _ = replay.append(pcm) }
         await rotation?.begin(language: language)
-        return try await withThrowingTaskGroup(of: HedgedRealtimeResult.self) { group in
-            var remaining = 1
-            group.addTask { try await self.executeResult(primary, provider: primaryID, language: language, audio: audio, recordAudio: false) }
+        do { try await primary.start(language: language) }
+        catch { await health.recordFailure(for: primaryID); throw RealtimeTranscriptionError.connectionFailed }
+        let winner: HedgedRealtimeResult? = await withTaskGroup(of: HedgeTaskOutcome.self) { group -> HedgedRealtimeResult? in
+            group.addTask { await self.runOutcome(primary, provider: primaryID, language: language, audio: audio, recordAudio: true, alreadyStarted: true) }
             if let secondary, let secondaryID {
-                remaining += 1
                 group.addTask {
-                    try await self.clockForResult().sleep(self.hedgeDelay)
-                    try Task.checkCancellation()
-                    return try await self.executeResult(secondary, provider: secondaryID, language: language, audio: self.replayForResult(), recordAudio: false)
+                    do { try await self.clockForResult().sleep(self.hedgeDelay); try Task.checkCancellation() }
+                    catch { return .failure(provider: secondaryID) }
+                    do { try await secondary.start(language: language) }
+                    catch { return .failure(provider: secondaryID) }
+                    return await self.runOutcome(secondary, provider: secondaryID, language: language, audio: self.replayForResult(), recordAudio: false, alreadyStarted: true)
                 }
             }
-            while remaining > 0 {
-                do {
-                    guard let result = try await group.next() else { break }
+            var failures = 0
+            while let outcome = await group.next() {
+                switch outcome {
+                case .success(let result):
                     group.cancelAll(); await primary.cancel(); if let secondary { await secondary.cancel() }
                     return result
-                } catch is CancellationError {
-                    group.cancelAll(); await primary.cancel(); if let secondary { await secondary.cancel() }
-                    throw CancellationError()
-                } catch {
-                    await health.recordFailure(for: remaining == 2 ? primaryID : (secondaryID ?? primaryID))
-                    remaining -= 1
-                    if remaining == 0 {
+                case .failure(let provider):
+                    await health.recordFailure(for: provider)
+                    failures += 1
+                    if failures >= (secondary == nil ? 1 : 2) {
                         group.cancelAll(); await primary.cancel(); if let secondary { await secondary.cancel() }
-                        throw RealtimeTranscriptionError.connectionFailed
+                        return nil
                     }
                 }
             }
-            throw RealtimeTranscriptionError.connectionFailed
+            return nil
         }
+        guard let winner else { throw RealtimeTranscriptionError.connectionFailed }
+        return winner
     }
 
     private func healthForResult() async -> [ASRProviderID] { await health.ordered(chain) }
     private func factoryForResult(_ id: ASRProviderID) -> any RealtimeASRAttempt { factory(id) }
     private func clockForResult() -> RealtimeClock { clock }
     private func replayForResult() -> [Data] { replay.replay(from: replay.confirmedCursor).map(\.pcm) }
-    private func executeResult(_ attempt: any RealtimeASRAttempt, provider: ASRProviderID, language: String, audio: [Data], recordAudio: Bool = true) async throws -> HedgedRealtimeResult {
-        try await attempt.start(language: language)
+    private func runOutcome(_ attempt: any RealtimeASRAttempt, provider: ASRProviderID, language: String, audio: [Data], recordAudio: Bool, alreadyStarted: Bool = false) async -> HedgeTaskOutcome {
+        do { return .success(try await executeResult(attempt, provider: provider, language: language, audio: audio, recordAudio: recordAudio, alreadyStarted: alreadyStarted)) }
+        catch { return .failure(provider: provider) }
+    }
+
+    private func executeResult(_ attempt: any RealtimeASRAttempt, provider: ASRProviderID, language: String, audio: [Data], recordAudio: Bool = true, alreadyStarted: Bool = false) async throws -> HedgedRealtimeResult {
+        if !alreadyStarted { try await attempt.start(language: language) }
         for pcm in audio {
-            if recordAudio { _ = replay.append(pcm) }
-            if let rotation, recordAudio { _ = await rotation.append(pcm) }
+            if recordAudio {
+                if let rotation { _ = await rotation.append(pcm) }
+                else { _ = replay.append(pcm) }
+            }
             try await attempt.send(pcm)
         }
         let result = try await attempt.finish()
