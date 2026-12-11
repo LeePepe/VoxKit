@@ -16,7 +16,11 @@ final class HybridRecordingLifecycle: Sendable {
         var release: QuickRecordingReleaseSnapshot?
         var releaseClaimed = false
 
-        var shouldFinalize: Bool { realtime?.hasMinimumAudio == true || !appleText.isEmpty || !cloudText.isEmpty }
+        var shouldFinalize: Bool {
+            let appleEvidence = !appleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasRecognizedSpeech
+            if release != nil { return appleEvidence }
+            return appleEvidence || realtime?.hasMinimumAudio == true || !cloudText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
     }
     enum StopAction: Sendable {
         case none
