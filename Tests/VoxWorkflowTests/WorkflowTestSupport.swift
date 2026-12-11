@@ -107,11 +107,15 @@ struct WorkflowMerger: TranscriptionMerger {
 
 enum WorkflowProbeError: Error { case failed }
 
-func workflowConfiguration(calls: WorkflowCalls, realtimeFails: Bool = false, appleFails: Bool = false, mergeFails: Bool = false,
+func workflowConfiguration(calls: WorkflowCalls, realtimeFails: Bool = false, batchFails: Bool = false, appleFails: Bool = false, mergeFails: Bool = false,
                            failedSteps: Set<AnalysisStep> = [], completionResult: String = "refined") -> WorkflowExecutionConfiguration {
-    let factories = Dictionary(uniqueKeysWithValues: [NodeKindID.speechApple, .speechAzureBatch, .speechAzureRealtime, .speechWhisperKitLocal].map {
-        ($0, WorkflowFactory(source: WorkflowSource($0.rawValue, text: $0.rawValue,
-            fails: ($0 == .speechAzureRealtime && realtimeFails) || ($0 == .speechApple && appleFails), calls: calls)) as any SpeechSessionFactory)
+    let kinds: [NodeKindID] = [.speechApple, .speechAzureBatch, .speechAzureRealtime, .speechWhisperKitLocal]
+    let factories = Dictionary(uniqueKeysWithValues: kinds.map { kind in
+        let fails = (kind == .speechAzureRealtime && realtimeFails)
+            || (kind == .speechAzureBatch && batchFails)
+            || (kind == .speechApple && appleFails)
+        let source = WorkflowSource(kind.rawValue, text: kind.rawValue, fails: fails, calls: calls)
+        return (kind, WorkflowFactory(source: source) as any SpeechSessionFactory)
     })
     return WorkflowExecutionConfiguration(providers: [
         .appleIntelligence: WorkflowProvider(.appleIntelligence, calls: calls, failedSteps: failedSteps, completionResult: completionResult),

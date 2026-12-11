@@ -77,8 +77,12 @@ public final class WorkflowRuntime: Sendable {
         var secondary: String?
         for event in events {
             guard case .refinementReady(let text, let context) = event else { continue }
-            if let value = context.secondaryTranscript { secondary = value }
-            else { primary = text }
+            if let value = context.secondaryTranscript {
+                secondary = value
+                if primary == nil, !text.isEmpty { primary = text }
+            } else if !text.isEmpty {
+                primary = text
+            }
         }
         guard let primary else { throw WorkflowRuntimeError.nodeFailed }
         return try await refine(

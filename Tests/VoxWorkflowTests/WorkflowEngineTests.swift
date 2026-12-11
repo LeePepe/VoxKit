@@ -79,6 +79,17 @@ import VoxSpeech
     #expect(calls.values.contains("speech.azure.realtime"))
 }
 
+@Test func testQuickDictationUsesApplePrimaryWhenCloudRailsFail() async throws {
+    let calls = WorkflowCalls()
+    let runtime = WorkflowRuntime(configuration: workflowConfiguration(calls: calls, realtimeFails: true, batchFails: true, completionResult: "{\"text\":\"apple refined\"}"))
+    let response = try await runtime.quickDictation()
+    #expect(response.refinedText == "apple refined")
+    #expect(calls.values.contains("speech.azure.realtime"))
+    #expect(calls.values.contains("speech.azure.batch"))
+    #expect(calls.values.contains("speech.apple"))
+    #expect(calls.values.firstIndex(of: "speech.azure.realtime")! < calls.values.firstIndex(of: "speech.apple")!)
+}
+
 @Test func testContextFreeQuickDictationUsesJSONPromptAndValidation() async throws {
     let calls = WorkflowCalls()
     let runtime = WorkflowRuntime(configuration: workflowConfiguration(calls: calls, completionResult: "{\"text\":\"refined\"}"))
