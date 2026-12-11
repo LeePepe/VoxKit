@@ -30,7 +30,11 @@ public enum RefinementPromptBuilder {
         if let secondary = request.context?.secondaryTranscript { payload["secondaryTranscript"] = secondary }
         if let preceding = request.context?.precedingRefinedText { payload["precedingRefinedText"] = preceding }
         if let instructions = request.context?.userInstructions { payload["userInstructions"] = instructions }
-        if let hotwords = request.context?.matchedHotwords.map(\.phrase), !hotwords.isEmpty { payload["matchedHotwords"] = hotwords }
+        let explicitHotwords = request.context?.matchedHotwords ?? []
+        let dictionaryEntries = request.context?.recognitionHints?.hotwords ?? []
+        let fuzzyMatches = dictionaryEntries.isEmpty ? [] : DictionaryFuzzyMatcher(entries: dictionaryEntries).matches(for: request.text).map(\.entry)
+        let matchedHotwords = Array(Dictionary(uniqueKeysWithValues: (explicitHotwords + fuzzyMatches).map { ($0.phrase, $0) }).values)
+        if !matchedHotwords.isEmpty { payload["matchedHotwords"] = matchedHotwords.map(\.phrase).sorted() }
         let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data()
         let json = String(data: data, encoding: .utf8) ?? "{\"text\":\"\"}"
         guard request.customPrompt == nil || request.context != nil else {

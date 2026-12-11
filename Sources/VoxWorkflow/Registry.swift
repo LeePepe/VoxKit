@@ -116,6 +116,7 @@ public final class NodeRegistry: Sendable {
             .init(kind: .analyzeTags, allowedEntries: refine, inputTypes: [.text], outputType: .analysis),
             .init(kind: .analyzeParams, allowedEntries: refine, inputTypes: [.text], outputType: .analysis),
             .init(kind: .refinePrompt, allowedEntries: refine, inputTypes: [.text, .analysis, .analysis, .analysis, .analysis, .analysis], outputType: .prompt),
+            .init(kind: .fastRefinePrompt, allowedEntries: refine, inputTypes: [.text], outputType: .prompt),
             .init(kind: .llmApple, allowedEntries: refine, inputTypes: [.prompt], outputType: .text),
             .init(kind: .llmAzure, allowedEntries: refine, inputTypes: [.prompt], outputType: .text),
             .init(kind: .outputText, allowedEntries: both, inputTypes: [.text], outputType: .text),
@@ -141,6 +142,7 @@ public final class NodeRegistry: Sendable {
         case .analyzeParams: return .node("analyze.params")
         case .refineInput: return .node("refine.input")
         case .refinePrompt: return .node("refine.prompt")
+        case .fastRefinePrompt: return .node("refine.prompt.fast")
         case .llmApple: return .node("llm.apple")
         case .llmAzure: return .node("llm.azure")
         case .outputText: return .node("output.text")

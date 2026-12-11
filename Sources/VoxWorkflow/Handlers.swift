@@ -24,6 +24,7 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
         case .analyzeIntent, .analyzeTone, .analyzeEntities, .analyzeTags, .analyzeParams:
             return try await analyze(context: context)
         case .refinePrompt: return .prompt(try prompt(context: context))
+        case .fastRefinePrompt: return .prompt(try fastPrompt(context: context))
         case .llmApple, .llmAzure: return try await complete(context: context)
         case .outputText:
             guard let value = context.inputs.first else { throw WorkflowRuntimeError.nodeFailed }
@@ -144,6 +145,12 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
             analysis: partial, missingSteps: missing)
     }
 
+    private func fastPrompt(context: WorkflowNodeContext) throws -> WorkflowPrompt {
+        let request = try request(from: context)
+        return WorkflowPrompt(request: request, text: RefinementPromptBuilder.build(request: request),
+            analysis: PartialAnalysis(), missingSteps: Set(AnalysisStep.allCases))
+    }
+
     private func complete(context: WorkflowNodeContext) async throws -> WorkflowNodeValue {
         guard case .prompt(let prompt) = context.inputs.first else { throw WorkflowRuntimeError.nodeFailed }
         let type: LLMProviderType = context.node.kind == .llmAzure ? .azureFoundry : .appleIntelligence
@@ -159,10 +166,15 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
             text = chunks
         } else { text = try await provider.complete(prompt: prompt.text) }
         try Task.checkCancellation()
+        let shouldValidateStructuredOutput = context.node.params["structured.output"] == .bool(true)
+            || prompt.request.context != nil
+        let validatedText = shouldValidateStructuredOutput
+            ? RefinementOutputValidator().validated(text, raw: prompt.request.text)
+            : text
         let intent = prompt.analysis.intent ?? IntentAnalysis()
         let combined = IntentAnalysis(intent: intent.intent, confidence: intent.confidence,
             params: prompt.analysis.params ?? IntentParams(), entities: prompt.analysis.entities ?? [], tags: prompt.analysis.tags ?? [])
-        return .response(RefinementResponse(originalText: prompt.request.text, refinedText: text,
+        return .response(RefinementResponse(originalText: prompt.request.text, refinedText: validatedText,
             intentAnalysis: combined, toneAnalysis: prompt.analysis.tone ?? ToneAnalysis(), missingAnalysisSteps: prompt.missingSteps))
     }
 

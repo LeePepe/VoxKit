@@ -34,7 +34,7 @@ public extension Preset {
         },
         refine: WorkflowDefinition(entry: .refine) {
             NodeSpec(id: "input", kind: .refineInput, params: ["analysis.skip": .string("true")])
-            NodeSpec(id: "prompt", kind: .refinePrompt, inputs: [PortRef(nodeID: "input", port: "text")], params: ["analysis.skip": .string("true")])
+            NodeSpec(id: "prompt", kind: .fastRefinePrompt, inputs: [PortRef(nodeID: "input", port: "text")])
             NodeSpec(id: "llm", kind: .llmAzure, inputs: [PortRef(nodeID: "prompt", port: "prompt")], params: ["refine.provider": .string("azureFoundry")])
             NodeSpec(id: "output", kind: .outputText, inputs: [PortRef(nodeID: "llm", port: "text")])
         }

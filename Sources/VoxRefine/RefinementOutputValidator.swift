@@ -7,7 +7,7 @@ public struct RefinementOutputValidator: Sendable {
     public func validated(_ output: String, raw: String) -> String {
         let candidate = Self.extractText(output)
         guard !candidate.isEmpty else { return raw }
-        guard candidate.count < 48 || candidate.count <= raw.count * maximumDivergenceMultiplier else { return raw }
+        guard candidate.count < 48 || candidate.count <= max(1, raw.count * maximumDivergenceMultiplier) else { return raw }
         return candidate
     }
 

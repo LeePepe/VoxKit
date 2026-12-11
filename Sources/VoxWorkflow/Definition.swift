@@ -21,6 +21,7 @@ public struct NodeKindID: RawRepresentable, ExpressibleByStringLiteral, Codable,
     public static let analyzeIntent: Self = "analyze.intent"
     public static let analyzeTone: Self = "analyze.tone"
     public static let refinePrompt: Self = "refine.prompt"
+    public static let fastRefinePrompt: Self = "refine.prompt.fast"
     public static let llmApple: Self = "llm.apple"
     public static let llmAzure: Self = "llm.azure"
     public static let outputText: Self = "output.text"

@@ -30,9 +30,19 @@ import VoxSpeech
     let quick = Preset.quickDictation
     #expect(quick.refine.nodes.filter { $0.kind.rawValue.hasPrefix("analyze.") }.isEmpty)
     #expect(!quick.refine.nodes.contains { $0.kind == .mergeLLM })
+    #expect(quick.speech.nodes.contains { if case .fallbackChain(let ids) = $0.onFailure { ids == ["azureBatch", "apple"] } else { false } })
     let policy = FailurePolicy.fallbackChain(["first", "second"])
     let data = try JSONEncoder().encode(policy)
     #expect(try JSONDecoder().decode(FailurePolicy.self, from: data) == policy)
+}
+
+@Test func testQuickDictationUsesContextAndRawFallbackAfterStructuredValidation() async throws {
+    let calls = WorkflowCalls()
+    let runtime = WorkflowRuntime(configuration: workflowConfiguration(calls: calls, completionResult: "{\"text\":\"this output is far too divergent and should fall back to raw\"}"))
+    let request = RefinementRequest(text: "raw input", context: RefinementContext(secondaryTranscript: "left rail"))
+    let response = try await runtime.refine(request, preset: .quickDictation)
+    #expect(response.refinedText == request.text)
+    #expect(calls.values.contains { $0.contains("secondaryTranscript") && $0.contains("left rail") })
 }
 
 @Test func testDSLJSONAndPresetDefinitionsAreEqualAndRoundTripLosslessly() throws {

@@ -16,14 +16,15 @@ final class WorkflowProvider: LLMProvider, Sendable {
     let providerType: LLMProviderType
     let calls: WorkflowCalls
     let failedSteps: Set<AnalysisStep>
+    let completionResult: String
     var config: LLMProviderConfig { .init(providerType: providerType, modelIdentifier: "example-model") }
     var isAvailable: Bool { true }
-    init(_ type: LLMProviderType, calls: WorkflowCalls, failedSteps: Set<AnalysisStep> = []) {
-        providerType = type; self.calls = calls; self.failedSteps = failedSteps
+    init(_ type: LLMProviderType, calls: WorkflowCalls, failedSteps: Set<AnalysisStep> = [], completionResult: String = "refined") {
+        providerType = type; self.calls = calls; self.failedSteps = failedSteps; self.completionResult = completionResult
     }
     func complete(prompt: String) async throws -> String {
         calls.append("\(providerType.rawValue):complete:\(prompt)")
-        return "refined"
+        return completionResult
     }
     func completeStreaming(prompt: String) async throws -> AsyncThrowingStream<String, Error> {
         calls.append("\(providerType.rawValue):stream:\(prompt)")
@@ -107,12 +108,12 @@ struct WorkflowMerger: TranscriptionMerger {
 enum WorkflowProbeError: Error { case failed }
 
 func workflowConfiguration(calls: WorkflowCalls, realtimeFails: Bool = false, mergeFails: Bool = false,
-                           failedSteps: Set<AnalysisStep> = []) -> WorkflowExecutionConfiguration {
+                           failedSteps: Set<AnalysisStep> = [], completionResult: String = "refined") -> WorkflowExecutionConfiguration {
     let factories = Dictionary(uniqueKeysWithValues: [NodeKindID.speechApple, .speechAzureBatch, .speechAzureRealtime, .speechWhisperKitLocal].map {
         ($0, WorkflowFactory(source: WorkflowSource($0.rawValue, text: $0.rawValue, fails: $0 == .speechAzureRealtime && realtimeFails, calls: calls)) as any SpeechSessionFactory)
     })
     return WorkflowExecutionConfiguration(providers: [
-        .appleIntelligence: WorkflowProvider(.appleIntelligence, calls: calls, failedSteps: failedSteps),
-        .azureFoundry: WorkflowProvider(.azureFoundry, calls: calls, failedSteps: failedSteps)
+        .appleIntelligence: WorkflowProvider(.appleIntelligence, calls: calls, failedSteps: failedSteps, completionResult: completionResult),
+        .azureFoundry: WorkflowProvider(.azureFoundry, calls: calls, failedSteps: failedSteps, completionResult: completionResult)
     ], merger: WorkflowMerger(fails: mergeFails, calls: calls), speechFactories: factories)
 }

@@ -14,7 +14,7 @@ public struct IncrementalRefinementBuffer: Sendable, Equatable {
         let prefix = String(common.prefix(freezeAt))
         let suffix = String(normalizedCurrent.dropFirst(prefix.count))
         self.frozenPrefix = prefix
-        self.precedingContext = String(prefix.suffix(max(0, maxPreceding)))
+        self.precedingContext = Self.lastSentences(in: prefix, maximumCharacters: maxPreceding)
         self.delta = String(suffix.prefix(max(0, maxDelta)))
     }
 
@@ -36,5 +36,13 @@ public struct IncrementalRefinementBuffer: Sendable, Equatable {
     private static func lastBoundary(in value: String) -> Int {
         let boundaries = value.enumerated().filter { ".!?。！？\n".contains($0.element) }.map { $0.offset + 1 }
         return boundaries.last ?? 0
+    }
+
+    private static func lastSentences(in value: String, maximumCharacters: Int) -> String {
+        let bounded = String(value.suffix(max(0, maximumCharacters)))
+        let boundaries = bounded.enumerated().filter { ".!?。！？\n".contains($0.element) }.map { $0.offset + 1 }
+        guard boundaries.count > 2 else { return bounded }
+        let start = boundaries[boundaries.count - 3]
+        return String(bounded.dropFirst(start))
     }
 }
