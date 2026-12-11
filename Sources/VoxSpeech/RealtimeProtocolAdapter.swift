@@ -1,0 +1,141 @@
+import Foundation
+import VoxCore
+
+public struct RealtimeProviderHints: Sendable, Equatable {
+    public let hotwords: [String]
+    public let recentContext: String?
+
+    public init(hotwords: [String] = [], recentContext: String? = nil) {
+        self.hotwords = hotwords
+        self.recentContext = recentContext
+    }
+}
+
+public enum RealtimeWireFrame: Sendable, Equatable {
+    case text(Data)
+    case binary(Data)
+}
+
+public protocol RealtimeProtocolAdapter: Sendable {
+    var providerID: ASRProviderID { get }
+    var targetSampleRate: Int { get }
+    func openFrames(language: String, hints: RealtimeProviderHints) throws -> [RealtimeWireFrame]
+    func audioFrame(_ pcm16: Data) -> RealtimeWireFrame
+    func commitFrames() -> [RealtimeWireFrame]
+    func parse(_ frame: Data) throws -> RealtimeProtocolEvent?
+}
+
+public struct RealtimeProtocolEvent: Sendable, Equatable {
+    public enum Kind: Sendable, Equatable { case ready, partial, final, completed, failure }
+    public let kind: Kind
+    public let text: String?
+    public let itemID: String?
+
+    public init(kind: Kind, text: String? = nil, itemID: String? = nil) {
+        self.kind = kind; self.text = text; self.itemID = itemID
+    }
+}
+
+public enum RealtimeAdapterError: Error, Sendable, Equatable {
+    case invalidFrame
+    case unsupportedAudio
+    case invalidConfiguration
+}
+
+private func jsonData(_ object: [String: Any]) throws -> Data {
+    guard JSONSerialization.isValidJSONObject(object) else { throw RealtimeAdapterError.invalidConfiguration }
+    return try JSONSerialization.data(withJSONObject: object)
+}
+
+private func parseOpenAI(_ data: Data) throws -> RealtimeProtocolEvent? {
+    guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let type = object["type"] as? String else { throw RealtimeAdapterError.invalidFrame }
+    switch type {
+    case "session.updated": return .init(kind: .ready)
+    case "conversation.item.input_audio_transcription.delta":
+        return .init(kind: .partial, text: object["delta"] as? String, itemID: object["item_id"] as? String)
+    case "conversation.item.input_audio_transcription.completed":
+        return .init(kind: .final, text: object["transcript"] as? String, itemID: object["item_id"] as? String)
+    case "input_audio_buffer.committed": return .init(kind: .completed, itemID: object["item_id"] as? String)
+    case "error", "conversation.item.input_audio_transcription.failed": return .init(kind: .failure)
+    default: return nil
+    }
+}
+
+public struct OpenAIRealtimeAdapter: RealtimeProtocolAdapter {
+    public let providerID = ASRProviderID.openAIRealtime
+    public let targetSampleRate = 24_000
+    public let configuration: AzureRealtimeTranscriptionConfig
+
+    public init(configuration: AzureRealtimeTranscriptionConfig) { self.configuration = configuration }
+
+    public func openFrames(language: String, hints: RealtimeProviderHints = .init()) throws -> [RealtimeWireFrame] {
+        var transcription: [String: Any] = ["model": configuration.deployment, "language": language]
+        if !hints.hotwords.isEmpty { transcription["prompt"] = hints.hotwords.joined(separator: ", ") }
+        if let recentContext = hints.recentContext, !recentContext.isEmpty { transcription["context"] = recentContext }
+        let object: [String: Any] = ["type": "session.update", "session": ["type": "transcription", "audio": ["input": ["format": ["type": "audio/pcm", "rate": targetSampleRate], "turn_detection": NSNull(), "transcription": transcription]]]]
+        return [.text(try jsonData(object))]
+    }
+
+    public func audioFrame(_ pcm16: Data) -> RealtimeWireFrame {
+        .text((try? jsonData(["type": "input_audio_buffer.append", "audio": pcm16.base64EncodedString()])) ?? Data())
+    }
+
+    public func commitFrames() -> [RealtimeWireFrame] {
+        [.text((try? jsonData(["type": "input_audio_buffer.commit"])) ?? Data())]
+    }
+
+    public func parse(_ frame: Data) throws -> RealtimeProtocolEvent? { try parseOpenAI(frame) }
+}
+
+public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter {
+    public let providerID = ASRProviderID.volcengineSeedASR
+    public let targetSampleRate = 16_000
+    public let appKey: String
+    public let accessToken: String
+
+    public init(appKey: String, accessToken: String) { self.appKey = appKey; self.accessToken = accessToken }
+    public func openFrames(language: String, hints: RealtimeProviderHints = .init()) throws -> [RealtimeWireFrame] {
+        let context = hints.recentContext.map { ["corpus.context": $0] } ?? [:]
+        return [.text(try jsonData(["type": "start", "language": language, "app": ["app_key": appKey, "access_token": accessToken], "context": context]))]
+    }
+    public func audioFrame(_ pcm16: Data) -> RealtimeWireFrame { .binary(pcm16) }
+    public func commitFrames() -> [RealtimeWireFrame] { [.text(Data(#"{"type":"finish"}"#.utf8))] }
+    public func parse(_ frame: Data) throws -> RealtimeProtocolEvent? { try parseGeneric(frame) }
+}
+
+public struct Qwen3RealtimeASRAdapter: RealtimeProtocolAdapter {
+    public let providerID = ASRProviderID.qwen3RealtimeASR
+    public let targetSampleRate = 16_000
+    public init() {}
+    public func openFrames(language: String, hints: RealtimeProviderHints = .init()) throws -> [RealtimeWireFrame] {
+        [.text(try jsonData(["type": "start", "language": language, "server_vad": true, "context": hints.recentContext ?? ""]))]
+    }
+    public func audioFrame(_ pcm16: Data) -> RealtimeWireFrame { .binary(pcm16) }
+    public func commitFrames() -> [RealtimeWireFrame] { [.text(Data(#"{"type":"stop"}"#.utf8))] }
+    public func parse(_ frame: Data) throws -> RealtimeProtocolEvent? { try parseGeneric(frame) }
+}
+
+public struct ElevenLabsScribeAdapter: RealtimeProtocolAdapter {
+    public let providerID = ASRProviderID.elevenLabsScribe
+    public let targetSampleRate = 16_000
+    public let version: String
+    public init(version: String = "scribe_v2_realtime") { self.version = version }
+    public func openFrames(language: String, hints: RealtimeProviderHints = .init()) throws -> [RealtimeWireFrame] {
+        [.text(try jsonData(["type": "session.start", "model": version, "language": language, "keyterms": hints.hotwords]))]
+    }
+    public func audioFrame(_ pcm16: Data) -> RealtimeWireFrame { .binary(pcm16) }
+    public func commitFrames() -> [RealtimeWireFrame] { [.text(Data(#"{"type":"session.end"}"#.utf8))] }
+    public func parse(_ frame: Data) throws -> RealtimeProtocolEvent? { try parseGeneric(frame) }
+}
+
+private func parseGeneric(_ data: Data) throws -> RealtimeProtocolEvent? {
+    guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let type = object["type"] as? String else { throw RealtimeAdapterError.invalidFrame }
+    let text = (object["text"] as? String) ?? (object["transcript"] as? String)
+    if type.localizedCaseInsensitiveContains("error") { return .init(kind: .failure) }
+    if type.localizedCaseInsensitiveContains("ready") || type.localizedCaseInsensitiveContains("started") { return .init(kind: .ready) }
+    if type.localizedCaseInsensitiveContains("final") || type.localizedCaseInsensitiveContains("completed") { return .init(kind: .final, text: text) }
+    if text != nil { return .init(kind: .partial, text: text) }
+    return nil
+}
