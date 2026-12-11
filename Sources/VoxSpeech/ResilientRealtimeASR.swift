@@ -163,8 +163,13 @@ public actor RotatingRealtimeSession {
     }
 
     public func attach(language: String, attempt: any RealtimeASRAttempt) async throws {
-        try await attempt.start(language: language)
+        try await attach(language: language, attempt: attempt, alreadyStarted: false)
+    }
+
+    public func attach(language: String, attempt: any RealtimeASRAttempt, alreadyStarted: Bool) async throws {
+        if !alreadyStarted { try await attempt.start(language: language) }
         active = attempt
+        lastAudioAt = clock.now()
     }
 
     public func finish() async throws -> String {
@@ -216,31 +221,34 @@ public extension HedgedRealtimeASRRunner {
         catch { await health.recordFailure(for: primaryID); throw RealtimeTranscriptionError.connectionFailed }
         let winner: HedgedRealtimeResult? = await withTaskGroup(of: HedgeTaskOutcome.self) { group -> HedgedRealtimeResult? in
             group.addTask { await self.runOutcome(primary, provider: primaryID, language: language, audio: audio, recordAudio: true, alreadyStarted: true) }
+            await Task.yield()
             if let secondary, let secondaryID {
                 group.addTask {
                     do { try await self.clockForResult().sleep(self.hedgeDelay); try Task.checkCancellation() }
                     catch { return .failure(provider: secondaryID) }
                     do { try await secondary.start(language: language) }
                     catch { return .failure(provider: secondaryID) }
-                    return await self.runOutcome(secondary, provider: secondaryID, language: language, audio: self.replayForResult(), recordAudio: false, alreadyStarted: true)
+                    return await self.runOutcome(secondary, provider: secondaryID, language: language, audio: audio, recordAudio: false, alreadyStarted: true)
                 }
             }
+            let expected = secondary == nil ? 1 : 2
+            var completed = 0
             var failures = 0
-            while let outcome = await group.next() {
+            var winner: HedgedRealtimeResult?
+            while completed < expected, let outcome = await group.next() {
+                completed += 1
                 switch outcome {
                 case .success(let result):
-                    group.cancelAll(); await primary.cancel(); if let secondary { await secondary.cancel() }
-                    return result
+                    winner = winner ?? result
                 case .failure(let provider):
                     await health.recordFailure(for: provider)
                     failures += 1
-                    if failures >= (secondary == nil ? 1 : 2) {
-                        group.cancelAll(); await primary.cancel(); if let secondary { await secondary.cancel() }
-                        return nil
-                    }
                 }
             }
-            return nil
+            group.cancelAll()
+            await primary.cancel()
+            if let secondary { await secondary.cancel() }
+            return winner
         }
         guard let winner else { throw RealtimeTranscriptionError.connectionFailed }
         return winner
