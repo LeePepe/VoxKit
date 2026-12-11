@@ -21,7 +21,17 @@ public extension Preset {
     /// Low-latency dictation: one fast refinement call and no analysis/merge nodes.
     static let quickDictation = Preset(
         id: "quick.dictation",
-        speech: hybridAzure.speech,
+        speech: WorkflowDefinition(entry: .speech) {
+            NodeSpec(id: "capture", kind: .captureMicrophone)
+            NodeSpec(id: "apple", kind: .speechApple, inputs: [PortRef(nodeID: "capture", port: "audio")])
+            NodeSpec(id: "azureRealtime", kind: .speechAzureRealtime, inputs: [PortRef(nodeID: "capture", port: "audio")],
+                     onFailure: .fallbackChain(["azureBatch", "apple"]))
+            NodeSpec(id: "azureBatch", kind: .speechAzureBatch, inputs: [PortRef(nodeID: "capture", port: "audio")],
+                     onFailure: .fallback(nodeID: "apple"))
+            NodeSpec(id: "select", kind: .selectText,
+                     inputs: [PortRef(nodeID: "apple", port: "text"), PortRef(nodeID: "azureRealtime", port: "text")])
+            NodeSpec(id: "output", kind: .outputText, inputs: [PortRef(nodeID: "select", port: "text")])
+        },
         refine: WorkflowDefinition(entry: .refine) {
             NodeSpec(id: "input", kind: .refineInput, params: ["analysis.skip": .string("true")])
             NodeSpec(id: "prompt", kind: .refinePrompt, inputs: [PortRef(nodeID: "input", port: "text")], params: ["analysis.skip": .string("true")])

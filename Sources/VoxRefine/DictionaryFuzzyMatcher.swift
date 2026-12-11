@@ -15,12 +15,12 @@ public struct DictionaryFuzzyMatcher: Sendable {
     public init(entries: [HotwordEntry]) { self.entries = entries }
 
     public func matches(for text: String, limit: Int = 12) -> [Match] {
-        let query = Self.normalized(text)
-        guard !query.isEmpty else { return [] }
+        let queryForms = Self.forms(for: text)
+        guard !queryForms.isEmpty else { return [] }
         var candidates: [Match] = []
         for entry in entries {
-            for form in entry.allForms {
-                candidates.append(Self.match(entry: entry, form: form, query: query))
+            for entryForm in entry.allForms.flatMap(Self.forms) {
+                candidates.append(Self.match(entry: entry, form: entryForm, queries: queryForms))
             }
         }
         return candidates.sorted { lhs, rhs in lhs.score == rhs.score ? lhs.entry.phrase < rhs.entry.phrase : lhs.score < rhs.score }
@@ -30,17 +30,26 @@ public struct DictionaryFuzzyMatcher: Sendable {
             }
     }
 
-    private static func match(entry: HotwordEntry, form: String, query: String) -> Match {
+    private static func match(entry: HotwordEntry, form: String, queries: [String]) -> Match {
         let normalizedForm = normalized(form)
-        let distance = Self.distance(query, normalizedForm)
-        let length = Swift.max(1, Swift.max(query.count, normalizedForm.count))
-        let score = Double(distance) / Double(length)
-        return Match(entry: entry, distance: distance, score: score)
+        let best = queries.map { query in
+            let distance = Self.distance(query, normalizedForm)
+            let length = Swift.max(1, Swift.max(query.count, normalizedForm.count))
+            return (distance: distance, score: Double(distance) / Double(length))
+        }.min { $0.score < $1.score } ?? (distance: normalizedForm.count, score: 1)
+        return Match(entry: entry, distance: best.distance, score: best.score)
     }
 
     public static func normalized(_ value: String) -> String {
         value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
             .lowercased().filter { !$0.isWhitespace && !$0.isPunctuation }
+    }
+
+    /// Returns ordinary normalized text and a deterministic Latin/pinyin form when available.
+    public static func forms(for value: String) -> [String] {
+        let ordinary = normalized(value)
+        let pinyin = normalized(value.applyingTransform(.toLatin, reverse: false) ?? value)
+        return Array(Set([ordinary, pinyin].filter { !$0.isEmpty })).sorted()
     }
 
     private static func distance(_ lhs: String, _ rhs: String) -> Int {

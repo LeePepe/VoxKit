@@ -5,8 +5,9 @@ import VoxCore
 
 final class ContextRefinementTests: XCTestCase {
     func testMatcherBufferValidatorAndPromptContext() {
-        let matcher = DictionaryFuzzyMatcher(entries: [HotwordEntry("Swift", aliases: ["swfit"]), HotwordEntry("Claude")])
+        let matcher = DictionaryFuzzyMatcher(entries: [HotwordEntry("Swift", aliases: ["swfit"]), HotwordEntry("Claude"), HotwordEntry("苹果")])
         XCTAssertEqual(matcher.matches(for: "swfit", limit: 1).first?.entry.phrase, "Swift")
+        XCTAssertEqual(matcher.matches(for: "ping guo", limit: 1).first?.entry.phrase, "苹果")
 
         let buffer = IncrementalRefinementBuffer(previous: "第一句。第二句", current: "第一句。第二句新增", maxDelta: 600, maxPreceding: 240)
         XCTAssertEqual(buffer.frozenPrefix, "第一句。")

@@ -140,7 +140,7 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
             context.configuration.logger.info("内容分析完成", fields: [.int("entities_count", partial.entities?.count ?? 0), .int("tags_count", partial.tags?.count ?? 0)])
         }
         return WorkflowPrompt(request: request,
-            text: RefinementPromptBuilder.build(text: request.text, customPrompt: request.customPrompt),
+            text: RefinementPromptBuilder.build(request: request),
             analysis: partial, missingSteps: missing)
     }
 
