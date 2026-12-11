@@ -60,21 +60,52 @@ public actor SherpaOnnxSenseVoiceEngine: SenseVoiceEngine {
     }
 }
 
+public protocol SenseVoiceAudioConverting: Sendable {
+    func convert(monoSamples: [Float], sampleRate: Double) throws -> [Float]
+}
+
+public struct LinearSenseVoiceAudioConverter: SenseVoiceAudioConverting, Sendable {
+    public init() {}
+
+    public func convert(monoSamples: [Float], sampleRate: Double) throws -> [Float] {
+        guard sampleRate > 0, monoSamples.allSatisfy({ $0.isFinite }) else { throw SenseVoiceEngineError.invalidAudio }
+        guard !monoSamples.isEmpty else { return [] }
+        if sampleRate == 16_000 { return monoSamples }
+        let outputCount = max(1, Int((Double(monoSamples.count) * 16_000 / sampleRate).rounded()))
+        return (0..<outputCount).map { index in
+            let sourcePosition = Double(index) * sampleRate / 16_000
+            let lower = min(monoSamples.count - 1, Int(sourcePosition))
+            let upper = min(monoSamples.count - 1, lower + 1)
+            let fraction = Float(sourcePosition - Double(lower))
+            return monoSamples[lower] + (monoSamples[upper] - monoSamples[lower]) * fraction
+        }
+    }
+}
+
 public struct SenseVoiceBatchTranscriber: Sendable {
     private let engine: any SenseVoiceEngine
-    public init(engine: any SenseVoiceEngine) { self.engine = engine }
+    private let converter: any SenseVoiceAudioConverting
+
+    public init(engine: any SenseVoiceEngine, converter: any SenseVoiceAudioConverting = LinearSenseVoiceAudioConverter()) {
+        self.engine = engine
+        self.converter = converter
+    }
 
     public func transcribe(audioFile: URL) async throws -> String {
         let file = try AVAudioFile(forReading: audioFile)
         let format = file.processingFormat
         let frameCount = AVAudioFrameCount(file.length)
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
+              let channels = buffer.floatChannelData, format.channelCount > 0 else {
             throw SenseVoiceEngineError.invalidAudio
         }
         try file.read(into: buffer)
-        guard format.sampleRate == 16_000, format.channelCount == 1,
-              let channels = buffer.floatChannelData else { throw SenseVoiceEngineError.invalidAudio }
-        let samples = Array(UnsafeBufferPointer(start: channels[0], count: Int(buffer.frameLength)))
-        return try await engine.transcribe(pcm16: samples, sampleRate: 16_000)
+        let frames = Int(buffer.frameLength)
+        let channelCount = Int(format.channelCount)
+        let mono = (0..<frames).map { frame in
+            (0..<channelCount).reduce(Float.zero) { total, channel in total + channels[channel][frame] } / Float(channelCount)
+        }
+        let converted = try converter.convert(monoSamples: mono, sampleRate: format.sampleRate)
+        return try await engine.transcribe(pcm16: converted, sampleRate: 16_000)
     }
 }
