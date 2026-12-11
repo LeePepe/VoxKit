@@ -5,7 +5,7 @@ import VoxCore
 
 package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
     private let config: AzureRealtimeTranscriptionConfig
-    private let replay = RingAudioReplayBuffer()
+    private let replay = RingAudioReplayBuffer(seconds: 165)
     private let onPartial: @Sendable (String) -> Void
     private let onFallback: @Sendable () -> Void
     private let health: ProviderHealthTracker

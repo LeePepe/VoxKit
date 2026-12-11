@@ -146,7 +146,8 @@ private func parseGeneric(_ data: Data) throws -> RealtimeProtocolEvent? {
     let itemID = stableItemID(object)
     if type.localizedCaseInsensitiveContains("error") { return .init(kind: .failure, itemID: itemID) }
     if type.localizedCaseInsensitiveContains("ready") || type.localizedCaseInsensitiveContains("started") { return .init(kind: .ready, itemID: itemID) }
-    if type.localizedCaseInsensitiveContains("final") || type.localizedCaseInsensitiveContains("completed") { return .init(kind: .final, text: text, itemID: itemID) }
+    if type.localizedCaseInsensitiveContains("completed") { return .init(kind: .completed, text: text, itemID: itemID) }
+    if type.localizedCaseInsensitiveContains("final") { return .init(kind: .final, text: text, itemID: itemID) }
     if text != nil { return .init(kind: .partial, text: text, itemID: itemID) }
     return nil
 }
