@@ -61,26 +61,61 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         backup = nil
                     }
                     try await rotation.attach(language: language.identifier, attempt: active, alreadyStarted: true)
-                    for try await snapshot in stream {
-                        try Task.checkCancellation()
-                        let chunk = try converter.convert(snapshot)
-                        if !chunk.isEmpty {
-                            try await rotation.send(chunk)
-                            if let backup { try? await backup.send(chunk) }
+                    var primaryFailed = false
+                    do {
+                        for try await snapshot in stream {
+                            try Task.checkCancellation()
+                            let chunk = try converter.convert(snapshot)
+                            guard !chunk.isEmpty else { continue }
+                            if primaryFailed {
+                                guard let backup else { throw RealtimeTranscriptionError.connectionFailed }
+                                try await backup.send(chunk)
+                            } else {
+                                do { try await rotation.send(chunk) }
+                                catch {
+                                    primaryFailed = true
+                                    await health.recordFailure(for: .openAIRealtime)
+                                    guard let backup else { throw error }
+                                    try await backup.send(chunk)
+                                }
+                                if let backup { try? await backup.send(chunk) }
+                            }
                             let stalled = await rotation.isStalled()
                             let hardRotate = await rotation.shouldHardRotate()
-                            if stalled || hardRotate {
+                            if !primaryFailed && (stalled || hardRotate) {
                                 try await rotation.reconnect(language: language.identifier) {
                                     SessionAttempt(session: DefaultRealtimeTranscriptionSession(config: config, adapter: OpenAIRealtimeAdapter(configuration: config), onPartial: onPartial))
                                 }
                             }
                         }
+                        let tail = try converter.finish()
+                        if !tail.isEmpty {
+                            if primaryFailed {
+                                if let backup { try await backup.send(tail) }
+                            } else {
+                                do { try await rotation.send(tail) }
+                                catch {
+                                    primaryFailed = true
+                                    await health.recordFailure(for: .openAIRealtime)
+                                    if let backup { try await backup.send(tail) } else { throw error }
+                                }
+                                if let backup { try? await backup.send(tail) }
+                            }
+                        }
+                        let result: String
+                        if primaryFailed {
+                            guard let backup else { throw RealtimeTranscriptionError.connectionFailed }
+                            result = try await backup.finish()
+                        } else {
+                            result = try await rotation.finish()
+                            if let backup { _ = try? await backup.finish() }
+                        }
+                        await health.recordSuccess(for: primaryFailed ? .azureRealtime : .openAIRealtime)
+                        return result
+                    } catch {
+                        if !(error is CancellationError) { onFallback() }
+                        throw error
                     }
-                    let tail = try converter.finish()
-                    if !tail.isEmpty { try await rotation.send(tail); if let backup { try? await backup.send(tail) } }
-                    let primaryResult = try await rotation.finish()
-                    await health.recordSuccess(for: .openAIRealtime)
-                    return primaryResult
                 } catch {
                     if !(error is CancellationError) { onFallback() }
                     throw error

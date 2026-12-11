@@ -120,13 +120,14 @@ public actor RotatingRealtimeSession {
     public func begin(language: String = "") { let now = clock.now(); startedAt = now; lastAudioAt = now; reconnects = 0; self.language = language }
     @discardableResult
     public func append(_ pcm: Data) -> UInt64 {
-        lastAudioAt = clock.now()
-        return replay.append(pcm)
+        replay.append(pcm)
     }
 
     public func send(_ pcm: Data) async throws {
-        _ = append(pcm)
+        let sequence = append(pcm)
         try await active?.send(pcm)
+        replay.confirm(upTo: sequence)
+        lastAudioAt = clock.now()
     }
 
     public func sendWithMaintenance(_ pcm: Data, language: String, factory: @Sendable () -> any RealtimeASRAttempt) async throws {
