@@ -5,10 +5,10 @@ import VoxCore
 
 package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
     private let config: AzureRealtimeTranscriptionConfig
+    private let replay = RingAudioReplayBuffer()
     private let onPartial: @Sendable (String) -> Void
     private let onFallback: @Sendable () -> Void
     private let health: ProviderHealthTracker
-    private let replay = RingAudioReplayBuffer()
     private let stream: AsyncThrowingStream<RealtimeAudioSnapshot, Error>
     private let continuation: AsyncThrowingStream<RealtimeAudioSnapshot, Error>.Continuation
     private let worker = Mutex(State())
@@ -54,7 +54,6 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         try Task.checkCancellation()
                         let chunk = try converter.convert(snapshot)
                         if !chunk.isEmpty {
-                            _ = replay.append(chunk)
                             try await rotation.send(chunk)
                             try await secondary.send(chunk)
                             let stalled = await rotation.isStalled()
@@ -67,7 +66,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         }
                     }
                     let tail = try converter.finish()
-                    if !tail.isEmpty { _ = replay.append(tail); try await rotation.send(tail); try await secondary.send(tail) }
+                    if !tail.isEmpty { try await rotation.send(tail); try await secondary.send(tail) }
                     let results = try await withThrowingTaskGroup(of: (ASRProviderID, String).self) { group in
                         group.addTask { (ASRProviderID.openAIRealtime, try await rotation.finish()) }
                         group.addTask { (ASRProviderID.azureRealtime, try await secondary.finish()) }
