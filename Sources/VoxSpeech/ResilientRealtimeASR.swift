@@ -219,10 +219,12 @@ public extension HedgedRealtimeASRRunner {
         let primary = factoryForResult(primaryID)
         let secondary = secondaryID.map { factoryForResult($0) }
         await rotation?.begin(language: language)
-        do { try await primary.start(language: language) }
-        catch { await health.recordFailure(for: primaryID); throw RealtimeTranscriptionError.connectionFailed }
         let winner: HedgedRealtimeResult? = await withTaskGroup(of: HedgeTaskOutcome.self) { group -> HedgedRealtimeResult? in
-            group.addTask { await self.runOutcome(primary, provider: primaryID, language: language, audio: audio, recordAudio: true, alreadyStarted: true) }
+            group.addTask {
+                do { try await primary.start(language: language) }
+                catch { return .failure(provider: primaryID) }
+                return await self.runOutcome(primary, provider: primaryID, language: language, audio: audio, recordAudio: true, alreadyStarted: true)
+            }
             await Task.yield()
             if let secondary, let secondaryID {
                 group.addTask {
@@ -235,22 +237,22 @@ public extension HedgedRealtimeASRRunner {
             }
             let expected = secondary == nil ? 1 : 2
             var completed = 0
-            var failures = 0
-            var winner: HedgedRealtimeResult?
             while completed < expected, let outcome = await group.next() {
                 completed += 1
                 switch outcome {
                 case .success(let result):
-                    winner = winner ?? result
+                    group.cancelAll()
+                    await primary.cancel()
+                    if let secondary { await secondary.cancel() }
+                    return result
                 case .failure(let provider):
                     await health.recordFailure(for: provider)
-                    failures += 1
                 }
             }
             group.cancelAll()
             await primary.cancel()
             if let secondary { await secondary.cancel() }
-            return winner
+            return nil
         }
         guard let winner else { throw RealtimeTranscriptionError.connectionFailed }
         return winner

@@ -55,7 +55,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         let chunk = try converter.convert(snapshot)
                         if !chunk.isEmpty {
                             try await rotation.send(chunk)
-                            try await secondary.send(chunk)
+                            try? await secondary.send(chunk)
                             let stalled = await rotation.isStalled()
                             let hardRotate = await rotation.shouldHardRotate()
                             if stalled || hardRotate {
@@ -66,15 +66,10 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         }
                     }
                     let tail = try converter.finish()
-                    if !tail.isEmpty { try await rotation.send(tail); try await secondary.send(tail) }
-                    let results = try await withThrowingTaskGroup(of: (ASRProviderID, String).self) { group in
-                        group.addTask { (ASRProviderID.openAIRealtime, try await rotation.finish()) }
-                        group.addTask { (ASRProviderID.azureRealtime, try await secondary.finish()) }
-                        let result = try await group.next()!
-                        group.cancelAll(); return result
-                    }
-                    await health.recordSuccess(for: results.0)
-                    return results.1
+                    if !tail.isEmpty { try await rotation.send(tail); try? await secondary.send(tail) }
+                    let primaryResult = try await rotation.finish()
+                    await health.recordSuccess(for: .openAIRealtime)
+                    return primaryResult
                 } catch {
                     if !(error is CancellationError) { onFallback() }
                     throw error

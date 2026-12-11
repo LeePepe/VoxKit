@@ -112,6 +112,10 @@ actor DefaultRealtimeTranscriptionSession {
         case .completed:
             guard phase == .finishing, let id = event.itemID else { throw RealtimeTranscriptionError.invalidEvent }
             try transcript.commit(itemID: id)
+            if let text = event.text {
+                try transcript.complete(itemID: id, text: text)
+                onPartial(transcript.partialText)
+            }
         case .partial:
             guard let id = event.itemID, let text = event.text else { throw RealtimeTranscriptionError.invalidEvent }
             try transcript.append(itemID: id, delta: text)
