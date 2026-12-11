@@ -80,14 +80,16 @@ public struct HedgedRealtimeASRRunner: Sendable {
     private let factory: AttemptFactory
     private let clock: RealtimeClock
     private let replay: RingAudioReplayBuffer
+    private let rotation: RotatingRealtimeSession?
     public let hedgeDelay: Duration
 
     public init(chain: [ASRProviderID], health: ProviderHealthTracker = ProviderHealthTracker(),
                 hedgeDelay: Duration = .milliseconds(1500), clock: RealtimeClock = .init(),
                 replay: RingAudioReplayBuffer = RingAudioReplayBuffer(),
+                rotation: RotatingRealtimeSession? = nil,
                 factory: @escaping AttemptFactory) {
         self.chain = chain; self.health = health; self.hedgeDelay = hedgeDelay; self.clock = clock
-        self.replay = replay; self.factory = factory
+        self.replay = replay; self.rotation = rotation; self.factory = factory
     }
 
     public func run(language: String, audio: [Data]) async throws -> String {
@@ -196,15 +198,17 @@ public extension HedgedRealtimeASRRunner {
         let secondaryID = providers.dropFirst().first
         let primary = factoryForResult(primaryID)
         let secondary = secondaryID.map { factoryForResult($0) }
+        for pcm in audio { _ = replay.append(pcm) }
+        await rotation?.begin()
         return try await withThrowingTaskGroup(of: HedgedRealtimeResult.self) { group in
             var remaining = 1
-            group.addTask { try await self.executeResult(primary, provider: primaryID, language: language, audio: audio) }
+            group.addTask { try await self.executeResult(primary, provider: primaryID, language: language, audio: audio, recordAudio: false) }
             if let secondary, let secondaryID {
                 remaining += 1
                 group.addTask {
                     try await self.clockForResult().sleep(self.hedgeDelay)
                     try Task.checkCancellation()
-                    return try await self.executeResult(secondary, provider: secondaryID, language: language, audio: self.replayForResult())
+                    return try await self.executeResult(secondary, provider: secondaryID, language: language, audio: self.replayForResult(), recordAudio: false)
                 }
             }
             while remaining > 0 {
@@ -216,6 +220,7 @@ public extension HedgedRealtimeASRRunner {
                     group.cancelAll(); await primary.cancel(); if let secondary { await secondary.cancel() }
                     throw CancellationError()
                 } catch {
+                    await health.recordFailure(for: remaining == 2 ? primaryID : (secondaryID ?? primaryID))
                     remaining -= 1
                     if remaining == 0 {
                         group.cancelAll(); await primary.cancel(); if let secondary { await secondary.cancel() }
@@ -231,10 +236,16 @@ public extension HedgedRealtimeASRRunner {
     private func factoryForResult(_ id: ASRProviderID) -> any RealtimeASRAttempt { factory(id) }
     private func clockForResult() -> RealtimeClock { clock }
     private func replayForResult() -> [Data] { replay.replay(from: replay.confirmedCursor).map(\.pcm) }
-    private func executeResult(_ attempt: any RealtimeASRAttempt, provider: ASRProviderID, language: String, audio: [Data]) async throws -> HedgedRealtimeResult {
+    private func executeResult(_ attempt: any RealtimeASRAttempt, provider: ASRProviderID, language: String, audio: [Data], recordAudio: Bool = true) async throws -> HedgedRealtimeResult {
         try await attempt.start(language: language)
-        for pcm in audio { _ = replay.append(pcm); try await attempt.send(pcm) }
-        return .init(provider: provider, text: try await attempt.finish())
+        for pcm in audio {
+            if recordAudio { _ = replay.append(pcm) }
+            if let rotation, recordAudio { _ = await rotation.append(pcm) }
+            try await attempt.send(pcm)
+        }
+        let result = try await attempt.finish()
+        await health.recordSuccess(for: provider)
+        return .init(provider: provider, text: result)
     }
 }
 

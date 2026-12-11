@@ -5,8 +5,17 @@ import Foundation
 protocol RealtimeTranscriptionTransport: Sendable {
     func connect(request: URLRequest) async throws
     func send(_ data: Data) async throws
+    func send(_ frame: RealtimeWireFrame) async throws
     func receive() async throws -> Data
     func close() async
+}
+
+extension RealtimeTranscriptionTransport {
+    func send(_ frame: RealtimeWireFrame) async throws {
+        switch frame {
+        case .text(let data), .binary(let data): try await send(data)
+        }
+    }
 }
 
 actor DefaultRealtimeTranscriptionTransport: RealtimeTranscriptionTransport {
