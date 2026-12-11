@@ -13,17 +13,21 @@ public struct AzureWhisperConfig: Sendable {
     public let autoStopSilenceDuration: TimeInterval
     /// RMS 低于此值视为静音（0.0 – 1.0 归一化）；仅 AzureWhisperTranscriber 使用
     public let silenceThreshold: Float
+    /// Optional vocabulary hints sent as a safe form field, never logged.
+    public let hotwords: [String]
 
     public init(
         endpoint: URL,
         apiKey: Credential,
         autoStopSilenceDuration: TimeInterval = 2.5,
-        silenceThreshold: Float = 0.02
+        silenceThreshold: Float = 0.02,
+        hotwords: [String] = []
     ) {
         self.endpoint = endpoint
         self.apiKey = apiKey
         self.autoStopSilenceDuration = autoStopSilenceDuration
         self.silenceThreshold = silenceThreshold
+        self.hotwords = hotwords
     }
 }
 
@@ -85,6 +89,9 @@ public struct WhisperEngine: Sendable {
             name: "file", filename: "audio.wav",
             contentType: "audio/wav", data: audioData, boundary: boundary
         )
+        if !config.hotwords.isEmpty {
+            body.appendTextField(name: "prompt", value: config.hotwords.joined(separator: ", "), boundary: boundary)
+        }
         // 使用默认 JSON 响应，保持与新旧模型的最小请求契约一致。
         body.append("--\(boundary)--\r\n".utf8Data)
 
