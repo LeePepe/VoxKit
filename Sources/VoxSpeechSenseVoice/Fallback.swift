@@ -54,6 +54,8 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
 
     public func prepareQuickRecording() throws {
         let source = preferredSource as? any QuickRecordingReleaseControlling
+        let selected: Rail = source === (local as AnyObject) ? .local : .apple
+        rail.value = selected
         try source?.prepareQuickRecording()
     }
 
@@ -61,13 +63,18 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         guard let source = activeSource as? any QuickRecordingReleaseControlling else {
             throw QuickRecordingReleaseError.unsupported
         }
-        return try source.freezeQuickRecordingRelease()
+        let snapshot = try source.freezeQuickRecordingRelease()
+        rail.record(snapshot.sessionID, rail: rail.value ?? .apple)
+        return snapshot
     }
 
     public func completeQuickRecordingRelease(_ snapshot: QuickRecordingReleaseSnapshot) async throws {
-        guard let source = activeSource as? any QuickRecordingReleaseControlling else {
-            throw QuickRecordingReleaseError.unsupported
-        }
+        let selected = rail.recorded(snapshot.sessionID) ?? rail.value ?? .apple
+        let source: (any QuickRecordingReleaseControlling)? = selected == .local
+            ? (local as? any QuickRecordingReleaseControlling)
+            : (apple as? any QuickRecordingReleaseControlling)
+        guard let source else { throw QuickRecordingReleaseError.unsupported }
+        defer { rail.remove(snapshot.sessionID) }
         try await source.completeQuickRecordingRelease(snapshot)
     }
 
@@ -76,11 +83,15 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
 }
 
 private final class RailState: @unchecked Sendable {
-    private let state = Mutex<SenseVoiceAppleFallbackSource.Rail?>(nil)
+    private struct State { var current: SenseVoiceAppleFallbackSource.Rail?; var releases: [UUID: SenseVoiceAppleFallbackSource.Rail] = [:] }
+    private let state = Mutex(State(current: nil))
     var value: SenseVoiceAppleFallbackSource.Rail? {
-        get { state.withLock { $0 } }
-        set { state.withLock { $0 = newValue } }
+        get { state.withLock { $0.current } }
+        set { state.withLock { $0.current = newValue } }
     }
+    func record(_ id: UUID, rail: SenseVoiceAppleFallbackSource.Rail) { state.withLock { $0.releases[id] = rail } }
+    func recorded(_ id: UUID) -> SenseVoiceAppleFallbackSource.Rail? { state.withLock { $0.releases[id] } }
+    func remove(_ id: UUID) { _ = state.withLock { $0.releases.removeValue(forKey: id) } }
 }
 
 private final class IdleModelLoadingState: ModelLoadingStateProviding, Sendable {
