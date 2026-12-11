@@ -26,6 +26,15 @@ import VoxSpeech
     #expect(chunks == ["re", "fined"])
 }
 
+@Test func testQuickDictationAndFallbackChainRoundTrip() throws {
+    let quick = Preset.quickDictation
+    #expect(quick.refine.nodes.filter { $0.kind.rawValue.hasPrefix("analyze.") }.isEmpty)
+    #expect(!quick.refine.nodes.contains { $0.kind == .mergeLLM })
+    let policy = FailurePolicy.fallbackChain(["first", "second"])
+    let data = try JSONEncoder().encode(policy)
+    #expect(try JSONDecoder().decode(FailurePolicy.self, from: data) == policy)
+}
+
 @Test func testDSLJSONAndPresetDefinitionsAreEqualAndRoundTripLosslessly() throws {
     let dsl = WorkflowDefinition(entry: .speech) {
         NodeSpec(id: "capture", kind: .captureMicrophone)

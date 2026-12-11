@@ -1,0 +1,31 @@
+import Foundation
+import XCTest
+@testable import VoxRefine
+import VoxCore
+
+final class ContextRefinementTests: XCTestCase {
+    func testMatcherBufferValidatorAndPromptContext() {
+        let matcher = DictionaryFuzzyMatcher(entries: [HotwordEntry("Swift", aliases: ["swfit"]), HotwordEntry("Claude")])
+        XCTAssertEqual(matcher.matches(for: "swfit", limit: 1).first?.entry.phrase, "Swift")
+
+        let buffer = IncrementalRefinementBuffer(previous: "第一句。第二句", current: "第一句。第二句新增", maxDelta: 600, maxPreceding: 240)
+        XCTAssertEqual(buffer.frozenPrefix, "第一句。")
+        XCTAssertEqual(buffer.joinedText, "第一句。第二句新增")
+        XCTAssertEqual(IncrementalRefinementBuffer.join("hello", "lo world"), "hello world")
+
+        let validator = RefinementOutputValidator()
+        XCTAssertEqual(validator.validated("{\"text\":\"fixed\"}", raw: "raw"), "fixed")
+        XCTAssertEqual(validator.validated("not json", raw: "raw"), "raw")
+        let context = RefinementContext(matchedHotwords: [HotwordEntry("Swift")], secondaryTranscript: "left rail")
+        let prompt = RefinementPromptBuilder.build(request: RefinementRequest(text: "swfit", context: context))
+        XCTAssertTrue(prompt.contains("secondaryTranscript"))
+        XCTAssertTrue(prompt.contains("\"matchedHotwords\":[\"Swift\"]"))
+    }
+
+    func testEditLearner() {
+        var learner = DictionaryEditLearner()
+        learner.record(from: "swfit", to: "Swift")
+        learner.record(from: "swfit", to: "Swift")
+        XCTAssertEqual(learner.suggestedAliases(for: "Swift", minimumCount: 2), ["swfit"])
+    }
+}
