@@ -153,8 +153,12 @@ private actor WorkflowExecution {
             guard primaryReachableIDs.insert(id).inserted, let node = nodesByID[id] else { continue }
             ancestors.append(contentsOf: node.inputs.map(\.nodeID))
         }
-        let fallbackTargetIDs = Set(definition.nodes.compactMap { node -> String? in
-            if case .fallback(let id) = node.onFailure { return id }; return nil
+        let fallbackTargetIDs = Set(definition.nodes.flatMap { node -> [String] in
+            switch node.onFailure {
+            case .fallback(let id): return [id]
+            case .fallbackChain(let ids): return ids
+            default: return []
+            }
         })
         let fallbackOnlyIDs = fallbackTargetIDs.subtracting(primaryReachableIDs)
         var pending = definition.nodes.filter { primaryReachableIDs.contains($0.id) && !fallbackOnlyIDs.contains($0.id) }
@@ -226,6 +230,13 @@ private actor WorkflowExecution {
             switch node.onFailure {
             case .fail: throw WorkflowRuntimeError.nodeFailed
             case .fallback(let id): recovered = try await resolve(id)
+            case .fallbackChain(let ids):
+                var result: WorkflowNodeValue?
+                for id in ids {
+                    do { result = try await resolve(id); break } catch { continue }
+                }
+                guard let result else { throw WorkflowRuntimeError.nodeFailed }
+                recovered = result
             case .defaultValue(let value): recovered = .json(value)
             }
             continuation.yield(.nodeFinished(label: label))
@@ -235,8 +246,12 @@ private actor WorkflowExecution {
 
     private func invoke(_ node: NodeSpec, inputs: [WorkflowNodeValue], label: VoxLabel) async throws -> WorkflowNodeValue {
         guard let handler = registry.handler(for: node.kind) else { throw WorkflowRuntimeError.nodeFailed }
-        let fallbacks = Set(definition.nodes.compactMap { node -> String? in
-            if case .fallback(let id) = node.onFailure { return id }; return nil
+        let fallbacks = Set(definition.nodes.flatMap { node -> [String] in
+            switch node.onFailure {
+            case .fallback(let id): return [id]
+            case .fallbackChain(let ids): return ids
+            default: return []
+            }
         })
         let speechKinds = definition.nodes.filter { spec in
             spec.inputs.contains { $0.nodeID == node.id } && !fallbacks.contains(spec.id) && spec.kind.rawValue.hasPrefix("speech.")

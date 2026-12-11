@@ -18,6 +18,18 @@ public extension Preset {
 
     static let `default` = hybridAzure
 
+    /// Low-latency dictation: one fast refinement call and no analysis/merge nodes.
+    static let quickDictation = Preset(
+        id: "quick.dictation",
+        speech: hybridAzure.speech,
+        refine: WorkflowDefinition(entry: .refine) {
+            NodeSpec(id: "input", kind: .refineInput, params: ["analysis.skip": .string("true")])
+            NodeSpec(id: "prompt", kind: .refinePrompt, inputs: [PortRef(nodeID: "input", port: "text")], params: ["analysis.skip": .string("true")])
+            NodeSpec(id: "llm", kind: .llmAzure, inputs: [PortRef(nodeID: "prompt", port: "prompt")], params: ["refine.provider": .string("azureFoundry")])
+            NodeSpec(id: "output", kind: .outputText, inputs: [PortRef(nodeID: "llm", port: "text")])
+        }
+    )
+
     static let appleSpeech = Preset(
         id: "apple.speech",
         speech: WorkflowDefinition(entry: .speech) {

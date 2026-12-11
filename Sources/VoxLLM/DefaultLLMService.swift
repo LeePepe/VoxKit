@@ -270,10 +270,7 @@ package final class DefaultLLMService: LLMService, Sendable {
         let analysis: AnalysisResult = shouldSkip
             ? (intent: IntentAnalysis(), tone: ToneAnalysis(), missingSteps: Set(AnalysisStep.allCases))
             : await analyzeContent(request, configuration: configuration)
-        let prompt = RefinementPromptBuilder.build(
-            text: request.text,
-            customPrompt: request.customPrompt
-        )
+        let prompt = RefinementPromptBuilder.build(request: request)
         let refinedText = try await provider.complete(prompt: prompt)
         logger.log(.info, "文本优化完成", fields: [.int("original_length", request.text.count), .int("refined_length", refinedText.count)])
         return RefinementResponse(
@@ -297,10 +294,7 @@ package final class DefaultLLMService: LLMService, Sendable {
             _ = await analyzeContent(request, configuration: configuration)
         }
 
-        let prompt = RefinementPromptBuilder.build(
-            text: request.text,
-            customPrompt: request.customPrompt
-        )
+        let prompt = RefinementPromptBuilder.build(request: request)
         let stream = try await provider.completeStreaming(prompt: prompt)
         return AsyncThrowingStream { continuation in
             Task { @Sendable in

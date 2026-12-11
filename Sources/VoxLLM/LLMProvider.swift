@@ -54,6 +54,12 @@ public protocol LLMProvider: AnyObject, Sendable {
 
     // MARK: - 通用文本完成
 
+    /// Warm a provider/model cache. Providers that do not support prewarming may no-op.
+    func prewarm(systemPrompt: String, staticContext: String?, cacheKey: String) async throws
+
+    /// Complete and decode a structured JSON response.
+    func completeJSON<T: Decodable & Sendable>(prompt: String, as type: T.Type) async throws -> T
+
     /// 通用文本完成
     ///
     /// 使用 LLM 生成文本响应，适用于任何需要文本生成的场景。

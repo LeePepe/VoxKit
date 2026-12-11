@@ -81,16 +81,18 @@ public enum JSONValue: Codable, Sendable, Equatable, Hashable {
 public enum FailurePolicy: Codable, Sendable, Equatable, Hashable {
     case fail
     case fallback(nodeID: String)
+    case fallbackChain([String])
     case defaultValue(JSONValue)
 
-    private enum CodingKeys: String, CodingKey { case kind, nodeID, value }
-    private enum Kind: String, Codable { case fail, fallback, defaultValue }
+    private enum CodingKeys: String, CodingKey { case kind, nodeID, nodeIDs, value }
+    private enum Kind: String, Codable { case fail, fallback, fallbackChain, defaultValue }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         switch try container.decode(Kind.self, forKey: .kind) {
         case .fail: self = .fail
         case .fallback: self = .fallback(nodeID: try container.decode(String.self, forKey: .nodeID))
+        case .fallbackChain: self = .fallbackChain(try container.decode([String].self, forKey: .nodeIDs))
         case .defaultValue: self = .defaultValue(try container.decode(JSONValue.self, forKey: .value))
         }
     }
@@ -102,6 +104,9 @@ public enum FailurePolicy: Codable, Sendable, Equatable, Hashable {
         case .fallback(let nodeID):
             try container.encode(Kind.fallback, forKey: .kind)
             try container.encode(nodeID, forKey: .nodeID)
+        case .fallbackChain(let nodeIDs):
+            try container.encode(Kind.fallbackChain, forKey: .kind)
+            try container.encode(nodeIDs, forKey: .nodeIDs)
         case .defaultValue(let value):
             try container.encode(Kind.defaultValue, forKey: .kind)
             try container.encode(value, forKey: .value)

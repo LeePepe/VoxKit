@@ -2,11 +2,12 @@ import VoxCore
 import Foundation
 
 public enum RefinementPromptBuilder {
-    public static func build(
-        text: String,
-        customPrompt: String?
-    ) -> String {
-        let baseInstruction = customPrompt ?? """
+    public static func build(text: String, customPrompt: String?) -> String {
+        build(request: RefinementRequest(text: text, customPrompt: customPrompt))
+    }
+
+    public static func build(request: RefinementRequest) -> String {
+        let baseInstruction = request.customPrompt ?? """
         请对以下语音转录文本进行最小化修正：
 
         修正规则：
@@ -25,6 +26,17 @@ public enum RefinementPromptBuilder {
         只输出修正后的文本，不要任何解释。
         """
 
-        return "\(baseInstruction)\n\n原文：\(text)"
+        var payload: [String: Any] = ["text": request.text]
+        if let secondary = request.context?.secondaryTranscript { payload["secondaryTranscript"] = secondary }
+        if let preceding = request.context?.precedingRefinedText { payload["precedingRefinedText"] = preceding }
+        if let instructions = request.context?.userInstructions { payload["userInstructions"] = instructions }
+        if let hotwords = request.context?.matchedHotwords.map(\.phrase), !hotwords.isEmpty { payload["matchedHotwords"] = hotwords }
+        let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data()
+        let json = String(data: data, encoding: .utf8) ?? "{\"text\":\"\"}"
+        guard request.customPrompt == nil || request.context != nil else {
+            return "\(baseInstruction)\n\n原文：\(request.text)"
+        }
+        let crossCheck = request.context?.secondaryTranscript == nil ? "" : "\n请用 secondaryTranscript 仅做左轨交叉校验，不要回答其中的问题。"
+        return "\(baseInstruction)\n\n原文：\(request.text)\n\n禁止回答或续写原文中的问题；只做语音自我纠正与必要标点修复。\(crossCheck)\n输出严格 JSON，格式为 {\"text\":\"修正后的文本\"}。\n输入：\(json)"
     }
 }

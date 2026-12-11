@@ -182,7 +182,12 @@ public extension WorkflowDefinition {
                     throw WorkflowValidationError(code: .portTypeMismatch, nodeID: node.id)
                 }
             }
-            if case .fallback(let fallbackID) = node.onFailure {
+            let fallbackIDs: [String] = switch node.onFailure {
+            case .fallback(let id): [id]
+            case .fallbackChain(let ids): ids
+            default: []
+            }
+            for fallbackID in fallbackIDs {
                 guard let fallback = byID[fallbackID], let fallbackSignature = registry.signature(for: fallback.kind) else {
                     throw WorkflowValidationError(code: .danglingReference, nodeID: node.id)
                 }
@@ -196,7 +201,11 @@ public extension WorkflowDefinition {
         var edges = Dictionary(nodes.map { ($0.id, [String]()) }, uniquingKeysWith: { _, latest in latest })
         for node in nodes {
             var dependencies = node.inputs.map(\.nodeID)
-            if case .fallback(let fallbackID) = node.onFailure { dependencies.append(fallbackID) }
+            switch node.onFailure {
+            case .fallback(let id): dependencies.append(id)
+            case .fallbackChain(let ids): dependencies.append(contentsOf: ids)
+            default: break
+            }
             for dependency in Set(dependencies) {
                 edges[dependency, default: []].append(node.id)
                 indegree[node.id, default: 0] += 1

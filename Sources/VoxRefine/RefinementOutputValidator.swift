@@ -1,0 +1,20 @@
+import Foundation
+
+public struct RefinementOutputValidator: Sendable {
+    public let maximumDivergenceMultiplier: Int
+    public init(maximumDivergenceMultiplier: Int = 3) { self.maximumDivergenceMultiplier = maximumDivergenceMultiplier }
+
+    public func validated(_ output: String, raw: String) -> String {
+        let candidate = Self.extractText(output)
+        guard !candidate.isEmpty else { return raw }
+        guard candidate.count < 48 || candidate.count <= raw.count * maximumDivergenceMultiplier else { return raw }
+        return candidate
+    }
+
+    private static func extractText(_ output: String) -> String {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = trimmed.data(using: .utf8), let object = try? JSONSerialization.jsonObject(with: data) else { return "" }
+        if let value = object as? [String: Any], let text = value["text"] as? String { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return ""
+    }
+}
