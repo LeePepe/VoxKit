@@ -8,17 +8,18 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     fileprivate enum Rail: Sendable { case local, apple }
     private let local: any SpeechSessionSource
     private let apple: any SpeechSessionSource
-    private let localLoading: (any ModelLoadingStateProviding)?
-    private let rail = RailBox()
+    private let localLoading: any ModelLoadingStateProviding
+    private let rail = RailState()
 
-    public init(local: any SpeechSessionSource, apple: any SpeechSessionSource) {
+    public init(local: any SpeechSessionSource, apple: any SpeechSessionSource,
+                localLoading: any ModelLoadingStateProviding? = nil) {
         self.local = local
         self.apple = apple
-        self.localLoading = local as? any ModelLoadingStateProviding
+        self.localLoading = localLoading ?? (local as? any ModelLoadingStateProviding) ?? IdleModelLoadingState()
     }
 
     private var preferredSource: any SpeechSessionSource {
-        guard localLoading?.modelLoadingState == .ready else { return apple }
+        guard localLoading.modelLoadingState == .ready else { return apple }
         return local
     }
 
@@ -42,12 +43,12 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         rail.value = selected
         do {
             let session = try await source.startSession(language: language)
-            return FallbackSpeechSession(primary: session, language: language, local: local, apple: apple, rail: rail)
+            return FallbackSpeechSession(primary: session, language: language, apple: apple, rail: rail)
         } catch {
             guard selected == .local, !(error is CancellationError) else { throw error }
             rail.value = .apple
             let session = try await apple.startSession(language: language)
-            return FallbackSpeechSession(primary: session, language: language, local: local, apple: apple, rail: rail)
+            return FallbackSpeechSession(primary: session, language: language, apple: apple, rail: rail)
         }
     }
 
@@ -70,14 +71,21 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         try await source.completeQuickRecordingRelease(snapshot)
     }
 
-    public var modelLoadingState: ModelLoadingState { localLoading?.modelLoadingState ?? .idle }
-    public func modelLoadingStates() -> AsyncStream<ModelLoadingState> {
-        localLoading?.modelLoadingStates() ?? AsyncStream { continuation in continuation.yield(.idle); continuation.finish() }
+    public var modelLoadingState: ModelLoadingState { localLoading.modelLoadingState }
+    public func modelLoadingStates() -> AsyncStream<ModelLoadingState> { localLoading.modelLoadingStates() }
+}
+
+private final class RailState: @unchecked Sendable {
+    private let state = Mutex<SenseVoiceAppleFallbackSource.Rail?>(nil)
+    var value: SenseVoiceAppleFallbackSource.Rail? {
+        get { state.withLock { $0 } }
+        set { state.withLock { $0 = newValue } }
     }
 }
 
-private final class RailBox: @unchecked Sendable {
-    var value: SenseVoiceAppleFallbackSource.Rail?
+private final class IdleModelLoadingState: ModelLoadingStateProviding, Sendable {
+    var modelLoadingState: ModelLoadingState { .idle }
+    func modelLoadingStates() -> AsyncStream<ModelLoadingState> { AsyncStream { $0.yield(.idle); $0.finish() } }
 }
 
 private final class FallbackSpeechSession: SpeechSession, @unchecked Sendable {
@@ -85,8 +93,8 @@ private final class FallbackSpeechSession: SpeechSession, @unchecked Sendable {
     private let active = Mutex<any SpeechSession?>(nil)
     private var task: Task<Void, Never>!
 
-    init(primary: any SpeechSession, language: Locale, local: any SpeechSessionSource,
-         apple: any SpeechSessionSource, rail: RailBox) {
+    init(primary: any SpeechSession, language: Locale,
+         apple: any SpeechSessionSource, rail: RailState) {
         let pair = AsyncThrowingStream<TranscriptionEvent, Error>.makeStream()
         stream = pair.stream
         active.withLock { $0 = primary }
@@ -98,6 +106,7 @@ private final class FallbackSpeechSession: SpeechSession, @unchecked Sendable {
                 pair.continuation.finish(throwing: CancellationError())
             } catch {
                 do {
+                    await primary.stop()
                     let fallback = try await apple.startSession(language: language)
                     rail.value = .apple
                     active.withLock { $0 = fallback }
@@ -112,6 +121,16 @@ private final class FallbackSpeechSession: SpeechSession, @unchecked Sendable {
     func events() -> AsyncThrowingStream<TranscriptionEvent, Error> { stream }
     func pause() async { await active.withLock { $0 }?.pause() }
     func resume() async { await active.withLock { $0 }?.resume() }
-    func stop() async { task.cancel(); await active.withLock { $0 }?.stop() }
-    func cancel() async { task.cancel(); await active.withLock { $0 }?.cancel() }
+    func stop() async {
+        task.cancel()
+        let session = active.withLock { $0 }
+        await session?.stop()
+        active.withLock { $0 = nil }
+    }
+    func cancel() async {
+        task.cancel()
+        let session = active.withLock { $0 }
+        await session?.cancel()
+        active.withLock { $0 = nil }
+    }
 }

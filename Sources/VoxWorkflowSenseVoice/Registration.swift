@@ -1,4 +1,5 @@
 import VoxCore
+import VoxLLM
 import VoxSpeech
 import VoxWorkflow
 import VoxSpeechSenseVoice
@@ -30,6 +31,16 @@ public struct SenseVoiceWorkflowConfiguration: Sendable {
 
     public func speechFactories() -> [NodeKindID: any SpeechSessionFactory] {
         [.speechSenseVoiceLocal: sourceFactory]
+    }
+
+    public func makeRuntimeConfiguration(
+        logger: any VoxLogger = NoopVoxLogger(),
+        telemetry: any VoxTelemetry = NoopVoxTelemetry(),
+        providers: [LLMProviderType: any LLMProvider] = [:],
+        merger: (any TranscriptionMerger)? = nil
+    ) -> WorkflowExecutionConfiguration {
+        WorkflowExecutionConfiguration(providers: providers, merger: merger,
+                                       speechFactories: speechFactories(), logger: logger, telemetry: telemetry)
     }
 }
 

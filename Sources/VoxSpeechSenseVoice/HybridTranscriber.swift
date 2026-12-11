@@ -33,7 +33,8 @@ public final class HybridLocalSenseVoiceTranscriber: SpeechAvailabilityProviding
         fallback = SenseVoiceAppleFallbackSource(
             local: core,
             apple: AppleSpeechTranscriber(locale: Locale(identifier: "zh-Hans"), logger: logger,
-                                          storageLocations: storageLocations)
+                                          storageLocations: storageLocations),
+            localLoading: modelStore
         )
     }
 
