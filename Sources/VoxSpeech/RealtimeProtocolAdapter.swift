@@ -47,17 +47,22 @@ private func jsonData(_ object: [String: Any]) throws -> Data {
     return try JSONSerialization.data(withJSONObject: object)
 }
 
+private func stableItemID(_ object: [String: Any]) -> String {
+    (object["item_id"] as? String) ?? (object["utterance_id"] as? String) ?? (object["id"] as? String) ?? "default"
+}
+
 private func parseOpenAI(_ data: Data) throws -> RealtimeProtocolEvent? {
     guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
           let type = object["type"] as? String else { throw RealtimeAdapterError.invalidFrame }
+    let itemID = stableItemID(object)
     switch type {
-    case "session.updated": return .init(kind: .ready)
+    case "session.updated": return .init(kind: .ready, itemID: itemID)
     case "conversation.item.input_audio_transcription.delta":
-        return .init(kind: .partial, text: object["delta"] as? String, itemID: object["item_id"] as? String)
+        return .init(kind: .partial, text: object["delta"] as? String, itemID: itemID)
     case "conversation.item.input_audio_transcription.completed":
-        return .init(kind: .final, text: object["transcript"] as? String, itemID: object["item_id"] as? String)
-    case "input_audio_buffer.committed": return .init(kind: .completed, itemID: object["item_id"] as? String)
-    case "error", "conversation.item.input_audio_transcription.failed": return .init(kind: .failure)
+        return .init(kind: .final, text: object["transcript"] as? String, itemID: itemID)
+    case "input_audio_buffer.committed": return .init(kind: .completed, itemID: itemID)
+    case "error", "conversation.item.input_audio_transcription.failed": return .init(kind: .failure, itemID: itemID)
     default: return nil
     }
 }
@@ -138,9 +143,10 @@ private func parseGeneric(_ data: Data) throws -> RealtimeProtocolEvent? {
     guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
           let type = object["type"] as? String else { throw RealtimeAdapterError.invalidFrame }
     let text = (object["text"] as? String) ?? (object["transcript"] as? String)
-    if type.localizedCaseInsensitiveContains("error") { return .init(kind: .failure) }
-    if type.localizedCaseInsensitiveContains("ready") || type.localizedCaseInsensitiveContains("started") { return .init(kind: .ready) }
-    if type.localizedCaseInsensitiveContains("final") || type.localizedCaseInsensitiveContains("completed") { return .init(kind: .final, text: text) }
-    if text != nil { return .init(kind: .partial, text: text) }
+    let itemID = stableItemID(object)
+    if type.localizedCaseInsensitiveContains("error") { return .init(kind: .failure, itemID: itemID) }
+    if type.localizedCaseInsensitiveContains("ready") || type.localizedCaseInsensitiveContains("started") { return .init(kind: .ready, itemID: itemID) }
+    if type.localizedCaseInsensitiveContains("final") || type.localizedCaseInsensitiveContains("completed") { return .init(kind: .final, text: text, itemID: itemID) }
+    if text != nil { return .init(kind: .partial, text: text, itemID: itemID) }
     return nil
 }
