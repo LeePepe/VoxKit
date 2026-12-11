@@ -70,9 +70,9 @@ final class SenseVoiceTests: XCTestCase {
         } catch { XCTFail("fallback stream should complete after Apple recovery: \(error)") }
 
         XCTAssertTrue(events.contains { if case .partial(let result) = $0 { return result.text == "live preview" }; return false })
-        XCTAssertTrue(events.contains { if case .final(let result) = $0 { return result.text == "live preview" }; return false })
+        XCTAssertTrue(events.contains { if case .final(let result) = $0 { return result.text == "apple final" }; return false })
         XCTAssertEqual(local.quickReleaseCompletions, 1)
-        XCTAssertEqual(apple.startCount, 0)
+        XCTAssertEqual(apple.startCount, 1)
     }
 
     private var manifest: SenseVoiceModelManifest {

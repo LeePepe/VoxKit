@@ -93,6 +93,7 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
 
     public func atomicallyActivate(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws {
         let activation = directory.appendingPathComponent(".sensevoice-activation-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: activation) }
         try createDirectory(at: activation)
         try FileManager.default.moveItem(at: model, to: activation.appendingPathComponent(modelFileName))
         try FileManager.default.moveItem(at: tokens, to: activation.appendingPathComponent(tokensFileName))
