@@ -49,14 +49,13 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                     let secondary = SessionAttempt(session: DefaultRealtimeTranscriptionSession(config: config, adapter: AzureRealtimeAdapter(configuration: config), onPartial: onPartial))
                     try await primary.start(language: language.identifier)
                     try await secondary.start(language: language.identifier)
-                    await health.recordSuccess(for: .openAIRealtime)
-                    try await rotation.attach(language: language.identifier, attempt: primary)
+                    try await rotation.attach(language: language.identifier, attempt: primary, alreadyStarted: true)
                     for try await snapshot in stream {
                         try Task.checkCancellation()
                         let chunk = try converter.convert(snapshot)
                         if !chunk.isEmpty {
                             _ = replay.append(chunk)
-                            try await primary.send(chunk)
+                            try await rotation.send(chunk)
                             try await secondary.send(chunk)
                             let stalled = await rotation.isStalled()
                             let hardRotate = await rotation.shouldHardRotate()
@@ -68,9 +67,9 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         }
                     }
                     let tail = try converter.finish()
-                    if !tail.isEmpty { _ = replay.append(tail); try await primary.send(tail); try await secondary.send(tail) }
+                    if !tail.isEmpty { _ = replay.append(tail); try await rotation.send(tail); try await secondary.send(tail) }
                     let results = try await withThrowingTaskGroup(of: (ASRProviderID, String).self) { group in
-                        group.addTask { (ASRProviderID.openAIRealtime, try await primary.finish()) }
+                        group.addTask { (ASRProviderID.openAIRealtime, try await rotation.finish()) }
                         group.addTask { (ASRProviderID.azureRealtime, try await secondary.finish()) }
                         let result = try await group.next()!
                         group.cancelAll(); return result
