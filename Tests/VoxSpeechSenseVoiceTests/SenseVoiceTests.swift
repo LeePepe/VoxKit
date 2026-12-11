@@ -1,0 +1,65 @@
+import CryptoKit
+import XCTest
+@testable import VoxSpeechSenseVoice
+import VoxCore
+import VoxWorkflow
+import VoxWorkflowSenseVoice
+
+final class SenseVoiceTests: XCTestCase {
+    func testManifestAndEngineRejectNonFiniteAudio() async throws {
+        let runtime = TestRuntime()
+        let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: TestDownloader(), fileSystem: TestFileSystem())
+        let engine = SherpaOnnxSenseVoiceEngine(store: store, runtime: runtime)
+        try await engine.prepare()
+        do {
+            _ = try await engine.transcribe(pcm16: [.nan], sampleRate: 16_000)
+            XCTFail("Expected invalid audio")
+        } catch let error as SenseVoiceEngineError {
+            XCTAssertEqual(error, .invalidAudio)
+        }
+    }
+
+    func testStoreVerifiesBothFilesBeforeReady() async throws {
+        let fileSystem = TestFileSystem()
+        let downloader = TestDownloader()
+        let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: downloader, fileSystem: fileSystem)
+        let paths = try await store.prepare()
+        XCTAssertEqual(store.modelLoadingState, .ready)
+        XCTAssertEqual(paths.modelURL.lastPathComponent, "sensevoice-small-int8.onnx")
+        XCTAssertEqual(downloader.downloaded, ["model", "tokens"])
+    }
+
+    func testWorkflowPresetRegistersSenseVoiceKind() {
+        XCTAssertEqual(NodeKindID.speechSenseVoiceLocal.rawValue, "speech.sensevoice.local")
+    }
+
+    private var manifest: SenseVoiceModelManifest {
+        SenseVoiceModelManifest(modelURL: URL(string: "https://example.invalid/model")!, tokensURL: URL(string: "https://example.invalid/tokens")!, modelSHA256: TestFileSystem.modelHash, tokensSHA256: TestFileSystem.tokensHash)
+    }
+}
+
+private struct TestRuntime: SherpaOnnxSenseVoiceRuntime {
+    func load(modelURL: URL, tokensURL: URL) async throws {}
+    func transcribe(pcm16: [Float], sampleRate: Int) async throws -> String { "ok" }
+}
+
+private final class TestDownloader: SenseVoiceModelDownloading, @unchecked Sendable {
+    private(set) var downloaded: [String] = []
+    func download(from source: URL, to destination: URL, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
+        downloaded.append(source.absoluteString.contains("model") ? "model" : "tokens")
+        progress(1, 1)
+    }
+}
+
+private final class TestFileSystem: SenseVoiceFileSystem, @unchecked Sendable {
+    static let modelHash = String(repeating: "a", count: 64)
+    static let tokensHash = String(repeating: "b", count: 64)
+    private var installed = false
+    func fileExists(at url: URL) -> Bool { installed }
+    func createDirectory(at url: URL) throws {}
+    func removeItem(at url: URL) throws { installed = false }
+    func replaceItem(at destination: URL, with source: URL) throws { installed = true }
+    func sha256(of url: URL) throws -> String {
+        url.lastPathComponent.contains("onnx") || url.pathExtension == "part" && url.lastPathComponent.contains("onnx") ? Self.modelHash : Self.tokensHash
+    }
+}
