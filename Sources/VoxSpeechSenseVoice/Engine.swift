@@ -7,6 +7,21 @@ public protocol SenseVoiceEngine: Sendable {
     func transcribe(pcm16: [Float], sampleRate: Double) async throws -> String
 }
 
+public struct SenseVoicePCM16: Sendable, Equatable {
+    public let samples: [Float]
+    public let sampleRate: Double
+    public let channelCount: Int
+
+    public init(samples: [Float], sampleRate: Double, channelCount: Int = 1) throws {
+        guard sampleRate == 16_000, channelCount == 1, samples.allSatisfy({ $0.isFinite }) else {
+            throw SenseVoiceEngineError.invalidAudio
+        }
+        self.samples = samples
+        self.sampleRate = sampleRate
+        self.channelCount = channelCount
+    }
+}
+
 public enum SenseVoiceEngineError: Error, Sendable, Equatable {
     case unavailable
     case modelNotReady
@@ -40,8 +55,8 @@ public actor SherpaOnnxSenseVoiceEngine: SenseVoiceEngine {
     public func transcribe(pcm16: [Float], sampleRate: Double) async throws -> String {
         guard let runtime else { throw SenseVoiceEngineError.unavailable }
         guard prepared else { throw SenseVoiceEngineError.modelNotReady }
-        guard sampleRate > 0, pcm16.allSatisfy({ $0.isFinite }) else { throw SenseVoiceEngineError.invalidAudio }
-        return try await runtime.transcribe(pcm16: pcm16, sampleRate: 16_000)
+        let audio = try SenseVoicePCM16(samples: pcm16, sampleRate: sampleRate)
+        return try await runtime.transcribe(pcm16: audio.samples, sampleRate: 16_000)
     }
 }
 
@@ -57,8 +72,9 @@ public struct SenseVoiceBatchTranscriber: Sendable {
             throw SenseVoiceEngineError.invalidAudio
         }
         try file.read(into: buffer)
-        guard let channels = buffer.floatChannelData else { throw SenseVoiceEngineError.invalidAudio }
+        guard format.sampleRate == 16_000, format.channelCount == 1,
+              let channels = buffer.floatChannelData else { throw SenseVoiceEngineError.invalidAudio }
         let samples = Array(UnsafeBufferPointer(start: channels[0], count: Int(buffer.frameLength)))
-        return try await engine.transcribe(pcm16: samples, sampleRate: format.sampleRate)
+        return try await engine.transcribe(pcm16: samples, sampleRate: 16_000)
     }
 }

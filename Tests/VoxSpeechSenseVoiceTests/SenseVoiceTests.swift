@@ -31,6 +31,23 @@ final class SenseVoiceTests: XCTestCase {
 
     func testWorkflowPresetRegistersSenseVoiceKind() {
         XCTAssertEqual(NodeKindID.speechSenseVoiceLocal.rawValue, "speech.sensevoice.local")
+        let registry = NodeRegistry(registerBuiltIns: false)
+        let label = WorkflowSenseVoice.registerNodes(in: registry)
+        XCTAssertEqual(label, .custom(index: 0))
+        XCTAssertNotNil(registry.signature(for: .speechSenseVoiceLocal))
+    }
+
+    func testBadChecksumDoesNotBecomeReady() async throws {
+        let fileSystem = TestFileSystem(modelHash: String(repeating: "c", count: 64))
+        let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: TestDownloader(), fileSystem: fileSystem)
+        do { _ = try await store.prepare(); XCTFail("Expected checksum failure") }
+        catch let error as SenseVoiceModelStoreError { XCTAssertEqual(error, .invalidChecksum(file: .model)) }
+        XCTAssertNotEqual(store.modelLoadingState, .ready)
+    }
+
+    func testInputRequiresMono16k() {
+        XCTAssertThrowsError(try SenseVoicePCM16(samples: [0], sampleRate: 8_000))
+        XCTAssertThrowsError(try SenseVoicePCM16(samples: [0], sampleRate: 16_000, channelCount: 2))
     }
 
     private var manifest: SenseVoiceModelManifest {
@@ -54,12 +71,15 @@ private final class TestDownloader: SenseVoiceModelDownloading, @unchecked Senda
 private final class TestFileSystem: SenseVoiceFileSystem, @unchecked Sendable {
     static let modelHash = String(repeating: "a", count: 64)
     static let tokensHash = String(repeating: "b", count: 64)
+    private let expectedModelHash: String
     private var installed = false
+    init(modelHash: String = String(repeating: "a", count: 64)) { expectedModelHash = modelHash }
     func fileExists(at url: URL) -> Bool { installed }
     func createDirectory(at url: URL) throws {}
     func removeItem(at url: URL) throws { installed = false }
     func replaceItem(at destination: URL, with source: URL) throws { installed = true }
+    func atomicallyActivate(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws { installed = true }
     func sha256(of url: URL) throws -> String {
-        url.lastPathComponent.contains("onnx") || url.pathExtension == "part" && url.lastPathComponent.contains("onnx") ? Self.modelHash : Self.tokensHash
+        url.lastPathComponent.contains("model") ? expectedModelHash : Self.tokensHash
     }
 }
