@@ -9,6 +9,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
     private let onPartial: @Sendable (String) -> Void
     private let onFallback: @Sendable () -> Void
     private let health: ProviderHealthTracker
+    private let clock: RealtimeClock
     private let stream: AsyncThrowingStream<RealtimeAudioSnapshot, Error>
     private let continuation: AsyncThrowingStream<RealtimeAudioSnapshot, Error>.Continuation
     private let worker = Mutex(State())
@@ -22,11 +23,13 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
     package init(config: AzureRealtimeTranscriptionConfig,
                  onPartial: @escaping @Sendable (String) -> Void,
                  onFallback: @escaping @Sendable () -> Void,
-                 health: ProviderHealthTracker = ProviderHealthTracker()) {
+                 health: ProviderHealthTracker = ProviderHealthTracker(),
+                 clock: RealtimeClock = .init()) {
         self.config = config
         self.onPartial = onPartial
         self.onFallback = onFallback
         self.health = health
+        self.clock = clock
         let pair = AsyncThrowingStream<RealtimeAudioSnapshot, Error>.makeStream(bufferingPolicy: .bufferingOldest(128))
         stream = pair.stream
         continuation = pair.continuation
@@ -40,9 +43,9 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
         worker.withLock { state in
             guard state.task == nil, !state.cancelled else { return }
             let stream = self.stream
-            state.task = Task { [config, onPartial, onFallback, health, replay, stream] in
+            state.task = Task { [config, onPartial, onFallback, health, clock, replay, stream] in
                 let converter = RealtimePCMConverter(targetSampleRate: 24_000)
-                let rotation = RotatingRealtimeSession(replay: replay)
+                let rotation = RotatingRealtimeSession(replay: replay, clock: clock)
                 do {
                     await rotation.begin(language: language.identifier)
                     let primary = SessionAttempt(session: DefaultRealtimeTranscriptionSession(config: config, adapter: OpenAIRealtimeAdapter(configuration: config), onPartial: onPartial))
