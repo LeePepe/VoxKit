@@ -47,15 +47,26 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                     await rotation.begin(language: language.identifier)
                     let primary = SessionAttempt(session: DefaultRealtimeTranscriptionSession(config: config, adapter: OpenAIRealtimeAdapter(configuration: config), onPartial: onPartial))
                     let secondary = SessionAttempt(session: DefaultRealtimeTranscriptionSession(config: config, adapter: AzureRealtimeAdapter(configuration: config), onPartial: onPartial))
-                    try await primary.start(language: language.identifier)
-                    try await secondary.start(language: language.identifier)
-                    try await rotation.attach(language: language.identifier, attempt: primary, alreadyStarted: true)
+                    let primaryStarted: Bool
+                    do { try await primary.start(language: language.identifier); primaryStarted = true }
+                    catch { await health.recordFailure(for: .openAIRealtime); primaryStarted = false }
+                    let active: SessionAttempt
+                    let backup: SessionAttempt?
+                    if primaryStarted {
+                        active = primary
+                        backup = (try? await secondary.start(language: language.identifier)) == nil ? nil : secondary
+                    } else {
+                        try await secondary.start(language: language.identifier)
+                        active = secondary
+                        backup = nil
+                    }
+                    try await rotation.attach(language: language.identifier, attempt: active, alreadyStarted: true)
                     for try await snapshot in stream {
                         try Task.checkCancellation()
                         let chunk = try converter.convert(snapshot)
                         if !chunk.isEmpty {
                             try await rotation.send(chunk)
-                            try? await secondary.send(chunk)
+                            if let backup { try? await backup.send(chunk) }
                             let stalled = await rotation.isStalled()
                             let hardRotate = await rotation.shouldHardRotate()
                             if stalled || hardRotate {
@@ -66,7 +77,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         }
                     }
                     let tail = try converter.finish()
-                    if !tail.isEmpty { try await rotation.send(tail); try? await secondary.send(tail) }
+                    if !tail.isEmpty { try await rotation.send(tail); if let backup { try? await backup.send(tail) } }
                     let primaryResult = try await rotation.finish()
                     await health.recordSuccess(for: .openAIRealtime)
                     return primaryResult

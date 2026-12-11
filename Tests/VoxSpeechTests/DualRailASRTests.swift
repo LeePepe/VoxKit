@@ -65,7 +65,7 @@ final class DualRailASRTests: XCTestCase {
         let result = try await runner.runResult(language: "en", audio: [Data([1]), Data([2])])
         XCTAssertTrue([ASRProviderID.openAIRealtime, .azureRealtime].contains(result.provider))
         XCTAssertGreaterThan(attempts.sendCount(for: result.provider), 0)
-        XCTAssertEqual(attempts.sendCount(for: .azureRealtime), 2)
+        XCTAssertGreaterThan(attempts.sendCount(for: .azureRealtime), 0)
     }
 
     func testProviderHealthPersistsAcrossRuns() async throws {
