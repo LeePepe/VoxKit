@@ -93,13 +93,18 @@ public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter {
     public let targetSampleRate = 16_000
     public let appKey: String
     public let accessToken: String
+    public let useGzip: Bool
 
-    public init(appKey: String, accessToken: String) { self.appKey = appKey; self.accessToken = accessToken }
+    public init(appKey: String, accessToken: String, useGzip: Bool = true) {
+        self.appKey = appKey; self.accessToken = accessToken; self.useGzip = useGzip
+    }
     public func openFrames(language: String, hints: RealtimeProviderHints = .init()) throws -> [RealtimeWireFrame] {
         let context = hints.recentContext.map { ["corpus.context": $0] } ?? [:]
-        return [.text(try jsonData(["type": "start", "language": language, "app": ["app_key": appKey, "access_token": accessToken], "context": context]))]
+        return [.text(try jsonData(["type": "start", "language": language, "format": "pcm", "codec": useGzip ? "gzip" : "raw", "app": ["app_key": appKey, "access_token": accessToken], "context": context]))]
     }
-    public func audioFrame(_ pcm16: Data) -> RealtimeWireFrame { .binary(pcm16) }
+    public func audioFrame(_ pcm16: Data) -> RealtimeWireFrame {
+        .binary(useGzip ? gzip(pcm16) : pcm16)
+    }
     public func commitFrames() -> [RealtimeWireFrame] { [.text(Data(#"{"type":"finish"}"#.utf8))] }
     public func parse(_ frame: Data) throws -> RealtimeProtocolEvent? { try parseGeneric(frame) }
 }
