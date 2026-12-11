@@ -22,9 +22,9 @@ public extension Preset {
     static let quickDictation = Preset(
         id: "quick.dictation",
         speech: WorkflowDefinition(entry: .speech) {
-            NodeSpec(id: "capture", kind: .captureMicrophone)
-            NodeSpec(id: "apple", kind: .speechApple, inputs: [PortRef(nodeID: "capture", port: "audio")])
-            NodeSpec(id: "azureRealtime", kind: .speechAzureRealtime, inputs: [PortRef(nodeID: "capture", port: "audio")],
+            NodeSpec(id: "capture", kind: .captureMicrophone, params: ["quick.dictation": .bool(true)])
+            NodeSpec(id: "apple", kind: .speechApple, inputs: [PortRef(nodeID: "capture", port: "audio")], params: ["quick.dictation": .bool(true)])
+            NodeSpec(id: "azureRealtime", kind: .speechAzureRealtime, inputs: [PortRef(nodeID: "capture", port: "audio")], params: ["quick.dictation": .bool(true)],
                      onFailure: .fallbackChain(["azureBatch", "apple"]))
             NodeSpec(id: "azureBatch", kind: .speechAzureBatch, inputs: [PortRef(nodeID: "capture", port: "audio")],
                      onFailure: .fallback(nodeID: "apple"))

@@ -12,6 +12,7 @@ public enum WorkflowEvent: Sendable, Equatable {
     case nodeFinished(label: VoxLabel)
     case nodeFailed(label: VoxLabel, reason: VoxLabel)
     case refinedChunk(String)
+    case refinementReady(text: String, context: RefinementContext)
     case completed(RefinementResponse?)
 }
 

@@ -70,6 +70,23 @@ public final class WorkflowRuntime: Sendable {
         return (stream, task)
     }
 
+    /// Executes the quick-dictation speech rail and hands both rail results into one refine call.
+    public func quickDictation(input: WorkflowNodeValue = .none) async throws -> RefinementResponse {
+        let events = try await execute(Preset.quickDictation.speech, input: input)
+        var primary: String?
+        var secondary: String?
+        for event in events {
+            guard case .refinementReady(let text, let context) = event else { continue }
+            if let value = context.secondaryTranscript { secondary = value }
+            else { primary = text }
+        }
+        guard let primary else { throw WorkflowRuntimeError.nodeFailed }
+        return try await refine(
+            RefinementRequest(text: primary, context: RefinementContext(secondaryTranscript: secondary)),
+            preset: .quickDictation
+        )
+    }
+
     public func refine(_ request: RefinementRequest, preset: Preset = .default) async throws -> RefinementResponse {
         configuration.logger.info("开始文本优化", fields: [.int("text_length", request.text.count)])
         let events = try await execute(preset.refine, input: .refinementRequest(request))
