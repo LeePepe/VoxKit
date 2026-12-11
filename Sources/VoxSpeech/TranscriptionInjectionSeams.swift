@@ -178,12 +178,16 @@ package extension RealtimeSessionMaking {
 
 package struct DefaultRealtimeSessionMaker: RealtimeSessionMaking, Sendable {
     private let cancellation: @Sendable () async -> Void
-    package init() { cancellation = {} }
-    package init(cancellation: @escaping @Sendable () async -> Void) { self.cancellation = cancellation }
+    private let health: ProviderHealthTracker
+    package init() { cancellation = {}; health = ProviderHealthTracker() }
+    package init(cancellation: @escaping @Sendable () async -> Void, health: ProviderHealthTracker = ProviderHealthTracker()) {
+        self.cancellation = cancellation
+        self.health = health
+    }
     package func makePipeline(config: AzureRealtimeTranscriptionConfig,
                               onPartial: @escaping @Sendable (String) -> Void,
                               onFallback: @escaping @Sendable () -> Void) -> any RealtimePipelining {
-        return DualRailRealtimePipeline(config: config, onPartial: onPartial, onFallback: onFallback)
+        return DualRailRealtimePipeline(config: config, onPartial: onPartial, onFallback: onFallback, health: health)
     }
     package func cancelRightRail() async { await cancellation() }
 }
