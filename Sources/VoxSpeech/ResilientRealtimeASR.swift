@@ -110,7 +110,7 @@ public actor RotatingRealtimeSession {
     private var active: (any RealtimeASRAttempt)?
     private var language = ""
 
-    public init(replay: RingAudioReplayBuffer = RingAudioReplayBuffer(), clock: RealtimeClock = .init(),
+    public init(replay: RingAudioReplayBuffer = RingAudioReplayBuffer(seconds: 165), clock: RealtimeClock = .init(),
                 softRotation: Duration = .seconds(150), hardRotation: Duration = .seconds(165),
                 stallTimeout: Duration = .seconds(4), maximumReconnects: Int = 3) {
         self.replay = replay; self.clock = clock; self.softRotation = softRotation; self.hardRotation = hardRotation
@@ -159,7 +159,9 @@ public actor RotatingRealtimeSession {
         try await replacement.start(language: language)
         for chunk in replay.replay(from: replay.confirmedCursor) { try await replacement.send(chunk.pcm) }
         active = replacement
-        lastAudioAt = clock.now()
+        let now = clock.now()
+        startedAt = now
+        lastAudioAt = now
     }
 
     public func attach(language: String, attempt: any RealtimeASRAttempt) async throws {
@@ -266,10 +268,7 @@ public extension HedgedRealtimeASRRunner {
     private func executeResult(_ attempt: any RealtimeASRAttempt, provider: ASRProviderID, language: String, audio: [Data], recordAudio: Bool = true, alreadyStarted: Bool = false) async throws -> HedgedRealtimeResult {
         if !alreadyStarted { try await attempt.start(language: language) }
         for pcm in audio {
-            if recordAudio {
-                if let rotation { _ = await rotation.append(pcm) }
-                else { _ = replay.append(pcm) }
-            }
+            if recordAudio, rotation == nil { _ = replay.append(pcm) }
             try await attempt.send(pcm)
         }
         let result = try await attempt.finish()
