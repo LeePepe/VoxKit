@@ -121,22 +121,16 @@ private final class FallbackSpeechSession: SpeechSession, @unchecked Sendable {
                 pair.continuation.finish(throwing: CancellationError())
             } catch {
                 await primary.stop()
-                if let latestPreview, !latestPreview.text.isEmpty {
-                    let final = TranscriptionResult(text: latestPreview.text, type: .final,
-                                                     confidence: latestPreview.confidence,
-                                                     timestamp: latestPreview.timestamp,
-                                                     locale: latestPreview.locale)
-                    pair.continuation.yield(.final(final))
+                do {
+                    // The preview has already been forwarded as a partial event. Always
+                    // start Apple after a local failure so it can recover missing final audio.
+                    _ = latestPreview
+                    let fallback = try await apple.startSession(language: language)
+                    rail.value = .apple
+                    active.withLock { $0 = fallback }
+                    for try await event in fallback.events() { pair.continuation.yield(event) }
                     pair.continuation.finish()
-                } else {
-                    do {
-                        let fallback = try await apple.startSession(language: language)
-                        rail.value = .apple
-                        active.withLock { $0 = fallback }
-                        for try await event in fallback.events() { pair.continuation.yield(event) }
-                        pair.continuation.finish()
-                    } catch { pair.continuation.finish(throwing: error) }
-                }
+                } catch { pair.continuation.finish(throwing: error) }
             }
         }
     }
