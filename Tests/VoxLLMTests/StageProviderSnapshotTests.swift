@@ -59,6 +59,10 @@ final class StageProviderSnapshotTests: XCTestCase {
         XCTAssertEqual(RefinementOutputValidator().validated(cumulative.text, raw: "raw"), "rev")
         cumulative = RefinementStreamAccumulator(mode: .cumulative)
         cumulative.append("{\"text\":\"corrected\"}")
+        cumulative.append("")
+        XCTAssertEqual(cumulative.text, "")
+        XCTAssertEqual(RefinementOutputValidator().validated(cumulative.text, raw: "raw"), "raw")
+        cumulative.append("{\"text\":\"corrected\"}")
         XCTAssertEqual(RefinementOutputValidator().validated(cumulative.text, raw: "raw"), "corrected")
 
         var deltas = RefinementStreamAccumulator(mode: .delta)

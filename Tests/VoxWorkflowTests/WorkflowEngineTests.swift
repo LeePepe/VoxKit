@@ -118,6 +118,19 @@ import VoxSpeech
     #expect(calls.values.contains { $0.contains("输出严格 JSON") && $0.contains("{\"text\":\"raw\"}") })
 }
 
+@Test func testContextFreeCustomQuickPromptKeepsPlainFormatForBatchAndStreaming() async throws {
+    let calls = WorkflowCalls()
+    let runtime = WorkflowRuntime(configuration: workflowConfiguration(calls: calls, completionResult: "plain corrected"))
+    let request = RefinementRequest(text: "raw", customPrompt: "Keep the output plain")
+
+    let response = try await runtime.refine(request, preset: .quickDictation)
+    #expect(response.refinedText == "plain corrected")
+
+    let chunks = try await Array(runtime.refineStreaming(request, preset: .quickDictation))
+    #expect(chunks == ["re", "fined"])
+    #expect(calls.values.contains { $0.contains("Keep the output plain") && !$0.contains("输出严格 JSON") })
+}
+
 @Test func testDSLJSONAndPresetDefinitionsAreEqualAndRoundTripLosslessly() throws {
     let dsl = WorkflowDefinition(entry: .speech) {
         NodeSpec(id: "capture", kind: .captureMicrophone)

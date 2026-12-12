@@ -145,15 +145,18 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
         if context.node.params["analysis.skip"] != .string("true") {
             context.configuration.logger.info("内容分析完成", fields: [.int("entities_count", partial.entities?.count ?? 0), .int("tags_count", partial.tags?.count ?? 0)])
         }
+        let outputFormat: RefinementPromptBuilder.OutputFormat = request.context == nil ? .plainText : .json
         return WorkflowPrompt(request: request,
-            text: RefinementPromptBuilder.build(request: request),
-            analysis: partial, missingSteps: missing)
+            text: RefinementPromptBuilder.build(request: request, outputFormat: outputFormat),
+            outputFormat: outputFormat, analysis: partial, missingSteps: missing)
     }
 
     private func fastPrompt(context: WorkflowNodeContext) throws -> WorkflowPrompt {
         let request = try request(from: context)
-        return WorkflowPrompt(request: request, text: RefinementPromptBuilder.build(request: request, outputFormat: .json),
-            analysis: PartialAnalysis(), missingSteps: Set(AnalysisStep.allCases))
+        let outputFormat: RefinementPromptBuilder.OutputFormat = request.customPrompt == nil ? .json : .plainText
+        return WorkflowPrompt(request: request,
+            text: RefinementPromptBuilder.build(request: request, outputFormat: outputFormat),
+            outputFormat: outputFormat, analysis: PartialAnalysis(), missingSteps: Set(AnalysisStep.allCases))
     }
 
     private func complete(context: WorkflowNodeContext) async throws -> WorkflowNodeValue {
@@ -161,8 +164,7 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
         let type: LLMProviderType = context.node.kind == .llmAzure ? .azureFoundry : .appleIntelligence
         guard let provider = context.configuration.providers[type] else { throw WorkflowRuntimeError.nodeFailed }
         let text: String
-        let shouldValidateStructuredOutput = context.node.params["structured.output"] == .bool(true)
-            || prompt.request.context != nil
+        let shouldValidateStructuredOutput = prompt.outputFormat == .json
         if context.node.params["streaming"] == .bool(true) {
             var accumulator = RefinementStreamAccumulator(mode: provider.streamingChunksAreCumulative ? .cumulative : .delta)
             for try await chunk in try await provider.completeStreaming(prompt: prompt.text) {

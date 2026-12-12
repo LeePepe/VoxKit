@@ -19,6 +19,9 @@ final class ContextRefinementTests: XCTestCase {
         XCTAssertEqual(IncrementalRefinementBuffer.join("hello", "lo world"), "hello world")
         XCTAssertEqual(IncrementalRefinementBuffer.join("Hello.", "Hello. World"), "Hello. World")
         XCTAssertEqual(IncrementalRefinementBuffer.join("I am", "moving"), "I am moving")
+        XCTAssertEqual(IncrementalRefinementBuffer.join("the cat", "ate dinner"), "the cat ate dinner")
+        XCTAssertEqual(IncrementalRefinementBuffer.join("I am", "amazing"), "I am amazing")
+        XCTAssertEqual(IncrementalRefinementBuffer.join("a dog", "ogre facts"), "a dog ogre facts")
         XCTAssertEqual(IncrementalRefinementBuffer.join("你好。", "世界"), "你好。世界")
 
         let validator = RefinementOutputValidator()

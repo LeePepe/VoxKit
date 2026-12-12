@@ -33,7 +33,7 @@ public struct IncrementalRefinementBuffer: Sendable, Equatable {
         let overlap: Int? = min(left.count, right.count) >= 2
             ? (2...min(left.count, right.count)).reversed().first { n in
                 left.suffix(n).caseInsensitiveCompare(right.prefix(n)) == .orderedSame &&
-                !Self.isStandaloneWordOverlap(left: left, right: right, length: n)
+                Self.hasReliableOverlapEvidence(right: right, length: n)
             }
             : nil
         if let overlap {
@@ -43,13 +43,13 @@ public struct IncrementalRefinementBuffer: Sendable, Equatable {
         return left + (needsSpace ? " " : "") + right
     }
 
-    private static func isStandaloneWordOverlap(left: String, right: String, length: Int) -> Bool {
-        let leftBefore = left.dropLast(length).last
+    private static func hasReliableOverlapEvidence(right: String, length: Int) -> Bool {
         let rightAfter = right.dropFirst(length).first
-        let leftBoundary = leftBefore == nil || leftBefore?.isWhitespace == true
-        let rightStartsInsideWord = rightAfter.map { !$0.isWhitespace && !$0.isPunctuation } == true
-        let overlapEndsSentence = left.suffix(length).last?.isPunctuation == true
-        return leftBoundary && rightStartsInsideWord && !overlapEndsSentence
+        let rightBoundary = rightAfter == nil || rightAfter?.isWhitespace == true || rightAfter?.isPunctuation == true
+        // The matching prefix must end at a token boundary in the suffix.
+        // Otherwise an equal fragment can be two adjacent words (for example,
+        // "the cat" + "ate dinner" or "I am" + "amazing").
+        return rightBoundary
     }
 
     private static func isCJK(_ character: Character) -> Bool {

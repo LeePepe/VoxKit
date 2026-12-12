@@ -16,11 +16,13 @@ public struct RefinementStreamAccumulator: Sendable, Equatable {
     }
 
     public mutating func append(_ chunk: String) {
-        guard !chunk.isEmpty else { return }
         guard mode == .cumulative else {
+            guard !chunk.isEmpty else { return }
             text += chunk
             return
         }
+        // A cumulative provider's empty snapshot is authoritative: it clears
+        // the previous snapshot rather than being treated as a missing delta.
         text = chunk
     }
 }

@@ -45,12 +45,16 @@ public enum WorkflowNodeValue: Sendable {
 public struct WorkflowPrompt: Sendable {
     public let request: RefinementRequest
     public let text: String
+    public let outputFormat: RefinementPromptBuilder.OutputFormat
     public let analysis: PartialAnalysis
     public let missingSteps: Set<AnalysisStep>
 
-    public init(request: RefinementRequest, text: String, analysis: PartialAnalysis, missingSteps: Set<AnalysisStep>) {
+    public init(request: RefinementRequest, text: String,
+                outputFormat: RefinementPromptBuilder.OutputFormat = .plainText,
+                analysis: PartialAnalysis, missingSteps: Set<AnalysisStep>) {
         self.request = request
         self.text = text
+        self.outputFormat = outputFormat
         self.analysis = analysis
         self.missingSteps = missingSteps
     }
