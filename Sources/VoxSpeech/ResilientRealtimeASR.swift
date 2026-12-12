@@ -92,15 +92,13 @@ public struct RealtimeClock: Sendable {
 public protocol RealtimeASRAttempt: Sendable {
     func start(language: String) async throws
     func send(_ pcm: Data) async throws
+    func send(_ pcm: Data, sequence: UInt64) async throws
     func finish() async throws -> String
     func cancel() async
 }
 
 public extension RealtimeASRAttempt {
-    /// A successful `send` is not an acknowledgement. Implementations that expose
-    /// committed-segment acknowledgements can use this seam without weakening the
-    /// existing transport contract.
-    func acknowledge(upTo sequence: UInt64) async { _ = sequence }
+    func send(_ pcm: Data, sequence: UInt64) async throws { try await send(pcm) }
 }
 
 public struct HedgedRealtimeASRRunner: Sendable {
@@ -159,7 +157,7 @@ public actor RotatingRealtimeSession {
     }
 
     public func send(_ pcm: Data, sequence: UInt64) async throws {
-        try await active?.send(pcm)
+        try await active?.send(pcm, sequence: sequence)
         lastAudioAt = clock.now()
     }
 
@@ -235,8 +233,6 @@ public actor RotatingRealtimeSession {
     public func finish() async throws -> String {
         guard let active else { throw RealtimeTranscriptionError.connectionFailed }
         let result = try await active.finish()
-        // A provider's successful committed result is the acknowledgement boundary.
-        // Sending audio alone never advances the replay cursor.
         replay.confirmThroughLatest()
         return result
     }

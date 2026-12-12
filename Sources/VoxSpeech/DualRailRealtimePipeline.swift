@@ -63,7 +63,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                 let converter = RealtimePCMConverter(targetSampleRate: 24_000)
                 let rotation = RotatingRealtimeSession(replay: replay, clock: clock)
                 let fallback = OnceAction(onFallback)
-                var attempts: [SessionAttempt] = []
+                var attempts: [any RealtimeASRAttempt] = []
                 func teardown() async {
                     await rotation.cancel()
                     for attempt in attempts { await attempt.cancel() }
@@ -71,33 +71,42 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                 do {
                     await rotation.begin(language: language.identifier)
                     let ordered = await health.ordered([.openAIRealtime, .azureRealtime])
-                    let make: @Sendable (ASRProviderID) -> SessionAttempt = { provider in
+                    let make: @Sendable (ASRProviderID) -> any RealtimeASRAttempt = { provider in
                         let adapter: any RealtimeProtocolAdapter = provider == .openAIRealtime
                             ? OpenAIRealtimeAdapter(configuration: config)
                             : AzureRealtimeAdapter(configuration: config)
-                        return SessionAttempt(session: DefaultRealtimeTranscriptionSession(config: config, adapter: adapter, onPartial: onPartial))
+                        return SessionAttempt(session: DefaultRealtimeTranscriptionSession(
+                            config: config, adapter: adapter, onPartial: onPartial,
+                            onAcknowledgement: { sequence in await rotation.acknowledge(upTo: sequence) }))
                     }
-                    var activeID: ASRProviderID?
-                    var active: SessionAttempt?
-                    for provider in ordered {
-                        let candidate = make(provider)
-                        attempts.append(candidate)
-                        do {
-                            try await candidate.start(language: language.identifier)
-                            activeID = provider
-                            active = candidate
-                            break
-                        } catch { await health.recordFailure(for: provider) }
+                    let candidates = ordered.map(make)
+                    attempts.append(contentsOf: candidates)
+                    let started = await withTaskGroup(of: (ASRProviderID, any RealtimeASRAttempt, Bool).self) { group in
+                        for (provider, candidate) in zip(ordered, candidates) {
+                            group.addTask {
+                                do {
+                                    try await candidate.start(language: language.identifier)
+                                    return (provider, candidate, true)
+                                } catch {
+                                    return (provider, candidate, false)
+                                }
+                            }
+                        }
+                        var results: [(ASRProviderID, any RealtimeASRAttempt, Bool)] = []
+                        for await result in group { results.append(result) }
+                        return results
                     }
-                    guard let activeID, let active else { throw RealtimeTranscriptionError.connectionFailed }
-                    let backupID = ordered.first { $0 != activeID }
-                    let backup: SessionAttempt?
-                    if let backupID {
-                        let candidate = make(backupID)
-                        attempts.append(candidate)
-                        backup = (try? await candidate.start(language: language.identifier)) == nil ? nil : candidate
-                        if backup == nil { await health.recordFailure(for: backupID) }
-                    } else { backup = nil }
+                    for (provider, _, succeeded) in started where !succeeded {
+                        await health.recordFailure(for: provider)
+                    }
+                    let successful = ordered.compactMap { provider in
+                        started.first { $0.0 == provider && $0.2 }.map { (provider: $0.0, attempt: $0.1) }
+                    }
+                    guard let primary = successful.first else { throw RealtimeTranscriptionError.connectionFailed }
+                    let activeID = primary.provider
+                    let active = primary.attempt
+                    let backup = successful.dropFirst().first?.attempt
+                    let backupID = successful.dropFirst().first?.provider
                     try await rotation.attach(language: language.identifier, attempt: active, alreadyStarted: true)
                     let watchdog = Task { [rotation, continuation, fallback] in
                         await rotation.runWatchdog(language: language.identifier, factory: { make(activeID) }) {
@@ -108,9 +117,9 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                     defer { watchdog.cancel() }
                     var activeFailed = false
                     var backupSequences = Set<UInt64>()
-                    func sendToBackup(_ attempt: SessionAttempt, _ pcm: Data, sequence: UInt64) async throws {
+                    func sendToBackup(_ attempt: any RealtimeASRAttempt, _ pcm: Data, sequence: UInt64) async throws {
                         guard backupSequences.insert(sequence).inserted else { return }
-                        do { try await attempt.send(pcm) }
+                        do { try await attempt.send(pcm, sequence: sequence) }
                         catch { backupSequences.remove(sequence); throw error }
                     }
                     do {
@@ -212,6 +221,7 @@ private struct SessionAttempt: RealtimeASRAttempt {
     let session: DefaultRealtimeTranscriptionSession
     func start(language: String) async throws { try await session.open(language: language) }
     func send(_ pcm: Data) async throws { try await session.append(pcm) }
+    func send(_ pcm: Data, sequence: UInt64) async throws { try await session.append(pcm, sequence: sequence) }
     func finish() async throws -> String { try await session.finish() }
     func cancel() async { await session.cancel() }
 }

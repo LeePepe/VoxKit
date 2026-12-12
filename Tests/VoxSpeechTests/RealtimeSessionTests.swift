@@ -28,7 +28,7 @@ actor FakeRealtimeTransport: RealtimeTranscriptionTransport {
         } else if type == "input_audio_buffer.append" {
             enqueue(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"one","delta":"你好"}"#)
         } else if type == "input_audio_buffer.commit" {
-            enqueue(#"{"type":"input_audio_buffer.committed","item_id":"one"}"#)
+            enqueue(#"{"type":"input_audio_buffer.committed","item_id":"one","sequence":0}"#)
             if completeOnCommit {
                 enqueue(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"one","transcript":"你好世界。"}"#)
             }
