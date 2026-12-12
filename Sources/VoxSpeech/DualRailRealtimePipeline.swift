@@ -10,6 +10,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
     private let onFallback: @Sendable () -> Void
     private let health: ProviderHealthTracker
     private let clock: RealtimeClock
+    private let attemptFactory: (@Sendable (ASRProviderID) -> any RealtimeASRAttempt)?
     private let stream: AsyncThrowingStream<RealtimeAudioSnapshot, Error>
     private let continuation: AsyncThrowingStream<RealtimeAudioSnapshot, Error>.Continuation
     private let worker = Mutex(State())
@@ -39,12 +40,14 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                  onPartial: @escaping @Sendable (String) -> Void,
                  onFallback: @escaping @Sendable () -> Void,
                  health: ProviderHealthTracker = ProviderHealthTracker(),
-                 clock: RealtimeClock = .init()) {
+                 clock: RealtimeClock = .init(),
+                 attemptFactory: (@Sendable (ASRProviderID) -> any RealtimeASRAttempt)? = nil) {
         self.config = config
         self.onPartial = onPartial
         self.onFallback = onFallback
         self.health = health
         self.clock = clock
+        self.attemptFactory = attemptFactory
         let pair = AsyncThrowingStream<RealtimeAudioSnapshot, Error>.makeStream(bufferingPolicy: .bufferingOldest(128))
         stream = pair.stream
         continuation = pair.continuation
@@ -71,7 +74,9 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                 do {
                     await rotation.begin(language: language.identifier)
                     let ordered = await health.ordered([.openAIRealtime, .azureRealtime])
+                    let injectedFactory = attemptFactory
                     let make: @Sendable (ASRProviderID) -> any RealtimeASRAttempt = { provider in
+                        if let injectedFactory { return injectedFactory(provider) }
                         let adapter: any RealtimeProtocolAdapter = provider == .openAIRealtime
                             ? OpenAIRealtimeAdapter(configuration: config)
                             : AzureRealtimeAdapter(configuration: config)
