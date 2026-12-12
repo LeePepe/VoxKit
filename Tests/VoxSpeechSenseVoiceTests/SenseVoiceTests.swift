@@ -301,7 +301,10 @@ final class SenseVoiceTests: XCTestCase {
     }
 
     func testURLSessionDownloadPreservesCancellationError() async throws {
-        let downloader = URLSessionSenseVoiceModelDownloader(transport: CancellationErrorTransport())
+        let downloader = URLSessionSenseVoiceModelDownloader(
+            session: .shared,
+            transport: CancellationErrorTransport()
+        )
         do {
             try await downloader.download(from: URL(string: "https://example.invalid/model")!,
                                            to: URL(fileURLWithPath: "/sensevoice-destination"),

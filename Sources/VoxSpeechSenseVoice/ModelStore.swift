@@ -148,28 +148,30 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
     }
 }
 
-public protocol SenseVoiceModelDownloadTransport: Sendable {
+package protocol SenseVoiceModelDownloadTransport: Sendable {
     func download(from source: URL, using session: URLSession) async throws -> (URL, URLResponse)
 }
 
 extension SenseVoiceModelDownloadTransport {
-    public func download(from source: URL, using session: URLSession) async throws -> (URL, URLResponse) {
+    package func download(from source: URL, using session: URLSession) async throws -> (URL, URLResponse) {
         try await session.download(from: source)
     }
 }
 
-public struct URLSessionSenseVoiceModelDownloadTransport: SenseVoiceModelDownloadTransport, Sendable {
-    public init() {}
+package struct URLSessionSenseVoiceModelDownloadTransport: SenseVoiceModelDownloadTransport, Sendable {
+    package init() {}
 }
 
 public struct URLSessionSenseVoiceModelDownloader: SenseVoiceModelDownloading, Sendable {
     private let session: URLSession
     private let transport: any SenseVoiceModelDownloadTransport
 
-    public init(
-        session: URLSession = .shared,
-        transport: any SenseVoiceModelDownloadTransport = URLSessionSenseVoiceModelDownloadTransport()
-    ) {
+    public init(session: URLSession = .shared) {
+        self.session = session
+        self.transport = URLSessionSenseVoiceModelDownloadTransport()
+    }
+
+    package init(session: URLSession, transport: any SenseVoiceModelDownloadTransport) {
         self.session = session
         self.transport = transport
     }
