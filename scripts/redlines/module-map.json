@@ -126,6 +126,25 @@
     "VoxWorkflowWhisperKit": {
       "depends_on": ["VoxWorkflow", "VoxSpeechWhisperKit", "VoxSpeech", "VoxCore"],
       "files": ["VoxWorkflowWhisperKit/WhisperKitPresets.swift"]
+    },
+    "VoxSpeechSenseVoice": {
+      "depends_on": ["VoxCore", "VoxSpeech"],
+      "files": [
+        "VoxSpeechSenseVoice/BatchAdapter.swift",
+        "VoxSpeechSenseVoice/Engine.swift",
+        "VoxSpeechSenseVoice/Fallback.swift",
+        "VoxSpeechSenseVoice/HybridTranscriber.swift",
+        "VoxSpeechSenseVoice/ModelStore.swift"
+      ],
+      "test_files": [
+        "Tests/VoxSpeechSenseVoiceTests/FallbackTestSupport.swift",
+        "Tests/VoxSpeechSenseVoiceTests/SenseVoiceTests.swift"
+      ]
+    },
+    "VoxWorkflowSenseVoice": {
+      "depends_on": ["VoxCore", "VoxSpeech", "VoxLLM", "VoxWorkflow", "VoxSpeechSenseVoice"],
+      "files": ["VoxWorkflowSenseVoice/Registration.swift"],
+      "test_files": ["Tests/VoxWorkflowSenseVoiceTests/SenseVoiceWorkflowTests.swift"]
     }
   },
   "phase": 3

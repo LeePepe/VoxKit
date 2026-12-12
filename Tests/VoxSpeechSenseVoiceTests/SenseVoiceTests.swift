@@ -1,0 +1,691 @@
+import CryptoKit
+import Foundation
+import Synchronization
+import XCTest
+@testable import VoxSpeechSenseVoice
+import VoxCore
+
+final class SenseVoiceTests: XCTestCase {
+    func testManifestAndEngineRejectNonFiniteAudio() async throws {
+        let runtime = TestRuntime()
+        let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: TestDownloader(), fileSystem: TestFileSystem())
+        let engine = SherpaOnnxSenseVoiceEngine(store: store, runtime: runtime)
+        try await engine.prepare()
+        do {
+            _ = try await engine.transcribe(pcm16: [.nan], sampleRate: 16_000)
+            XCTFail("Expected invalid audio")
+        } catch let error as SenseVoiceEngineError {
+            XCTAssertEqual(error, .invalidAudio)
+        }
+    }
+
+    func testConcurrentEnginePrepareCoalescesRuntimeLoadAndReusesReadyRuntime() async throws {
+        let runtime = CountingRuntime()
+        let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: TestDownloader(), fileSystem: TestFileSystem())
+        let engine = SherpaOnnxSenseVoiceEngine(store: store, runtime: runtime)
+        async let first = engine.prepare()
+        async let second = engine.prepare()
+        try await first
+        try await second
+        try await engine.prepare()
+        XCTAssertEqual(runtime.loadCount, 1)
+    }
+
+    func testConcurrentEnginePrepareFailureCanRetryWithoutStaleCleanup() async throws {
+        let runtime = RetryRuntime()
+        let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: TestDownloader(), fileSystem: TestFileSystem())
+        let engine = SherpaOnnxSenseVoiceEngine(store: store, runtime: runtime)
+        let first = Task { try await engine.prepare() }
+        await runtime.waitForFirstLoad()
+        let second = Task {
+            try await engine.prepareForTesting(existingLoadObserved: { runtime.recordExistingLoadObservation() })
+        }
+        await runtime.waitForSecondLoad()
+        runtime.failFirstLoad()
+        do { try await first.value; XCTFail("Expected first prepare failure") }
+        catch is CancellationError { XCTFail("First prepare unexpectedly cancelled") }
+        catch { }
+        do { try await second.value; XCTFail("Expected concurrent prepare failure") }
+        catch is CancellationError { XCTFail("Second prepare unexpectedly cancelled") }
+        catch { }
+        let retry = Task { try await engine.prepare() }
+        await runtime.waitForRetryLoad()
+        runtime.releaseRetryLoad()
+        try await retry.value
+        XCTAssertEqual(runtime.loadCount, 2)
+        XCTAssertEqual(engine.runtimeReadiness.modelLoadingState, .ready)
+    }
+
+    func testEngineCancellationAfterRuntimeLoadCommitsCoherentReadiness() async throws {
+        let runtime = CancellationRuntime()
+        let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: TestDownloader(), fileSystem: TestFileSystem())
+        let engine = SherpaOnnxSenseVoiceEngine(store: store, runtime: runtime)
+        let preparation = Task { try await engine.prepare() }
+        await runtime.waitForLoad()
+        preparation.cancel()
+        runtime.releaseLoad()
+        do {
+            try await preparation.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        XCTAssertEqual(engine.runtimeReadiness.modelLoadingState, .ready)
+        try await engine.prepare()
+        XCTAssertEqual(runtime.loadCount, 1)
+    }
+
+    func testCancelledSecondaryPrepareWaiterDoesNotReturnReadySuccessfully() async throws {
+        let runtime = CancellationRuntime()
+        let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: TestDownloader(), fileSystem: TestFileSystem())
+        let engine = SherpaOnnxSenseVoiceEngine(store: store, runtime: runtime)
+        let first = Task { try await engine.prepare() }
+        await runtime.waitForLoad()
+        let second = Task {
+            try await engine.prepareForTesting(existingLoadObserved: { runtime.recordSecondaryJoin() })
+        }
+        await runtime.waitForSecondaryJoin()
+        second.cancel()
+        runtime.releaseLoad()
+        try await first.value
+        do {
+            try await second.value
+            XCTFail("Expected secondary cancellation")
+        } catch is CancellationError {}
+        XCTAssertEqual(engine.runtimeReadiness.modelLoadingState, .ready)
+        XCTAssertEqual(runtime.loadCount, 1)
+    }
+
+    func testStoreUsesRealTemporaryDirectoryAndReusesVerifiedActivation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sensevoice-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let modelBytes = Data("model-bytes".utf8)
+        let tokensBytes = Data("tokens-bytes".utf8)
+        let modelHash = SHA256.hash(data: modelBytes).map { String(format: "%02x", $0) }.joined()
+        let tokensHash = SHA256.hash(data: tokensBytes).map { String(format: "%02x", $0) }.joined()
+        let manifest = SenseVoiceModelManifest(modelURL: URL(string: "https://example.invalid/model")!, tokensURL: URL(string: "https://example.invalid/tokens")!, modelSHA256: modelHash, tokensSHA256: tokensHash)
+        let downloader = RealTemporaryDownloader(modelBytes: modelBytes, tokensBytes: tokensBytes)
+        let fileSystem = SystemSenseVoiceFileSystem()
+        let first = SenseVoiceModelStore(manifest: manifest, cacheDirectory: root, downloader: downloader, fileSystem: fileSystem)
+        let paths = try await first.prepare()
+        XCTAssertEqual(try Data(contentsOf: paths.modelURL), modelBytes)
+        XCTAssertEqual(try Data(contentsOf: paths.tokensURL), tokensBytes)
+        XCTAssertEqual(first.modelLoadingState, .ready)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: paths.modelURL.deletingLastPathComponent().path))
+
+        let second = SenseVoiceModelStore(manifest: manifest, cacheDirectory: root, downloader: downloader, fileSystem: fileSystem)
+        let secondPaths = try await second.prepare()
+        XCTAssertEqual(secondPaths, paths)
+        XCTAssertEqual(downloader.downloadCount, 2)
+
+        let corruptModel = Data("corrupt-model".utf8)
+        try corruptModel.write(to: paths.modelURL, options: .atomic)
+        let repaired = SenseVoiceModelStore(manifest: manifest, cacheDirectory: root, downloader: downloader, fileSystem: fileSystem)
+        let repairedPaths = try await repaired.prepare()
+        XCTAssertNotEqual(repairedPaths.modelURL, paths.modelURL)
+        XCTAssertNotEqual(repairedPaths.tokensURL, paths.tokensURL)
+        XCTAssertEqual(try Data(contentsOf: paths.modelURL), corruptModel)
+        XCTAssertEqual(try Data(contentsOf: repairedPaths.modelURL), modelBytes)
+        XCTAssertEqual(try Data(contentsOf: repairedPaths.tokensURL), tokensBytes)
+        XCTAssertEqual(downloader.downloadCount, 4)
+
+        let corruptTokens = Data("corrupt-tokens".utf8)
+        try corruptTokens.write(to: repairedPaths.tokensURL, options: .atomic)
+        let repairedTokens = SenseVoiceModelStore(manifest: manifest, cacheDirectory: root, downloader: downloader, fileSystem: fileSystem)
+        let repairedTokenPaths = try await repairedTokens.prepare()
+        XCTAssertNotEqual(repairedTokenPaths.modelURL, repairedPaths.modelURL)
+        XCTAssertNotEqual(repairedTokenPaths.tokensURL, repairedPaths.tokensURL)
+        XCTAssertEqual(try Data(contentsOf: repairedPaths.tokensURL), corruptTokens)
+        XCTAssertEqual(try Data(contentsOf: repairedTokenPaths.modelURL), modelBytes)
+        XCTAssertEqual(try Data(contentsOf: repairedTokenPaths.tokensURL), tokensBytes)
+        XCTAssertEqual(downloader.downloadCount, 6)
+    }
+
+    func testCorruptInstalledPairIsReplacedBeforeReuse() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sensevoice-corrupt-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let modelBytes = Data("model-bytes".utf8)
+        let tokensBytes = Data("tokens-bytes".utf8)
+        let modelHash = sha256(modelBytes)
+        let tokensHash = sha256(tokensBytes)
+        let manifest = SenseVoiceModelManifest(modelURL: URL(string: "https://example.invalid/model")!, tokensURL: URL(string: "https://example.invalid/tokens")!, modelSHA256: modelHash, tokensSHA256: tokensHash)
+        let downloader = RealTemporaryDownloader(modelBytes: modelBytes, tokensBytes: tokensBytes)
+        let fileSystem = SystemSenseVoiceFileSystem()
+        let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: root, downloader: downloader, fileSystem: fileSystem)
+        let paths = try await store.prepare()
+        try Data("corrupt-pair".utf8).write(to: paths.modelURL, options: .atomic)
+        try Data("corrupt-pair".utf8).write(to: paths.tokensURL, options: .atomic)
+        let repaired = try await SenseVoiceModelStore(manifest: manifest, cacheDirectory: root, downloader: downloader, fileSystem: fileSystem).prepare()
+        XCTAssertEqual(try Data(contentsOf: repaired.modelURL), modelBytes)
+        XCTAssertEqual(try Data(contentsOf: repaired.tokensURL), tokensBytes)
+        XCTAssertEqual(downloader.downloadCount, 4)
+    }
+
+    func testConcurrentManifestInstallationsRemainImmutableAndDistinct() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sensevoice-manifests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let firstModel = Data("first-model".utf8)
+        let firstTokens = Data("first-tokens".utf8)
+        let secondModel = Data("second-model".utf8)
+        let secondTokens = Data("second-tokens".utf8)
+        let downloader = ManifestDownloader(files: [
+            "https://example.invalid/first-model": firstModel,
+            "https://example.invalid/first-tokens": firstTokens,
+            "https://example.invalid/second-model": secondModel,
+            "https://example.invalid/second-tokens": secondTokens
+        ])
+        let first = SenseVoiceModelManifest(modelFileName: "first.onnx", tokensFileName: "first.tokens",
+            modelURL: URL(string: "https://example.invalid/first-model")!, tokensURL: URL(string: "https://example.invalid/first-tokens")!,
+            modelSHA256: sha256(firstModel), tokensSHA256: sha256(firstTokens))
+        let second = SenseVoiceModelManifest(modelFileName: "second.onnx", tokensFileName: "second.tokens",
+            modelURL: URL(string: "https://example.invalid/second-model")!, tokensURL: URL(string: "https://example.invalid/second-tokens")!,
+            modelSHA256: sha256(secondModel), tokensSHA256: sha256(secondTokens))
+        let firstStore = SenseVoiceModelStore(manifest: first, cacheDirectory: root, downloader: downloader)
+        let secondStore = SenseVoiceModelStore(manifest: second, cacheDirectory: root, downloader: downloader)
+        async let firstPaths = firstStore.prepare()
+        async let secondPaths = secondStore.prepare()
+        let paths = try await (firstPaths, secondPaths)
+        XCTAssertNotEqual(paths.0.modelURL, paths.1.modelURL)
+        XCTAssertEqual(try Data(contentsOf: paths.0.modelURL), firstModel)
+        XCTAssertEqual(try Data(contentsOf: paths.1.modelURL), secondModel)
+        XCTAssertEqual(try Data(contentsOf: paths.0.tokensURL), firstTokens)
+        XCTAssertEqual(try Data(contentsOf: paths.1.tokensURL), secondTokens)
+    }
+
+    func testCompletingQuickReleaseClearsPreparedRailBeforeNextSession() async throws {
+        let local = FakeSpeechSource(state: .ready, failureAfterPartial: false)
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+
+        try source.prepareQuickRecording()
+        let snapshot = try source.freezeQuickRecordingRelease()
+        try await source.completeQuickRecordingRelease(snapshot)
+        local.setLoadingState(.idle)
+
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        for try await _ in session.events() {}
+        XCTAssertEqual(local.startCount, 0)
+        XCTAssertEqual(apple.startCount, 1)
+    }
+
+    func testPreparedAppleRailSurvivesStreamFinishingBeforeFreeze() async throws {
+        let local = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let apple = FakeSpeechSource(state: .ready, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        for try await _ in session.events() {}
+        let snapshot = try source.freezeQuickRecordingRelease()
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.quickReleaseCompletions, 0)
+        XCTAssertEqual(apple.quickReleaseCompletions, 1)
+    }
+
+    func testPreparedLocalRailSurvivesStreamFinishingBeforeFreeze() async throws {
+        let local = FakeSpeechSource(state: .ready, failureAfterPartial: false)
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        for try await _ in session.events() {}
+        let snapshot = try source.freezeQuickRecordingRelease()
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.quickReleaseCompletions, 1)
+        XCTAssertEqual(apple.quickReleaseCompletions, 0)
+    }
+
+    func testStopClearsAbandonedPreparedRailAfterReadinessChange() async throws {
+        let local = FakeSpeechSource(state: .ready, failureAfterPartial: false)
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        try source.prepareQuickRecording()
+        local.setLoadingState(.idle)
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        await session.stop()
+        let later = try await source.startSession(language: Locale(identifier: "en-US"))
+        for try await _ in later.events() {}
+        XCTAssertEqual(local.startCount, 1)
+        XCTAssertEqual(apple.startCount, 1)
+    }
+
+    func testCancelClearsAbandonedPreparedRailAfterReadinessChange() async throws {
+        let local = FakeSpeechSource(state: .ready, failureAfterPartial: false)
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        try source.prepareQuickRecording()
+        local.setLoadingState(.idle)
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        await session.cancel()
+        let later = try await source.startSession(language: Locale(identifier: "en-US"))
+        for try await _ in later.events() {}
+        XCTAssertEqual(local.startCount, 1)
+        XCTAssertEqual(apple.startCount, 1)
+    }
+
+    func testManifestRejectsPathComponentsAndDuplicates() async throws {
+        for names in [("../model.onnx", "tokens.txt"), ("model.onnx", "nested/tokens.txt"), ("same", "same")] {
+            let invalid = SenseVoiceModelManifest(modelFileName: names.0, tokensFileName: names.1, modelURL: manifest.modelURL, tokensURL: manifest.tokensURL, modelSHA256: manifest.modelSHA256, tokensSHA256: manifest.tokensSHA256)
+            let store = SenseVoiceModelStore(manifest: invalid, cacheDirectory: URL(fileURLWithPath: "/sensevoice-invalid"), downloader: TestDownloader(), fileSystem: TestFileSystem())
+            do { _ = try await store.prepare(); XCTFail("Expected invalid manifest") }
+            catch let error as SenseVoiceModelStoreError { XCTAssertEqual(error, .invalidManifest) }
+        }
+    }
+
+    func testURLSessionDownloadFailureDoesNotLeakSignedQuery() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SignedQueryFailingURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let source = URL(string: "https://example.invalid/model?sig=private-signed-query")!
+        do {
+            try await URLSessionSenseVoiceModelDownloader(session: session).download(
+                from: source,
+                to: URL(fileURLWithPath: "/sensevoice-destination"),
+                progress: { _, _ in }
+            )
+            XCTFail("Expected download failure")
+        } catch let error as SenseVoiceModelStoreError {
+            XCTAssertEqual(error, .downloadFailed)
+            XCTAssertFalse(String(describing: error).contains("private-signed-query"))
+        }
+    }
+
+    func testURLSessionDownloadPreservesCancelledURLError() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CancelledURLProtocol.self]
+        do {
+            try await URLSessionSenseVoiceModelDownloader(session: URLSession(configuration: configuration)).download(
+                from: URL(string: "https://example.invalid/model")!,
+                to: URL(fileURLWithPath: "/sensevoice-destination"),
+                progress: { _, _ in }
+            )
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+    }
+
+    func testURLSessionDownloadPreservesCancellationError() async throws {
+        let downloader = ThrowingDownloader(error: CancellationError())
+        do {
+            try await downloader.download(from: URL(string: "https://example.invalid/model")!,
+                                           to: URL(fileURLWithPath: "/sensevoice-destination"),
+                                           progress: { _, _ in })
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+    }
+
+    func testBadChecksumDoesNotBecomeReady() async throws {
+        let fileSystem = TestFileSystem(modelHash: String(repeating: "c", count: 64))
+        let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: TestDownloader(), fileSystem: fileSystem)
+        do { _ = try await store.prepare(); XCTFail("Expected checksum failure") }
+        catch let error as SenseVoiceModelStoreError { XCTAssertEqual(error, .invalidChecksum(file: .model)) }
+        XCTAssertNotEqual(store.modelLoadingState, .ready)
+    }
+
+    func testInputRequiresMono16k() {
+        XCTAssertThrowsError(try SenseVoicePCM16(samples: [0], sampleRate: 8_000))
+        XCTAssertThrowsError(try SenseVoicePCM16(samples: [0], sampleRate: 16_000, channelCount: 2))
+        let converted = try? LinearSenseVoiceAudioConverter().convert(monoSamples: [0, 1, 0], sampleRate: 48_000)
+        XCTAssertEqual(converted?.count, 1)
+    }
+
+    func testAppleFailureDoesNotStartAppleRecovery() async throws {
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: true)
+        let source = SenseVoiceAppleFallbackSource(local: FakeSpeechSource(state: .idle, failureAfterPartial: false), apple: apple)
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        var events: [TranscriptionEvent] = []
+        do { for try await event in session.events() { events.append(event) } }
+        catch { XCTAssertTrue(events.contains { if case .partial = $0 { return true }; return false }) }
+        XCTAssertEqual(apple.startCount, 1)
+    }
+
+    func testLocalFailureFallsBackToAppleAfterLivePreviewAndKeepsQuickRelease() async throws {
+        let local = FakeSpeechSource(state: .ready, failureAfterPartial: true)
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+
+        try source.prepareQuickRecording()
+        let snapshot = try source.freezeQuickRecordingRelease()
+        try await source.completeQuickRecordingRelease(snapshot)
+
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        var events: [TranscriptionEvent] = []
+        do {
+            for try await event in session.events() {
+                events.append(event)
+            }
+        } catch { XCTFail("fallback stream should complete after Apple recovery: \(error)") }
+
+        XCTAssertTrue(events.contains { if case .partial(let result) = $0 { return result.text == "live preview" }; return false })
+        XCTAssertTrue(events.contains { if case .final(let result) = $0 { return result.text == "live preview" }; return false })
+        XCTAssertEqual(local.quickReleaseCompletions, 1)
+        XCTAssertEqual(apple.startCount, 0)
+        XCTAssertEqual(local.startCount, 1)
+    }
+
+    func testPreparedLocalRailRemainsLocalWhenRecoveryPublishesLatestPreview() async throws {
+        let local = FakeSpeechSource(state: .ready, failureAfterPartial: true)
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        try source.prepareQuickRecording()
+        local.setLoadingState(.idle)
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let snapshot = try source.freezeQuickRecordingRelease()
+        try await source.completeQuickRecordingRelease(snapshot)
+        for try await _ in session.events() {}
+        XCTAssertEqual(local.quickReleaseCompletions, 1)
+        XCTAssertEqual(apple.quickReleaseCompletions, 0)
+        XCTAssertEqual(apple.startCount, 0)
+    }
+
+    func testStreamRecoveryTransfersPreparedRailToAppleBeforeFinishedStreamFreeze() async throws {
+        let local = FakeSpeechSource(state: .ready, failureAfterPartial: true, emitPreviewBeforeFailure: false)
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        for try await _ in session.events() {}
+        let snapshot = try source.freezeQuickRecordingRelease()
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.quickReleaseCompletions, 0)
+        XCTAssertEqual(apple.quickReleaseCompletions, 1)
+        XCTAssertEqual(apple.startCount, 1)
+    }
+
+    func testStartupFallbackTransfersPreparedRailToAppleBeforeFinishedStreamFreeze() async throws {
+        let local = FakeSpeechSource(state: .ready, failureAfterPartial: false, startError: NSError(domain: "startup", code: 1))
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        for try await _ in session.events() {}
+        let snapshot = try source.freezeQuickRecordingRelease()
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.quickReleaseCompletions, 0)
+        XCTAssertEqual(apple.quickReleaseCompletions, 1)
+        XCTAssertEqual(local.startCount, 1)
+        XCTAssertEqual(apple.startCount, 1)
+    }
+
+    func testFallbackStopDrainsFinalBeforeReturning() async throws {
+        let localSession = LifecycleSpeechSession(finalOnStop: true)
+        let local = LifecycleSpeechSource(session: localSession)
+        let apple = LifecycleSpeechSource(session: LifecycleSpeechSession())
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let events = session.events()
+        let consumer = Task { () -> [TranscriptionEvent] in
+            var values: [TranscriptionEvent] = []
+            for try await event in events { values.append(event) }
+            return values
+        }
+        await localSession.waitForEvents()
+        await session.stop()
+        let values = (try? await consumer.value) ?? []
+        XCTAssertTrue(values.contains { if case .final(let result) = $0 { return result.text == "stop final" }; return false })
+        XCTAssertEqual(localSession.stopCount, 1)
+    }
+
+    func testFallbackStopDisposesLateRecoverySessionWhenStartIgnoresCancellation() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = LifecycleSpeechSource(session: localSession)
+        let appleSession = LifecycleSpeechSession()
+        let apple = LifecycleSpeechSource(session: appleSession, blocksStart: true, ignoresCancellation: true)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let events = session.events()
+        let consumer = Task { () -> [TranscriptionEvent] in
+            var values: [TranscriptionEvent] = []
+            for try await event in events { values.append(event) }
+            return values
+        }
+        await localSession.waitForEvents()
+        localSession.fail()
+        await apple.waitForStart()
+        let stopper = Task { await session.stop() }
+        await apple.waitForStartCancellation()
+        apple.releaseBlockedStart()
+        await stopper.value
+        _ = try? await consumer.value
+        XCTAssertEqual(appleSession.cancelCount, 1)
+    }
+
+    func testFallbackCancelDuringRecoveryCancelsAppleSession() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = LifecycleSpeechSource(session: localSession)
+        let appleSession = LifecycleSpeechSession()
+        let apple = LifecycleSpeechSource(session: appleSession, blocksStart: true)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let events = session.events()
+        let consumer = Task { () -> [TranscriptionEvent] in
+            var values: [TranscriptionEvent] = []
+            for try await event in events { values.append(event) }
+            return values
+        }
+        await localSession.waitForEvents()
+        localSession.fail()
+        await apple.waitForStart()
+        await session.cancel()
+        _ = try? await consumer.value
+        XCTAssertEqual(apple.startCancellationCount, 1)
+        XCTAssertEqual(appleSession.cancelCount, 0)
+    }
+
+    private var manifest: SenseVoiceModelManifest {
+        SenseVoiceModelManifest(modelURL: URL(string: "https://example.invalid/model")!, tokensURL: URL(string: "https://example.invalid/tokens")!, modelSHA256: TestFileSystem.modelHash, tokensSHA256: TestFileSystem.tokensHash)
+    }
+}
+
+private struct TestRuntime: SherpaOnnxSenseVoiceRuntime {
+    func load(modelURL: URL, tokensURL: URL) async throws {}
+    func transcribe(pcm16: [Float], sampleRate: Int) async throws -> String { "ok" }
+}
+
+private final class CountingRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked Sendable {
+    private let count = Mutex(0)
+    var loadCount: Int { count.withLock { $0 } }
+    func load(modelURL: URL, tokensURL: URL) async throws { count.withLock { $0 += 1 } }
+    func transcribe(pcm16: [Float], sampleRate: Int) async throws -> String { "ok" }
+}
+
+private final class RetryRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked Sendable {
+    private struct Failure: Error {}
+    private let count = Mutex(0)
+    private let joinCount = Mutex(0)
+    private let joinSignal: AsyncStream<Void>.Continuation
+    private let joinStream: AsyncStream<Void>
+    private let signals: [(AsyncStream<Void>.Continuation, AsyncStream<Void>)]
+    private let continuations = Mutex<[CheckedContinuation<Void, Error>?]>([nil, nil])
+
+    init() {
+        signals = (0..<2).map { _ in
+            let pair = AsyncStream<Void>.makeStream()
+            return (pair.continuation, pair.stream)
+        }
+        let join = AsyncStream<Void>.makeStream()
+        joinSignal = join.continuation
+        joinStream = join.stream
+    }
+
+    var loadCount: Int { count.withLock { $0 } }
+
+    func recordExistingLoadObservation() {
+        let joined = joinCount.withLock { count in
+            count += 1
+            return count == 1
+        }
+        if joined { joinSignal.yield(()) }
+    }
+
+    func load(modelURL: URL, tokensURL: URL) async throws {
+        let index = count.withLock { value -> Int in defer { value += 1 }; return value }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            continuations.withLock { $0[index] = continuation }
+            signals[index].0.yield(())
+        }
+    }
+
+    func waitForFirstLoad() async { await wait(for: 0) }
+    func waitForSecondLoad() async {
+        var iterator = joinStream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+    func waitForRetryLoad() async { await wait(for: 1) }
+    func failFirstLoad() { resume(index: 0, error: Failure()) }
+    func releaseRetryLoad() { resume(index: 1) }
+
+    private func wait(for index: Int) async {
+        var iterator = signals[index].1.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    private func resume(index: Int, error: Error? = nil) {
+        let continuation = continuations.withLock { values in
+            defer { values[index] = nil }
+            return values[index]
+        }
+        if let error { continuation?.resume(throwing: error) }
+        else { continuation?.resume() }
+    }
+
+    func transcribe(pcm16: [Float], sampleRate: Int) async throws -> String { "ok" }
+}
+
+private final class CancellationRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked Sendable {
+    private let count = Mutex(0)
+    private let loadSignal: AsyncStream<Void>.Continuation
+    private let loadStream: AsyncStream<Void>
+    private let secondarySignal: AsyncStream<Void>.Continuation
+    private let secondaryStream: AsyncStream<Void>
+    private let release: Mutex<CheckedContinuation<Void, Never>?>
+
+    init() {
+        let pair = AsyncStream<Void>.makeStream()
+        loadSignal = pair.continuation
+        loadStream = pair.stream
+        let secondary = AsyncStream<Void>.makeStream()
+        secondarySignal = secondary.continuation
+        secondaryStream = secondary.stream
+        release = Mutex(nil)
+    }
+
+    var loadCount: Int { count.withLock { $0 } }
+
+    func load(modelURL: URL, tokensURL: URL) async throws {
+        count.withLock { $0 += 1 }
+        await withCheckedContinuation { continuation in
+            release.withLock { $0 = continuation }
+            loadSignal.yield(())
+        }
+    }
+
+    func waitForLoad() async {
+        var iterator = loadStream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    func recordSecondaryJoin() { secondarySignal.yield(()) }
+
+    func waitForSecondaryJoin() async {
+        var iterator = secondaryStream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    func releaseLoad() {
+        let continuation = release.withLock { value in
+            defer { value = nil }
+            return value
+        }
+        continuation?.resume()
+    }
+
+    func transcribe(pcm16: [Float], sampleRate: Int) async throws -> String { "ok" }
+}
+
+private func sha256(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+private final class ManifestDownloader: SenseVoiceModelDownloading, @unchecked Sendable {
+    private let files: [String: Data]
+    init(files: [String: Data]) { self.files = files }
+    func download(from source: URL, to destination: URL, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
+        guard let data = files[source.absoluteString] else { throw SenseVoiceModelStoreError.unavailable }
+        try data.write(to: destination, options: .atomic)
+        progress(Int64(data.count), Int64(data.count))
+    }
+}
+
+private final class SignedQueryFailingURLProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let error = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotConnectToHost,
+                            userInfo: ["failingURL": request.url as Any])
+        client?.urlProtocol(self, didFailWithError: error)
+    }
+    override func stopLoading() {}
+}
+
+private final class CancelledURLProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { client?.urlProtocol(self, didFailWithError: URLError(.cancelled)) }
+    override func stopLoading() {}
+}
+
+private struct ThrowingDownloader: SenseVoiceModelDownloading {
+    let error: Error
+    func download(from source: URL, to destination: URL, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
+        throw error
+    }
+}
+
+private final class TestDownloader: SenseVoiceModelDownloading, @unchecked Sendable {
+    private(set) var downloaded: [String] = []
+    private let fileSystem: TestFileSystem?
+    init(fileSystem: TestFileSystem? = nil) { self.fileSystem = fileSystem }
+    func download(from source: URL, to destination: URL, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
+        let kind = source.absoluteString.contains("model") ? "model" : "tokens"
+        downloaded.append(kind)
+        fileSystem?.write(kind == "model" ? Data("model-bytes".utf8) : Data("tokens-bytes".utf8), to: destination)
+        progress(1, 1)
+    }
+}
+
+private final class RealTemporaryDownloader: SenseVoiceModelDownloading, @unchecked Sendable {
+    private let modelBytes: Data
+    private let tokensBytes: Data
+    private(set) var downloadCount = 0
+    init(modelBytes: Data, tokensBytes: Data) { self.modelBytes = modelBytes; self.tokensBytes = tokensBytes }
+    func download(from source: URL, to destination: URL, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
+        let bytes = source.absoluteString.contains("model") ? modelBytes : tokensBytes
+        try bytes.write(to: destination, options: .atomic)
+        downloadCount += 1
+        progress(Int64(bytes.count), Int64(bytes.count))
+    }
+}
+
+private final class TestFileSystem: SenseVoiceFileSystem, @unchecked Sendable {
+    static let modelHash = String(repeating: "a", count: 64)
+    static let tokensHash = String(repeating: "b", count: 64)
+    private let expectedModelHash: String
+    private var installed = false
+    private var installedDirectory: URL?
+    init(modelHash: String = String(repeating: "a", count: 64)) {
+        expectedModelHash = modelHash
+        installedDirectory = nil
+    }
+    func fileExists(at url: URL) -> Bool { installed }
+    func createDirectory(at url: URL) throws {}
+    func removeItem(at url: URL) throws { installed = false }
+    func subdirectories(at url: URL) -> [URL] { installedDirectory.map { [$0] } ?? [] }
+    func atomicallyInstallImmutable(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String,
+                                     modelSHA256: String, tokensSHA256: String) throws -> URL {
+        let generation = directory.appendingPathComponent("generation-test")
+        installedDirectory = generation
+        installed = true
+        return generation
+    }
+    func write(_ data: Data, to url: URL) { }
+    func sha256(of url: URL) throws -> String {
+        url.pathExtension == "onnx" ? expectedModelHash : Self.tokensHash
+    }
+}

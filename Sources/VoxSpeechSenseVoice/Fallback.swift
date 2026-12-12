@@ -1,0 +1,291 @@
+import Foundation
+import Synchronization
+import VoxCore
+import VoxSpeech
+
+public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoadingStateProviding,
+    QuickRecordingReleaseControlling, Sendable {
+    fileprivate enum Rail: Sendable { case local, apple }
+    private let local: any SpeechSessionSource
+    private let apple: any SpeechSessionSource
+    private let localLoading: any ModelLoadingStateProviding
+    private let rail = RailState()
+
+    public init(local: any SpeechSessionSource, apple: any SpeechSessionSource,
+                localLoading: (any ModelLoadingStateProviding)? = nil) {
+        self.local = local
+        self.apple = apple
+        self.localLoading = localLoading ?? (local as? any ModelLoadingStateProviding) ?? IdleModelLoadingState()
+    }
+
+    private var preferredSource: any SpeechSessionSource {
+        guard localLoading.modelLoadingState == .ready else { return apple }
+        return local
+    }
+
+    private var activeSource: any SpeechSessionSource {
+        let selected = rail.value ?? rail.prepared
+        return selected == .local ? local : selected == .apple ? apple : preferredSource
+    }
+
+    private func localSourceFailed(_ error: Error, selected: Rail) -> Bool {
+        selected == .local && !(error is CancellationError)
+    }
+
+    public var providerKind: ASRProviderType { activeSource.providerKind }
+    public var supportedLanguages: [Locale] { activeSource.supportedLanguages }
+    public var isActive: Bool { activeSource.isActive }
+    public var hasMicrophonePermission: Bool { activeSource.hasMicrophonePermission }
+    public var hasSpeechPermission: Bool { activeSource.hasSpeechPermission }
+    public func requestMicrophonePermission() async -> Bool { await activeSource.requestMicrophonePermission() }
+    public func requestSpeechPermission() async -> Bool { await activeSource.requestSpeechPermission() }
+    public func captureStates() -> AsyncStream<AudioCaptureState> { activeSource.captureStates() }
+    public func audioLevels() -> AsyncStream<Float> { activeSource.audioLevels() }
+
+    public func startSession(language: Locale) async throws -> any SpeechSession {
+        let selected = rail.value ?? rail.prepared ?? (preferredSource === (local as AnyObject) ? .local : .apple)
+        let source: any SpeechSessionSource = selected == .local ? local : apple
+        rail.value = selected
+        do {
+            let session = try await source.startSession(language: language)
+            return FallbackSpeechSession(primary: session, primaryRail: selected, language: language, apple: apple, rail: rail)
+        } catch {
+            guard localSourceFailed(error, selected: selected) else {
+                rail.clearCurrent()
+                rail.clearPrepared()
+                throw error
+            }
+            rail.transferPrepared(from: .local, to: .apple)
+            rail.value = .apple
+            do {
+                let session = try await apple.startSession(language: language)
+                return FallbackSpeechSession(primary: session, primaryRail: .apple, language: language, apple: apple, rail: rail)
+            } catch {
+                rail.clearCurrent()
+                rail.clearPrepared()
+                throw error
+            }
+        }
+    }
+
+    public func prepareQuickRecording() throws {
+        let source = preferredSource as? any QuickRecordingReleaseControlling
+        let selected: Rail = source === (local as AnyObject) ? .local : .apple
+        do {
+            try source?.prepareQuickRecording()
+        } catch {
+            rail.clearCurrent()
+            rail.clearPrepared()
+            throw error
+        }
+        rail.setPrepared(selected)
+        rail.value = selected
+    }
+
+    public func freezeQuickRecordingRelease() throws -> QuickRecordingReleaseSnapshot {
+        guard let source = activeSource as? any QuickRecordingReleaseControlling else {
+            throw QuickRecordingReleaseError.unsupported
+        }
+        let snapshot = try source.freezeQuickRecordingRelease()
+        rail.record(snapshot.sessionID, rail: rail.value ?? rail.prepared ?? .apple)
+        return snapshot
+    }
+
+    public func completeQuickRecordingRelease(_ snapshot: QuickRecordingReleaseSnapshot) async throws {
+        let selected = rail.recorded(snapshot.sessionID) ?? rail.value ?? .apple
+        let source: (any QuickRecordingReleaseControlling)? = selected == .local
+            ? (local as? any QuickRecordingReleaseControlling)
+            : (apple as? any QuickRecordingReleaseControlling)
+        guard let source else { throw QuickRecordingReleaseError.unsupported }
+        defer {
+            rail.remove(snapshot.sessionID)
+            rail.clearCurrent()
+            rail.clearPrepared()
+        }
+        try await source.completeQuickRecordingRelease(snapshot)
+    }
+
+    public var modelLoadingState: ModelLoadingState { localLoading.modelLoadingState }
+    public func modelLoadingStates() -> AsyncStream<ModelLoadingState> { localLoading.modelLoadingStates() }
+}
+
+private final class RailState: Sendable {
+    private struct State: Sendable {
+        var current: SenseVoiceAppleFallbackSource.Rail?
+        var prepared: SenseVoiceAppleFallbackSource.Rail?
+        var releases: [UUID: SenseVoiceAppleFallbackSource.Rail] = [:]
+    }
+    private let state = Mutex(State(current: nil, prepared: nil))
+    var value: SenseVoiceAppleFallbackSource.Rail? {
+        get { state.withLock { $0.current } }
+        set { state.withLock { $0.current = newValue } }
+    }
+    var prepared: SenseVoiceAppleFallbackSource.Rail? { state.withLock { $0.prepared } }
+    func setPrepared(_ rail: SenseVoiceAppleFallbackSource.Rail) { state.withLock { $0.prepared = rail } }
+    func clearPrepared() { state.withLock { $0.prepared = nil } }
+    func transferPrepared(from source: SenseVoiceAppleFallbackSource.Rail, to target: SenseVoiceAppleFallbackSource.Rail) {
+        state.withLock { state in
+            guard state.prepared == source else { return }
+            state.prepared = target
+        }
+    }
+    func record(_ id: UUID, rail: SenseVoiceAppleFallbackSource.Rail) { state.withLock { $0.releases[id] = rail } }
+    func recorded(_ id: UUID) -> SenseVoiceAppleFallbackSource.Rail? { state.withLock { $0.releases[id] } }
+    func remove(_ id: UUID) { _ = state.withLock { $0.releases.removeValue(forKey: id) } }
+    func clearCurrent() { state.withLock { $0.current = nil } }
+}
+
+private final class IdleModelLoadingState: ModelLoadingStateProviding, Sendable {
+    var modelLoadingState: ModelLoadingState { .idle }
+    func modelLoadingStates() -> AsyncStream<ModelLoadingState> { AsyncStream { $0.yield(.idle); $0.finish() } }
+}
+
+private final class ActiveSpeechSession: Sendable {
+    private struct State: Sendable {
+        var session: (any SpeechSession)?
+        var tearingDown = false
+    }
+    private let state: Mutex<State>
+
+    init(_ session: any SpeechSession) { state = Mutex(State(session: session)) }
+
+    func current() -> (any SpeechSession)? { state.withLock { $0.session } }
+
+    func install(_ session: any SpeechSession) async -> Bool {
+        let accepted = state.withLock { state in
+            guard !state.tearingDown else { return false }
+            state.session = session
+            return true
+        }
+        if !accepted { await session.cancel() }
+        return accepted
+    }
+
+    func beginTeardown() -> (any SpeechSession)? {
+        state.withLock { state in
+            state.tearingDown = true
+            return state.session
+        }
+    }
+
+    func clear() { state.withLock { $0.session = nil } }
+}
+
+private final class RecoveryTaskState: Sendable {
+    private struct State: Sendable {
+        var task: Task<any SpeechSession, Error>?
+        var cancellationRequested = false
+    }
+    private let state = Mutex(State(task: nil))
+
+    func install(_ task: Task<any SpeechSession, Error>) -> Bool {
+        let cancelImmediately = state.withLock { state in
+            state.task = task
+            return state.cancellationRequested
+        }
+        if cancelImmediately { task.cancel() }
+        return cancelImmediately
+    }
+
+    func clear() { state.withLock { $0.task = nil } }
+
+    @discardableResult
+    func cancel() -> Bool {
+        let result = state.withLock { state in
+            state.cancellationRequested = true
+            return (state.task != nil, state.task)
+        }
+        result.1?.cancel()
+        return result.0
+    }
+}
+
+private final class FallbackSpeechSession: SpeechSession, Sendable {
+    private let stream: AsyncThrowingStream<TranscriptionEvent, Error>
+    private let active: ActiveSpeechSession
+    private let task: Task<Void, Never>
+    private let recoveryTask: RecoveryTaskState
+    private let rail: RailState
+
+    init(primary: any SpeechSession, primaryRail: SenseVoiceAppleFallbackSource.Rail, language: Locale,
+         apple: any SpeechSessionSource, rail: RailState) {
+        let pair = AsyncThrowingStream<TranscriptionEvent, Error>.makeStream()
+        let active = ActiveSpeechSession(primary)
+        self.stream = pair.stream
+        self.active = active
+        self.recoveryTask = RecoveryTaskState()
+        self.rail = rail
+        let recoveryTask = self.recoveryTask
+        self.task = Task {
+            defer { rail.clearCurrent() }
+            var latestPreview: TranscriptionResult?
+            do {
+                for try await event in primary.events() {
+                    if case .partial(let result) = event { latestPreview = result }
+                    pair.continuation.yield(event)
+                }
+                pair.continuation.finish()
+            } catch is CancellationError {
+                pair.continuation.finish(throwing: CancellationError())
+            } catch {
+                guard primaryRail == .local else {
+                    pair.continuation.finish(throwing: error)
+                    return
+                }
+                await primary.stop()
+                if let latestPreview, !latestPreview.text.isEmpty {
+                    pair.continuation.yield(.final(TranscriptionResult(
+                        text: latestPreview.text, type: .final, confidence: latestPreview.confidence,
+                        timestamp: Date(), locale: latestPreview.locale)))
+                    pair.continuation.finish()
+                    return
+                }
+                rail.transferPrepared(from: .local, to: .apple)
+                do {
+                    let recovery = Task { () throws -> any SpeechSession in
+                        try await apple.startSession(language: language)
+                    }
+                    _ = recoveryTask.install(recovery)
+                    let fallback = try await recovery.value
+                    recoveryTask.clear()
+                    if Task.isCancelled { await fallback.cancel(); throw CancellationError() }
+                    guard await active.install(fallback) else {
+                        pair.continuation.finish()
+                        return
+                    }
+                    rail.value = .apple
+                    if let latestPreview, !latestPreview.text.isEmpty {
+                        pair.continuation.yield(.partial(latestPreview))
+                    }
+                    for try await event in fallback.events() { pair.continuation.yield(event) }
+                    pair.continuation.finish()
+                } catch is CancellationError {
+                    pair.continuation.finish(throwing: CancellationError())
+                } catch { pair.continuation.finish(throwing: error) }
+            }
+        }
+    }
+
+    deinit { task.cancel() }
+    func events() -> AsyncThrowingStream<TranscriptionEvent, Error> { stream }
+    func pause() async { await active.current()?.pause() }
+    func resume() async { await active.current()?.resume() }
+    func stop() async {
+        let session = active.beginTeardown()
+        await session?.stop()
+        let recoveryInFlight = recoveryTask.cancel()
+        if recoveryInFlight { task.cancel() }
+        await task.value
+        rail.clearPrepared()
+        active.clear()
+    }
+    func cancel() async {
+        let session = active.beginTeardown()
+        await session?.cancel()
+        recoveryTask.cancel()
+        task.cancel()
+        await task.value
+        rail.clearPrepared()
+        active.clear()
+    }
+}

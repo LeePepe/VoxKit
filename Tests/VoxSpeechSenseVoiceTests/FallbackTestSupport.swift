@@ -1,0 +1,229 @@
+import Foundation
+import Synchronization
+import VoxCore
+import VoxSpeech
+@testable import VoxSpeechSenseVoice
+
+final class FakeSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, QuickRecordingReleaseControlling, @unchecked Sendable {
+    private let loadingState: Mutex<ModelLoadingState>
+    let failureAfterPartial: Bool
+    let emitPreviewBeforeFailure: Bool
+    let startError: Error?
+    var quickReleaseCompletions = 0
+    var startCount = 0
+    init(state: ModelLoadingState, failureAfterPartial: Bool, emitPreviewBeforeFailure: Bool = true, startError: Error? = nil) {
+        loadingState = Mutex(state)
+        self.failureAfterPartial = failureAfterPartial
+        self.emitPreviewBeforeFailure = emitPreviewBeforeFailure
+        self.startError = startError
+    }
+    func setLoadingState(_ state: ModelLoadingState) { loadingState.withLock { $0 = state } }
+    var providerKind: ASRProviderType { .custom }
+    var supportedLanguages: [Locale] { [Locale(identifier: "en-US")] }
+    var isActive: Bool { false }
+    var hasMicrophonePermission: Bool { true }
+    var hasSpeechPermission: Bool { true }
+    func requestMicrophonePermission() async -> Bool { true }
+    func requestSpeechPermission() async -> Bool { true }
+    func captureStates() -> AsyncStream<AudioCaptureState> { AsyncStream { $0.finish() } }
+    func audioLevels() -> AsyncStream<Float> { AsyncStream { $0.finish() } }
+    func startSession(language: Locale) async throws -> any SpeechSession {
+        startCount += 1
+        if let startError { throw startError }
+        return FakeSpeechSession(failureAfterPartial: failureAfterPartial, emitPreviewBeforeFailure: emitPreviewBeforeFailure)
+    }
+    var modelLoadingState: ModelLoadingState { loadingState.withLock { $0 } }
+    func modelLoadingStates() -> AsyncStream<ModelLoadingState> {
+        let state = modelLoadingState
+        return AsyncStream { $0.yield(state); $0.finish() }
+    }
+    func prepareQuickRecording() throws {}
+    func freezeQuickRecordingRelease() throws -> QuickRecordingReleaseSnapshot { .init(sessionID: UUID(), hasRecognizedSpeech: true) }
+    func completeQuickRecordingRelease(_ snapshot: QuickRecordingReleaseSnapshot) async throws { quickReleaseCompletions += 1 }
+}
+
+private final class FakeSpeechSession: SpeechSession, @unchecked Sendable {
+    let failureAfterPartial: Bool
+    let emitPreviewBeforeFailure: Bool
+    init(failureAfterPartial: Bool, emitPreviewBeforeFailure: Bool = true) {
+        self.failureAfterPartial = failureAfterPartial
+        self.emitPreviewBeforeFailure = emitPreviewBeforeFailure
+    }
+    func events() -> AsyncThrowingStream<TranscriptionEvent, Error> {
+        AsyncThrowingStream { continuation in
+            if !failureAfterPartial || emitPreviewBeforeFailure {
+                continuation.yield(.partial(.init(text: failureAfterPartial ? "live preview" : "apple preview", type: .partial)))
+            }
+            if failureAfterPartial { continuation.finish(throwing: TestFailure()) }
+            else {
+                continuation.yield(.final(.init(text: "apple final", type: .final)))
+                continuation.finish()
+            }
+        }
+    }
+    func pause() async {}
+    func resume() async {}
+    func stop() async {}
+    func cancel() async {}
+}
+
+private struct TestFailure: Error {}
+
+final class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, QuickRecordingReleaseControlling, @unchecked Sendable {
+    let session: LifecycleSpeechSession
+    private let counters = Mutex((starts: 0, cancellations: 0))
+    var startCount: Int { counters.withLock { $0.starts } }
+    var startCancellationCount: Int { counters.withLock { $0.cancellations } }
+    private(set) var prepareCount = 0
+    private(set) var freezeCount = 0
+    private(set) var completeCount = 0
+    private let gate: Mutex<CheckedContinuation<any SpeechSession, Error>?>
+    private let startSignal: AsyncStream<Void>.Continuation
+    private let startStream: AsyncStream<Void>
+    private let cancellationSignal: AsyncStream<Void>.Continuation
+    private let cancellationStream: AsyncStream<Void>
+    let blocksStart: Bool
+    let ignoresCancellation: Bool
+
+    init(session: LifecycleSpeechSession, blocksStart: Bool = false, ignoresCancellation: Bool = false) {
+        self.session = session
+        self.blocksStart = blocksStart
+        self.ignoresCancellation = ignoresCancellation
+        gate = Mutex(nil)
+        let pair = AsyncStream<Void>.makeStream()
+        startSignal = pair.continuation
+        startStream = pair.stream
+        let cancellationPair = AsyncStream<Void>.makeStream()
+        cancellationSignal = cancellationPair.continuation
+        cancellationStream = cancellationPair.stream
+    }
+
+    var providerKind: ASRProviderType { .custom }
+    var supportedLanguages: [Locale] { [Locale(identifier: "en-US")] }
+    var isActive: Bool { true }
+    var hasMicrophonePermission: Bool { true }
+    var hasSpeechPermission: Bool { true }
+    func requestMicrophonePermission() async -> Bool { true }
+    func requestSpeechPermission() async -> Bool { true }
+    func captureStates() -> AsyncStream<AudioCaptureState> { AsyncStream { $0.finish() } }
+    func audioLevels() -> AsyncStream<Float> { AsyncStream { $0.finish() } }
+    func startSession(language: Locale) async throws -> any SpeechSession {
+        counters.withLock { $0.starts += 1 }
+        if blocksStart {
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    gate.withLock { $0 = continuation }
+                    startSignal.yield(())
+                }
+            } onCancel: {
+                counters.withLock { $0.cancellations += 1 }
+                cancellationSignal.yield(())
+                guard !ignoresCancellation else { return }
+                let continuation = gate.withLock { value in
+                    defer { value = nil }
+                    return value
+                }
+                continuation?.resume(throwing: CancellationError())
+            }
+        }
+        return session
+    }
+    func waitForStart() async {
+        var iterator = startStream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    func waitForStartCancellation() async {
+        var iterator = cancellationStream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    func releaseBlockedStart() {
+        let continuation = gate.withLock { value in
+            defer { value = nil }
+            return value
+        }
+        continuation?.resume(returning: session)
+    }
+    func prepareQuickRecording() throws { prepareCount += 1 }
+    func freezeQuickRecordingRelease() throws -> QuickRecordingReleaseSnapshot {
+        freezeCount += 1
+        return .init(sessionID: UUID(), hasRecognizedSpeech: true)
+    }
+    func completeQuickRecordingRelease(_ snapshot: QuickRecordingReleaseSnapshot) async throws { completeCount += 1 }
+    var modelLoadingState: ModelLoadingState { .ready }
+    func modelLoadingStates() -> AsyncStream<ModelLoadingState> { AsyncStream { $0.yield(.ready); $0.finish() } }
+}
+
+final class LifecycleSpeechSession: SpeechSession, @unchecked Sendable {
+    private struct State {
+        var continuation: AsyncThrowingStream<TranscriptionEvent, Error>.Continuation?
+        var stopped = false
+        var cancelled = false
+        var stopCount = 0
+        var cancelCount = 0
+        var finalOnStop = false
+        var streaming = false
+    }
+    private let state: Mutex<State>
+    private let eventsSignal: AsyncStream<Void>.Continuation
+    private let eventsStream: AsyncStream<Void>
+
+    init(finalOnStop: Bool = false) {
+        state = Mutex(State(finalOnStop: finalOnStop))
+        let pair = AsyncStream<Void>.makeStream()
+        eventsSignal = pair.continuation
+        eventsStream = pair.stream
+    }
+
+    func events() -> AsyncThrowingStream<TranscriptionEvent, Error> {
+        let pair = AsyncThrowingStream<TranscriptionEvent, Error>.makeStream()
+        let finish = state.withLock { state in
+            state.continuation = pair.continuation
+            state.streaming = true
+            return state.stopped || state.cancelled
+        }
+        if finish { pair.continuation.finish() }
+        eventsSignal.yield(())
+        return pair.stream
+    }
+
+    func waitForEvents() async {
+        var iterator = eventsStream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    func send(_ event: TranscriptionEvent) {
+        _ = state.withLock { $0.continuation?.yield(event) }
+    }
+
+    func fail() {
+        state.withLock { $0.continuation?.finish(throwing: TestFailure()) }
+    }
+
+    func pause() async {}
+    func resume() async {}
+    func stop() async {
+        let result = state.withLock { state in
+            state.stopped = true
+            state.stopCount += 1
+            return (state.continuation, state.finalOnStop)
+        }
+        if result.1 {
+            result.0?.yield(.final(.init(text: "stop final", type: .final)))
+        }
+        result.0?.finish()
+    }
+    func cancel() async {
+        let continuation = state.withLock { state in
+            state.cancelled = true
+            state.cancelCount += 1
+            return state.continuation
+        }
+        continuation?.finish()
+    }
+
+    var stopCount: Int { state.withLock { $0.stopCount } }
+    var cancelCount: Int { state.withLock { $0.cancelCount } }
+    var isStreaming: Bool { state.withLock { $0.streaming } }
+}
