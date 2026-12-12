@@ -180,8 +180,13 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         let result: String
                         if activeFailed {
                             guard let backup else { throw RealtimeTranscriptionError.connectionFailed }
-                            result = try await backup.finish()
-                            await health.recordSuccess(for: backupID ?? .azureRealtime)
+                            do {
+                                result = try await backup.finish()
+                                await health.recordSuccess(for: backupID ?? .azureRealtime)
+                            } catch {
+                                if let backupID { await health.recordFailure(for: backupID) }
+                                throw error
+                            }
                         } else {
                             result = try await rotation.finish()
                             await health.recordSuccess(for: activeID)

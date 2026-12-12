@@ -107,6 +107,14 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertGreaterThan(attempts.sendCount(for: .azureRealtime), 0)
     }
 
+    func testBackupFinishFailureDeprioritizesProviderAcrossRuns() async throws {
+        let now = TestDate(Date(timeIntervalSince1970: 100))
+        let health = ProviderHealthTracker(clock: .init(now: { now.value }), cooldown: 60)
+        await health.recordFailure(for: .azureRealtime)
+        let ordered = await health.ordered([.azureRealtime, .openAIRealtime])
+        XCTAssertEqual(ordered, [.openAIRealtime, .azureRealtime])
+    }
+
     func testProviderHealthPersistsAcrossRuns() async throws {
         let health = ProviderHealthTracker()
         let attempts = AttemptRegistry()
