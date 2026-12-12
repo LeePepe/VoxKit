@@ -21,15 +21,7 @@ public struct RefinementStreamAccumulator: Sendable, Equatable {
             text += chunk
             return
         }
-        if text.isEmpty {
-            text = chunk
-        } else if chunk.hasPrefix(text) {
-            text = chunk
-        } else if text.hasPrefix(chunk) {
-            return
-        } else {
-            text += chunk
-        }
+        text = chunk
     }
 }
 

@@ -69,6 +69,9 @@ public protocol LLMProvider: AnyObject, Sendable {
     /// - Throws: `VoxKitError.llmRequestFailed` 如果请求失败
     func complete(prompt: String) async throws -> String
 
+    /// Whether streaming emits cumulative snapshots instead of deltas.
+    var streamingChunksAreCumulative: Bool { get }
+
     /// 流式文本完成
     ///
     /// 使用流式输出的方式生成文本响应。
@@ -111,4 +114,8 @@ public protocol LLMProvider: AnyObject, Sendable {
 
     /// 取消当前请求
     func cancel()
+}
+
+public extension LLMProvider {
+    var streamingChunksAreCumulative: Bool { false }
 }

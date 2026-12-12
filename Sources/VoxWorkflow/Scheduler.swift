@@ -280,15 +280,26 @@ private actor WorkflowExecution {
 
     private func invoke(_ node: NodeSpec, inputs: [WorkflowNodeValue], label: VoxLabel) async throws -> WorkflowNodeValue {
         guard let handler = registry.handler(for: node.kind) else { throw WorkflowRuntimeError.nodeFailed }
-        let fallbacks = Set(definition.nodes.flatMap { node -> [String] in
+        let fallbackTargetIDs = Set(definition.nodes.flatMap { node -> [String] in
             switch node.onFailure {
             case .fallback(let id): return [id]
             case .fallbackChain(let ids): return ids
             default: return []
             }
         })
+        let terminal = definition.nodes.last { $0.kind == .outputText } ?? definition.nodes.last
+        let nodesByID = Dictionary(uniqueKeysWithValues: definition.nodes.map { ($0.id, $0) })
+        var primaryReachableIDs = Set<String>()
+        var ancestors = terminal.map { [$0.id] } ?? []
+        while let ancestorID = ancestors.popLast() {
+            guard primaryReachableIDs.insert(ancestorID).inserted, let ancestor = nodesByID[ancestorID] else { continue }
+            ancestors.append(contentsOf: ancestor.inputs.map(\.nodeID))
+        }
+        let fallbackOnlyIDs = fallbackTargetIDs.subtracting(primaryReachableIDs)
         let speechKinds = definition.nodes.filter { spec in
-            spec.inputs.contains { $0.nodeID == node.id } && !fallbacks.contains(spec.id) && spec.kind.rawValue.hasPrefix("speech.")
+            primaryReachableIDs.contains(spec.id) &&
+            spec.inputs.contains { $0.nodeID == node.id } &&
+            spec.kind.rawValue.hasPrefix("speech.")
         }.map(\.kind)
         let emitsFinal = definition.nodes.contains { $0.kind == .outputText && $0.inputs.contains { $0.nodeID == node.id } }
         var context = WorkflowNodeContext(node: node, inputs: inputs, workflowInput: input,

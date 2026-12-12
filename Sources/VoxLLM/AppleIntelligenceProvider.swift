@@ -140,6 +140,8 @@ public actor AppleIntelligenceProvider: LLMProvider {
 
     // MARK: - LLMProvider
 
+    public nonisolated var streamingChunksAreCumulative: Bool { true }
+
     public nonisolated var isAvailable: Bool {
         if let availabilityOverride {
             return availabilityOverride()
@@ -581,21 +583,12 @@ public actor AppleIntelligenceProvider: LLMProvider {
                             instructions: "Based on the user's voice text, provide the actual needed text. Output only the processed text without any explanation."
                         )
                         let responses = session.streamResponse(to: prompt, options: .init())
-                        // Foundation Models emits cumulative snapshots; expose deltas at the provider boundary.
-                        var previous = ""
+                        // Foundation Models emits cumulative snapshots, including revisions.
                         for try await response in responses {
                             guard !Task.isCancelled else {
                                 throw CancellationError()
                             }
-                            let snapshot = response.content
-                            let delta: String
-                            if snapshot.hasPrefix(previous) {
-                                delta = String(snapshot.dropFirst(previous.count))
-                            } else {
-                                delta = snapshot
-                            }
-                            previous = snapshot
-                            continuation.yield(delta)
+                            continuation.yield(response.content)
                         }
                     }
                     guard !Task.isCancelled else {
@@ -654,7 +647,7 @@ public actor AppleIntelligenceProvider: LLMProvider {
         return AsyncThrowingStream { continuation in
             let task = Task { @Sendable in
                 do {
-                    var accumulator = RefinementStreamAccumulator(mode: .delta)
+                    var accumulator = RefinementStreamAccumulator(mode: streamingChunksAreCumulative ? .cumulative : .delta)
                     for try await chunk in stream { accumulator.append(chunk) }
                     continuation.yield(RefinementOutputValidator().validated(accumulator.text, raw: request.text))
                     continuation.finish()

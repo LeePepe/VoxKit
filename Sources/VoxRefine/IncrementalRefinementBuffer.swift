@@ -31,13 +31,25 @@ public struct IncrementalRefinementBuffer: Sendable, Equatable {
         guard !left.isEmpty else { return right }
         guard !right.isEmpty else { return left }
         let overlap: Int? = min(left.count, right.count) >= 2
-            ? (2...min(left.count, right.count)).reversed().first { n in left.suffix(n).caseInsensitiveCompare(right.prefix(n)) == .orderedSame }
+            ? (2...min(left.count, right.count)).reversed().first { n in
+                left.suffix(n).caseInsensitiveCompare(right.prefix(n)) == .orderedSame &&
+                !Self.isStandaloneWordOverlap(left: left, right: right, length: n)
+            }
             : nil
         if let overlap {
             return left + String(right.dropFirst(overlap))
         }
         let needsSpace = left.last.map { !Self.isCJK($0) } == true && right.first.map { !Self.isCJK($0) } == true
         return left + (needsSpace ? " " : "") + right
+    }
+
+    private static func isStandaloneWordOverlap(left: String, right: String, length: Int) -> Bool {
+        let leftBefore = left.dropLast(length).last
+        let rightAfter = right.dropFirst(length).first
+        let leftBoundary = leftBefore == nil || leftBefore?.isWhitespace == true
+        let rightStartsInsideWord = rightAfter.map { !$0.isWhitespace && !$0.isPunctuation } == true
+        let overlapEndsSentence = left.suffix(length).last?.isPunctuation == true
+        return leftBoundary && rightStartsInsideWord && !overlapEndsSentence
     }
 
     private static func isCJK(_ character: Character) -> Bool {
