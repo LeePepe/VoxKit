@@ -108,6 +108,20 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(apple.startCount, 1)
     }
 
+    func testMidRecordingFreezeKeepsAppleRailThroughLocalRecovery() async throws {
+        let local = FakeSpeechSource(state: .ready, failureAfterPartial: true)
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let snapshot = try source.freezeQuickRecordingRelease()
+        try await source.completeQuickRecordingRelease(snapshot)
+        for try await _ in session.events() {}
+        XCTAssertEqual(local.quickReleaseCompletions, 1)
+        XCTAssertEqual(apple.quickReleaseCompletions, 0)
+        XCTAssertEqual(apple.startCount, 1)
+    }
+
     func testFallbackStopDrainsFinalBeforeReturning() async throws {
         let localSession = LifecycleSpeechSession(finalOnStop: true)
         let local = LifecycleSpeechSource(session: localSession)
