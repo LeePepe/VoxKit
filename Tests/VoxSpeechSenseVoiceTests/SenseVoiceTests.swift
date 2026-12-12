@@ -21,6 +21,18 @@ final class SenseVoiceTests: XCTestCase {
         }
     }
 
+    func testConcurrentEnginePrepareCoalescesRuntimeLoadAndReusesReadyRuntime() async throws {
+        let runtime = CountingRuntime()
+        let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: TestDownloader(), fileSystem: TestFileSystem())
+        let engine = SherpaOnnxSenseVoiceEngine(store: store, runtime: runtime)
+        async let first = engine.prepare()
+        async let second = engine.prepare()
+        try await first
+        try await second
+        try await engine.prepare()
+        XCTAssertEqual(runtime.loadCount, 1)
+    }
+
     func testStoreUsesRealTemporaryDirectoryAndReusesVerifiedActivation() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("sensevoice-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -36,11 +48,43 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: paths.modelURL), modelBytes)
         XCTAssertEqual(try Data(contentsOf: paths.tokensURL), tokensBytes)
         XCTAssertEqual(first.modelLoadingState, .ready)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("active").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: paths.modelURL.deletingLastPathComponent().path))
 
         let second = SenseVoiceModelStore(manifest: manifest, cacheDirectory: root, downloader: downloader, fileSystem: fileSystem)
-        _ = try await second.prepare()
+        let secondPaths = try await second.prepare()
+        XCTAssertEqual(secondPaths, paths)
         XCTAssertEqual(downloader.downloadCount, 2)
+    }
+
+    func testConcurrentManifestInstallationsRemainImmutableAndDistinct() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sensevoice-manifests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let firstModel = Data("first-model".utf8)
+        let firstTokens = Data("first-tokens".utf8)
+        let secondModel = Data("second-model".utf8)
+        let secondTokens = Data("second-tokens".utf8)
+        let downloader = ManifestDownloader(files: [
+            "https://example.invalid/first-model": firstModel,
+            "https://example.invalid/first-tokens": firstTokens,
+            "https://example.invalid/second-model": secondModel,
+            "https://example.invalid/second-tokens": secondTokens
+        ])
+        let first = SenseVoiceModelManifest(modelFileName: "first.onnx", tokensFileName: "first.tokens",
+            modelURL: URL(string: "https://example.invalid/first-model")!, tokensURL: URL(string: "https://example.invalid/first-tokens")!,
+            modelSHA256: sha256(firstModel), tokensSHA256: sha256(firstTokens))
+        let second = SenseVoiceModelManifest(modelFileName: "second.onnx", tokensFileName: "second.tokens",
+            modelURL: URL(string: "https://example.invalid/second-model")!, tokensURL: URL(string: "https://example.invalid/second-tokens")!,
+            modelSHA256: sha256(secondModel), tokensSHA256: sha256(secondTokens))
+        let firstStore = SenseVoiceModelStore(manifest: first, cacheDirectory: root, downloader: downloader)
+        let secondStore = SenseVoiceModelStore(manifest: second, cacheDirectory: root, downloader: downloader)
+        async let firstPaths = firstStore.prepare()
+        async let secondPaths = secondStore.prepare()
+        let paths = try await (firstPaths, secondPaths)
+        XCTAssertNotEqual(paths.0.modelURL, paths.1.modelURL)
+        XCTAssertEqual(try Data(contentsOf: paths.0.modelURL), firstModel)
+        XCTAssertEqual(try Data(contentsOf: paths.1.modelURL), secondModel)
+        XCTAssertEqual(try Data(contentsOf: paths.0.tokensURL), firstTokens)
+        XCTAssertEqual(try Data(contentsOf: paths.1.tokensURL), secondTokens)
     }
 
     func testManifestRejectsPathComponentsAndDuplicates() async throws {
@@ -50,6 +94,27 @@ final class SenseVoiceTests: XCTestCase {
             do { _ = try await store.prepare(); XCTFail("Expected invalid manifest") }
             catch let error as SenseVoiceModelStoreError { XCTAssertEqual(error, .invalidManifest) }
         }
+    }
+
+    func testWorkflowPresetExecutesWithInjectedFactory() async throws {
+        let calls = SenseWorkflowCalls()
+        let registry = NodeRegistry()
+        _ = WorkflowSenseVoice.registerNodes(in: registry)
+        let factory = SenseWorkflowFactory(source: SenseWorkflowSource(calls: calls))
+        let runtime = WorkflowRuntime(registry: registry, configuration: WorkflowExecutionConfiguration(providers: [:], speechFactories: [.speechSenseVoiceLocal: factory]))
+        let events = try await runtime.execute(Preset.hybridSenseVoice.speech)
+        XCTAssertTrue(events.contains { if case .final(let result) = $0 { result.text == "sensevoice" } else { false } })
+        XCTAssertEqual(calls.values, ["sensevoice"])
+    }
+
+    func testWorkflowPresetFailsWithoutSenseVoiceFactory() async throws {
+        let registry = NodeRegistry()
+        _ = WorkflowSenseVoice.registerNodes(in: registry)
+        let runtime = WorkflowRuntime(registry: registry, configuration: WorkflowExecutionConfiguration(providers: [:]))
+        do {
+            _ = try await runtime.execute(Preset.hybridSenseVoice.speech)
+            XCTFail("Expected missing SenseVoice factory failure")
+        } catch { XCTAssertTrue(error is WorkflowRuntimeError) }
     }
 
     func testWorkflowPresetRegistersSenseVoiceKind() {
@@ -106,6 +171,7 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertTrue(events.contains { if case .final(let result) = $0 { return result.text == "live preview" }; return false })
         XCTAssertEqual(local.quickReleaseCompletions, 1)
         XCTAssertEqual(apple.startCount, 0)
+        XCTAssertEqual(local.startCount, 1)
     }
 
     func testMidRecordingFreezeKeepsAppleRailThroughLocalRecovery() async throws {
@@ -113,6 +179,7 @@ final class SenseVoiceTests: XCTestCase {
         let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
         let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
         try source.prepareQuickRecording()
+        local.setLoadingState(.idle)
         let session = try await source.startSession(language: Locale(identifier: "en-US"))
         let snapshot = try source.freezeQuickRecordingRelease()
         try await source.completeQuickRecordingRelease(snapshot)
@@ -158,7 +225,7 @@ final class SenseVoiceTests: XCTestCase {
         localSession.fail()
         await apple.waitForStart()
         let stopper = Task { await session.stop() }
-        await Task.yield()
+        await apple.waitForStartCancellation()
         apple.releaseBlockedStart()
         await stopper.value
         _ = try? await consumer.value
@@ -197,6 +264,69 @@ private struct TestRuntime: SherpaOnnxSenseVoiceRuntime {
     func transcribe(pcm16: [Float], sampleRate: Int) async throws -> String { "ok" }
 }
 
+private final class CountingRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked Sendable {
+    private let count = Mutex(0)
+    var loadCount: Int { count.withLock { $0 } }
+    func load(modelURL: URL, tokensURL: URL) async throws { count.withLock { $0 += 1 } }
+    func transcribe(pcm16: [Float], sampleRate: Int) async throws -> String { "ok" }
+}
+
+private final class SenseWorkflowCalls: Sendable {
+    private let valuesStorage = Mutex<[String]>([])
+    func append(_ value: String) { valuesStorage.withLock { $0.append(value) } }
+    var values: [String] { valuesStorage.withLock { $0 } }
+}
+
+private struct SenseWorkflowFactory: SpeechSessionFactory {
+    let source: SenseWorkflowSource
+    func makeSource() async throws -> any SpeechSessionSource { source }
+}
+
+private final class SenseWorkflowSource: SpeechSessionSource, Sendable {
+    let calls: SenseWorkflowCalls
+    init(calls: SenseWorkflowCalls) { self.calls = calls }
+    var providerKind: ASRProviderType { .custom }
+    var supportedLanguages: [Locale] { [] }
+    var isActive: Bool { false }
+    var hasMicrophonePermission: Bool { true }
+    var hasSpeechPermission: Bool { true }
+    func requestMicrophonePermission() async -> Bool { true }
+    func requestSpeechPermission() async -> Bool { true }
+    func captureStates() -> AsyncStream<AudioCaptureState> { AsyncStream { $0.finish() } }
+    func audioLevels() -> AsyncStream<Float> { AsyncStream { $0.finish() } }
+    func startSession(language: Locale) async throws -> any SpeechSession {
+        calls.append("sensevoice")
+        return SenseWorkflowSession()
+    }
+}
+
+private struct SenseWorkflowSession: SpeechSession {
+    func events() -> AsyncThrowingStream<TranscriptionEvent, Error> {
+        AsyncThrowingStream { continuation in
+            continuation.yield(.final(.init(text: "sensevoice", type: .final)))
+            continuation.finish()
+        }
+    }
+    func pause() async {}
+    func resume() async {}
+    func stop() async {}
+    func cancel() async {}
+}
+
+private func sha256(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+private final class ManifestDownloader: SenseVoiceModelDownloading, @unchecked Sendable {
+    private let files: [String: Data]
+    init(files: [String: Data]) { self.files = files }
+    func download(from source: URL, to destination: URL, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
+        guard let data = files[source.absoluteString] else { throw SenseVoiceModelStoreError.unavailable }
+        try data.write(to: destination, options: .atomic)
+        progress(Int64(data.count), Int64(data.count))
+    }
+}
+
 private final class TestDownloader: SenseVoiceModelDownloading, @unchecked Sendable {
     private(set) var downloaded: [String] = []
     private let fileSystem: TestFileSystem?
@@ -231,8 +361,7 @@ private final class TestFileSystem: SenseVoiceFileSystem, @unchecked Sendable {
     func fileExists(at url: URL) -> Bool { installed }
     func createDirectory(at url: URL) throws {}
     func removeItem(at url: URL) throws { installed = false }
-    func replaceItem(at destination: URL, with source: URL) throws { installed = true }
-    func atomicallyActivate(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws { installed = true }
+    func atomicallyInstallImmutable(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws { installed = true }
     func write(_ data: Data, to url: URL) { }
     func sha256(of url: URL) throws -> String {
         url.pathExtension == "onnx" ? expectedModelHash : Self.tokensHash

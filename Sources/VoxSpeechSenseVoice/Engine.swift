@@ -53,6 +53,7 @@ public actor SherpaOnnxSenseVoiceEngine: SenseVoiceEngine, SenseVoiceRuntimeRead
     private let runtime: (any SherpaOnnxSenseVoiceRuntime)?
     private let readiness: SenseVoiceRuntimeReadiness
     private var runtimeReady = false
+    private var loadTask: Task<Void, Error>?
 
     public nonisolated let runtimeReadiness: any ModelLoadingStateProviding
 
@@ -66,20 +67,40 @@ public actor SherpaOnnxSenseVoiceEngine: SenseVoiceEngine, SenseVoiceRuntimeRead
 
     public func prepare() async throws {
         guard let runtime else { throw SenseVoiceEngineError.unavailable }
-        runtimeReady = false
-        readiness.update(.loading)
+        if runtimeReady { return }
+
+        let task: Task<Void, Error>
+        if let existing = loadTask {
+            task = existing
+        } else {
+            readiness.update(.loading)
+            let store = self.store
+            task = Task {
+                let paths = try await store.prepare()
+                try Task.checkCancellation()
+                try await runtime.load(modelURL: paths.modelURL, tokensURL: paths.tokensURL)
+                try Task.checkCancellation()
+            }
+            loadTask = task
+        }
+
         do {
-            let paths = try await store.prepare()
-            try await runtime.load(modelURL: paths.modelURL, tokensURL: paths.tokensURL)
-            runtimeReady = true
-            readiness.update(.ready)
+            try await task.value
         } catch is CancellationError {
+            runtimeReady = false
+            loadTask = nil
             readiness.update(.idle)
             throw CancellationError()
         } catch {
+            runtimeReady = false
+            loadTask = nil
             readiness.update(.failed("runtime_load"))
             throw error
         }
+        try Task.checkCancellation()
+        runtimeReady = true
+        loadTask = nil
+        readiness.update(.ready)
     }
 
     public func transcribe(pcm16: [Float], sampleRate: Double) async throws -> String {
