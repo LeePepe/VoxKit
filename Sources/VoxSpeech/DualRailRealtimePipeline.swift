@@ -20,6 +20,21 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
         var capturedBytes: Double = 0
     }
 
+    private final class OnceAction: @unchecked Sendable { // Sendable: fired state is protected by lock.
+        private let lock = NSLock()
+        private var fired = false
+        private let action: @Sendable () -> Void
+
+        init(_ action: @escaping @Sendable () -> Void) { self.action = action }
+
+        func call() {
+            lock.lock(); defer { lock.unlock() }
+            guard !fired else { return }
+            fired = true
+            action()
+        }
+    }
+
     package init(config: AzureRealtimeTranscriptionConfig,
                  onPartial: @escaping @Sendable (String) -> Void,
                  onFallback: @escaping @Sendable () -> Void,
@@ -43,92 +58,117 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
         worker.withLock { state in
             guard state.task == nil, !state.cancelled else { return }
             let stream = self.stream
-            state.task = Task { [config, onPartial, onFallback, health, clock, replay, stream] in
+            let continuation = self.continuation
+            state.task = Task { [config, onPartial, health, clock, replay, stream] in
                 let converter = RealtimePCMConverter(targetSampleRate: 24_000)
                 let rotation = RotatingRealtimeSession(replay: replay, clock: clock)
+                let fallback = OnceAction(onFallback)
+                var attempts: [SessionAttempt] = []
+                func teardown() async {
+                    await rotation.cancel()
+                    for attempt in attempts { await attempt.cancel() }
+                }
                 do {
                     await rotation.begin(language: language.identifier)
-                    let primary = SessionAttempt(session: DefaultRealtimeTranscriptionSession(config: config, adapter: OpenAIRealtimeAdapter(configuration: config), onPartial: onPartial))
-                    let secondary = SessionAttempt(session: DefaultRealtimeTranscriptionSession(config: config, adapter: AzureRealtimeAdapter(configuration: config), onPartial: onPartial))
-                    let primaryStarted: Bool
-                    do { try await primary.start(language: language.identifier); primaryStarted = true }
-                    catch { await health.recordFailure(for: .openAIRealtime); primaryStarted = false }
-                    let active: SessionAttempt
-                    let backup: SessionAttempt?
-                    if primaryStarted {
-                        active = primary
-                        backup = (try? await secondary.start(language: language.identifier)) == nil ? nil : secondary
-                    } else {
-                        try await secondary.start(language: language.identifier)
-                        active = secondary
-                        backup = nil
+                    let ordered = await health.ordered([.openAIRealtime, .azureRealtime])
+                    let make: @Sendable (ASRProviderID) -> SessionAttempt = { provider in
+                        let adapter: any RealtimeProtocolAdapter = provider == .openAIRealtime
+                            ? OpenAIRealtimeAdapter(configuration: config)
+                            : AzureRealtimeAdapter(configuration: config)
+                        return SessionAttempt(session: DefaultRealtimeTranscriptionSession(config: config, adapter: adapter, onPartial: onPartial))
                     }
+                    var activeID: ASRProviderID?
+                    var active: SessionAttempt?
+                    for provider in ordered {
+                        let candidate = make(provider)
+                        attempts.append(candidate)
+                        do {
+                            try await candidate.start(language: language.identifier)
+                            activeID = provider
+                            active = candidate
+                            break
+                        } catch { await health.recordFailure(for: provider) }
+                    }
+                    guard let activeID, let active else { throw RealtimeTranscriptionError.connectionFailed }
+                    let backupID = ordered.first { $0 != activeID }
+                    let backup: SessionAttempt?
+                    if let backupID {
+                        let candidate = make(backupID)
+                        attempts.append(candidate)
+                        backup = (try? await candidate.start(language: language.identifier)) == nil ? nil : candidate
+                        if backup == nil { await health.recordFailure(for: backupID) }
+                    } else { backup = nil }
                     try await rotation.attach(language: language.identifier, attempt: active, alreadyStarted: true)
-                    var primaryFailed = false
-                    var fallbackPublished = false
-                    func publishFallbackOnce() {
-                        guard !fallbackPublished else { return }
-                        fallbackPublished = true
-                        onFallback()
+                    let watchdog = Task { [rotation, continuation, fallback] in
+                        await rotation.runWatchdog(language: language.identifier, factory: { make(activeID) }) {
+                            fallback.call()
+                            continuation.finish(throwing: RealtimeTranscriptionError.connectionFailed)
+                        }
+                    }
+                    defer { watchdog.cancel() }
+                    var activeFailed = false
+                    var backupSequences = Set<UInt64>()
+                    func sendToBackup(_ attempt: SessionAttempt, _ pcm: Data, sequence: UInt64) async throws {
+                        guard backupSequences.insert(sequence).inserted else { return }
+                        do { try await attempt.send(pcm) }
+                        catch { backupSequences.remove(sequence); throw error }
                     }
                     do {
                         for try await snapshot in stream {
                             try Task.checkCancellation()
                             let chunk = try converter.convert(snapshot)
                             guard !chunk.isEmpty else { continue }
-                            if primaryFailed {
+                            let sequence = await rotation.append(chunk)
+                            if activeFailed {
                                 guard let backup else { throw RealtimeTranscriptionError.connectionFailed }
-                                try await backup.send(chunk)
+                                try await sendToBackup(backup, chunk, sequence: sequence)
                             } else {
-                                do { try await rotation.send(chunk) }
+                                do { try await rotation.send(chunk, sequence: sequence) }
                                 catch {
-                                    primaryFailed = true
-                                    await health.recordFailure(for: .openAIRealtime)
-                                    publishFallbackOnce()
+                                    activeFailed = true
+                                    await health.recordFailure(for: activeID)
+                                    fallback.call()
                                     guard let backup else { throw error }
-                                    try await backup.send(chunk)
+                                    try await sendToBackup(backup, chunk, sequence: sequence)
                                 }
-                                if let backup { try? await backup.send(chunk) }
-                            }
-                            let stalled = await rotation.isStalled()
-                            let hardRotate = await rotation.shouldHardRotate()
-                            if !primaryFailed && (stalled || hardRotate) {
-                                try await rotation.reconnect(language: language.identifier) {
-                                    SessionAttempt(session: DefaultRealtimeTranscriptionSession(config: config, adapter: OpenAIRealtimeAdapter(configuration: config), onPartial: onPartial))
-                                }
+                                if let backup { try? await sendToBackup(backup, chunk, sequence: sequence) }
                             }
                         }
                         let tail = try converter.finish()
                         if !tail.isEmpty {
-                            if primaryFailed {
-                                if let backup { try await backup.send(tail) }
+                            let sequence = await rotation.append(tail)
+                            if activeFailed {
+                                if let backup { try await sendToBackup(backup, tail, sequence: sequence) }
                             } else {
-                                do { try await rotation.send(tail) }
+                                do { try await rotation.send(tail, sequence: sequence) }
                                 catch {
-                                    primaryFailed = true
-                                    await health.recordFailure(for: .openAIRealtime)
-                                    publishFallbackOnce()
-                                    if let backup { try await backup.send(tail) } else { throw error }
+                                    activeFailed = true
+                                    await health.recordFailure(for: activeID)
+                                    fallback.call()
+                                    if let backup { try await sendToBackup(backup, tail, sequence: sequence) } else { throw error }
                                 }
-                                if let backup { try? await backup.send(tail) }
+                                if let backup { try? await sendToBackup(backup, tail, sequence: sequence) }
                             }
                         }
                         let result: String
-                        if primaryFailed {
+                        if activeFailed {
                             guard let backup else { throw RealtimeTranscriptionError.connectionFailed }
                             result = try await backup.finish()
+                            await health.recordSuccess(for: backupID ?? .azureRealtime)
                         } else {
                             result = try await rotation.finish()
+                            await health.recordSuccess(for: activeID)
                             if let backup { _ = try? await backup.finish() }
                         }
-                        await health.recordSuccess(for: primaryFailed ? .azureRealtime : .openAIRealtime)
+                        await teardown()
                         return result
                     } catch {
-                        if !(error is CancellationError) { publishFallbackOnce() }
+                        await teardown()
                         throw error
                     }
                 } catch {
-                    if !(error is CancellationError) { onFallback() }
+                    await teardown()
+                    if !(error is CancellationError) { fallback.call() }
                     throw error
                 }
             }

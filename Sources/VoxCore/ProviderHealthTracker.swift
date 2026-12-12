@@ -3,8 +3,9 @@ import Foundation
 /// Tracks transient provider failures without persisting credentials, endpoints, or payloads.
 public actor ProviderHealthTracker {
     public struct Clock: Sendable {
-        public let now: @Sendable () -> Date
-        public init(now: @escaping @Sendable () -> Date = Date.init) { self.now = now }
+        package let now: @Sendable () -> Date
+        public init() { self.now = Date.init }
+        package init(now: @escaping @Sendable () -> Date) { self.now = now }
     }
 
     private let clock: Clock

@@ -9,7 +9,7 @@ public struct ReplayAudioChunk: Sendable, Equatable {
 }
 
 /// Bounded PCM replay for reconnects. Confirmed audio is retained until explicitly acknowledged.
-public final class RingAudioReplayBuffer: @unchecked Sendable {
+public final class RingAudioReplayBuffer: @unchecked Sendable { // Sendable: all mutable replay state is protected by lock.
     private struct State { var chunks: [ReplayAudioChunk] = []; var next: UInt64 = 0; var confirmed: UInt64 = 0 }
     private let lock = NSLock()
     private var state = State()
@@ -37,6 +37,25 @@ public final class RingAudioReplayBuffer: @unchecked Sendable {
         trim()
     }
 
+    /// Marks every currently buffered chunk as committed by the active provider.
+    /// Callers use this only after a provider has returned a committed final result.
+    public func confirmThroughLatest() {
+        lock.lock(); defer { lock.unlock() }
+        guard state.next > 0 else { return }
+        state.confirmed = max(state.confirmed, state.next)
+        trim()
+    }
+
+    public func contains(sequence: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return state.chunks.contains { $0.sequence == sequence }
+    }
+
+    public var latestSequence: UInt64? {
+        lock.lock(); defer { lock.unlock() }
+        return state.next == 0 ? nil : state.next - 1
+    }
+
     public func replay(from sequence: UInt64? = nil) -> [ReplayAudioChunk] {
         lock.lock(); defer { lock.unlock() }
         let start = sequence ?? state.confirmed
@@ -58,10 +77,14 @@ public final class RingAudioReplayBuffer: @unchecked Sendable {
 }
 
 public struct RealtimeClock: Sendable {
-    public let now: @Sendable () -> Date
-    public let sleep: @Sendable (Duration) async throws -> Void
-    public init(now: @escaping @Sendable () -> Date = Date.init,
-                sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+    package let now: @Sendable () -> Date
+    package let sleep: @Sendable (Duration) async throws -> Void
+    public init() {
+        self.now = Date.init
+        self.sleep = { try await Task.sleep(for: $0) }
+    }
+    package init(now: @escaping @Sendable () -> Date,
+                 sleep: @escaping @Sendable (Duration) async throws -> Void) {
         self.now = now; self.sleep = sleep
     }
 }
@@ -73,8 +96,15 @@ public protocol RealtimeASRAttempt: Sendable {
     func cancel() async
 }
 
+public extension RealtimeASRAttempt {
+    /// A successful `send` is not an acknowledgement. Implementations that expose
+    /// committed-segment acknowledgements can use this seam without weakening the
+    /// existing transport contract.
+    func acknowledge(upTo sequence: UInt64) async { _ = sequence }
+}
+
 public struct HedgedRealtimeASRRunner: Sendable {
-    public typealias AttemptFactory = @Sendable (ASRProviderID) -> any RealtimeASRAttempt
+    package typealias AttemptFactory = @Sendable (ASRProviderID) -> any RealtimeASRAttempt
     private let health: ProviderHealthTracker
     private let chain: [ASRProviderID]
     private let factory: AttemptFactory
@@ -83,11 +113,11 @@ public struct HedgedRealtimeASRRunner: Sendable {
     private let rotation: RotatingRealtimeSession?
     public let hedgeDelay: Duration
 
-    public init(chain: [ASRProviderID], health: ProviderHealthTracker = ProviderHealthTracker(),
-                hedgeDelay: Duration = .milliseconds(1500), clock: RealtimeClock = .init(),
-                replay: RingAudioReplayBuffer = RingAudioReplayBuffer(),
-                rotation: RotatingRealtimeSession? = nil,
-                factory: @escaping AttemptFactory) {
+    package init(chain: [ASRProviderID], health: ProviderHealthTracker = ProviderHealthTracker(),
+                 hedgeDelay: Duration = .milliseconds(1500), clock: RealtimeClock = .init(),
+                 replay: RingAudioReplayBuffer = RingAudioReplayBuffer(),
+                 rotation: RotatingRealtimeSession? = nil,
+                 factory: @escaping AttemptFactory) {
         self.chain = chain; self.health = health; self.hedgeDelay = hedgeDelay; self.clock = clock
         self.replay = replay; self.rotation = rotation; self.factory = factory
     }
@@ -124,12 +154,16 @@ public actor RotatingRealtimeSession {
     }
 
     public func send(_ pcm: Data) async throws {
-        _ = append(pcm)
+        let sequence = append(pcm)
+        try await send(pcm, sequence: sequence)
+    }
+
+    public func send(_ pcm: Data, sequence: UInt64) async throws {
         try await active?.send(pcm)
         lastAudioAt = clock.now()
     }
 
-    public func sendWithMaintenance(_ pcm: Data, language: String, factory: @Sendable () -> any RealtimeASRAttempt) async throws {
+    package func sendWithMaintenance(_ pcm: Data, language: String, factory: @Sendable () -> any RealtimeASRAttempt) async throws {
         if shouldHardRotate() || isStalled() {
             try await reconnect(language: language, factory: factory)
         }
@@ -145,23 +179,43 @@ public actor RotatingRealtimeSession {
     public func resetReconnects() { reconnects = 0 }
 
     /// Performs the right-rail maintenance action when a hard limit or VAD-only stall is reached.
-    public func reconnectIfNeeded(language: String, factory: @Sendable () -> any RealtimeASRAttempt) async throws -> Bool {
+    package func reconnectIfNeeded(language: String, factory: @Sendable () -> any RealtimeASRAttempt) async throws -> Bool {
         guard shouldHardRotate() || isStalled() else { return false }
         try await reconnect(language: language, factory: factory)
         return true
     }
 
-    public func reconnect(language: String, factory: @Sendable () -> any RealtimeASRAttempt) async throws {
+    package func reconnect(language: String, factory: @Sendable () -> any RealtimeASRAttempt) async throws {
         guard canReconnect() else { throw RealtimeTranscriptionError.connectionFailed }
         markReconnect()
         await active?.cancel()
         let replacement = factory()
-        try await replacement.start(language: language)
-        for chunk in replay.replay(from: replay.confirmedCursor) { try await replacement.send(chunk.pcm) }
-        active = replacement
-        let now = clock.now()
-        startedAt = now
-        lastAudioAt = now
+        do {
+            try await replacement.start(language: language)
+            for chunk in replay.replay(from: replay.confirmedCursor) { try await replacement.send(chunk.pcm) }
+            active = replacement
+            let now = clock.now()
+            startedAt = now
+            lastAudioAt = now
+        } catch {
+            await replacement.cancel()
+            throw error
+        }
+    }
+
+    package func runWatchdog(language: String, factory: @Sendable () -> any RealtimeASRAttempt,
+                              onStall: @escaping @Sendable () async -> Void) async {
+        while !Task.isCancelled {
+            do { try await clock.sleep(stallTimeout) } catch { return }
+            guard !Task.isCancelled, isStalled() else { continue }
+            if canReconnect() {
+                do { try await reconnect(language: language, factory: factory) }
+                catch { await onStall(); return }
+            } else {
+                await onStall()
+                return
+            }
+        }
     }
 
     public func attach(language: String, attempt: any RealtimeASRAttempt) async throws {
@@ -174,9 +228,17 @@ public actor RotatingRealtimeSession {
         lastAudioAt = clock.now()
     }
 
+    public func acknowledge(upTo sequence: UInt64) {
+        replay.confirm(upTo: sequence)
+    }
+
     public func finish() async throws -> String {
         guard let active else { throw RealtimeTranscriptionError.connectionFailed }
-        return try await active.finish()
+        let result = try await active.finish()
+        // A provider's successful committed result is the acknowledgement boundary.
+        // Sending audio alone never advances the replay cursor.
+        replay.confirmThroughLatest()
+        return result
     }
 
     public func cancel() async {
@@ -275,6 +337,7 @@ public extension HedgedRealtimeASRRunner {
         }
         await Task.yield()
         let result = try await attempt.finish()
+        if rotation == nil { replay.confirmThroughLatest() }
         await health.recordSuccess(for: provider)
         return .init(provider: provider, text: result)
     }
