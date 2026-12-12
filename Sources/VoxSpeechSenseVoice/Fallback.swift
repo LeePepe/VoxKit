@@ -12,7 +12,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     private let rail = RailState()
 
     public init(local: any SpeechSessionSource, apple: any SpeechSessionSource,
-                localLoading: any ModelLoadingStateProviding? = nil) {
+                localLoading: (any ModelLoadingStateProviding)? = nil) {
         self.local = local
         self.apple = apple
         self.localLoading = localLoading ?? (local as? any ModelLoadingStateProviding) ?? IdleModelLoadingState()
@@ -100,7 +100,7 @@ private final class IdleModelLoadingState: ModelLoadingStateProviding, Sendable 
 }
 
 private final class ActiveSpeechSession: Sendable {
-    let value: Mutex<any SpeechSession?>
+    let value: Mutex<(any SpeechSession)?>
     init(_ session: any SpeechSession) { value = Mutex(session) }
 }
 
