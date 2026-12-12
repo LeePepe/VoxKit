@@ -82,8 +82,8 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     public func modelLoadingStates() -> AsyncStream<ModelLoadingState> { localLoading.modelLoadingStates() }
 }
 
-private final class RailState: @unchecked Sendable {
-    private struct State { var current: SenseVoiceAppleFallbackSource.Rail?; var releases: [UUID: SenseVoiceAppleFallbackSource.Rail] = [:] }
+private final class RailState: Sendable {
+    private struct State: Sendable { var current: SenseVoiceAppleFallbackSource.Rail?; var releases: [UUID: SenseVoiceAppleFallbackSource.Rail] = [:] }
     private let state = Mutex(State(current: nil))
     var value: SenseVoiceAppleFallbackSource.Rail? {
         get { state.withLock { $0.current } }
@@ -99,17 +99,23 @@ private final class IdleModelLoadingState: ModelLoadingStateProviding, Sendable 
     func modelLoadingStates() -> AsyncStream<ModelLoadingState> { AsyncStream { $0.yield(.idle); $0.finish() } }
 }
 
-private final class FallbackSpeechSession: SpeechSession, @unchecked Sendable {
+private final class ActiveSpeechSession: Sendable {
+    let value: Mutex<any SpeechSession?>
+    init(_ session: any SpeechSession) { value = Mutex(session) }
+}
+
+private final class FallbackSpeechSession: SpeechSession, Sendable {
     private let stream: AsyncThrowingStream<TranscriptionEvent, Error>
-    private let active = Mutex<any SpeechSession?>(nil)
-    private var task: Task<Void, Never>!
+    private let active: ActiveSpeechSession
+    private let task: Task<Void, Never>
 
     init(primary: any SpeechSession, language: Locale,
          apple: any SpeechSessionSource, rail: RailState) {
         let pair = AsyncThrowingStream<TranscriptionEvent, Error>.makeStream()
-        stream = pair.stream
-        active.withLock { $0 = primary }
-        task = Task {
+        let active = ActiveSpeechSession(primary)
+        self.stream = pair.stream
+        self.active = active
+        self.task = Task {
             var latestPreview: TranscriptionResult?
             do {
                 for try await event in primary.events() {
@@ -127,7 +133,7 @@ private final class FallbackSpeechSession: SpeechSession, @unchecked Sendable {
                     _ = latestPreview
                     let fallback = try await apple.startSession(language: language)
                     rail.value = .apple
-                    active.withLock { $0 = fallback }
+                    active.value.withLock { $0 = fallback }
                     for try await event in fallback.events() { pair.continuation.yield(event) }
                     pair.continuation.finish()
                 } catch { pair.continuation.finish(throwing: error) }
@@ -137,18 +143,18 @@ private final class FallbackSpeechSession: SpeechSession, @unchecked Sendable {
 
     deinit { task.cancel() }
     func events() -> AsyncThrowingStream<TranscriptionEvent, Error> { stream }
-    func pause() async { await active.withLock { $0 }?.pause() }
-    func resume() async { await active.withLock { $0 }?.resume() }
+    func pause() async { await active.value.withLock { $0 }?.pause() }
+    func resume() async { await active.value.withLock { $0 }?.resume() }
     func stop() async {
         task.cancel()
-        let session = active.withLock { $0 }
+        let session = active.value.withLock { $0 }
         await session?.stop()
-        active.withLock { $0 = nil }
+        active.value.withLock { $0 = nil }
     }
     func cancel() async {
         task.cancel()
-        let session = active.withLock { $0 }
+        let session = active.value.withLock { $0 }
         await session?.cancel()
-        active.withLock { $0 = nil }
+        active.value.withLock { $0 = nil }
     }
 }

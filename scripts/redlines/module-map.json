@@ -126,6 +126,20 @@
     "VoxWorkflowWhisperKit": {
       "depends_on": ["VoxWorkflow", "VoxSpeechWhisperKit", "VoxSpeech", "VoxCore"],
       "files": ["VoxWorkflowWhisperKit/WhisperKitPresets.swift"]
+    },
+    "VoxSpeechSenseVoice": {
+      "depends_on": ["VoxCore", "VoxSpeech"],
+      "files": [
+        "VoxSpeechSenseVoice/BatchAdapter.swift",
+        "VoxSpeechSenseVoice/Engine.swift",
+        "VoxSpeechSenseVoice/Fallback.swift",
+        "VoxSpeechSenseVoice/HybridTranscriber.swift",
+        "VoxSpeechSenseVoice/ModelStore.swift"
+      ]
+    },
+    "VoxWorkflowSenseVoice": {
+      "depends_on": ["VoxCore", "VoxSpeech", "VoxWorkflow", "VoxSpeechSenseVoice"],
+      "files": ["VoxWorkflowSenseVoice/Registration.swift"]
     }
   },
   "phase": 3
