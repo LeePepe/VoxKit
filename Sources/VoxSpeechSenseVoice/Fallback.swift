@@ -135,10 +135,29 @@ private final class ActiveSpeechSession: Sendable {
 }
 
 private final class RecoveryTaskState: Sendable {
-    private let state = Mutex<Task<any SpeechSession, Error>?>(nil)
-    func install(_ task: Task<any SpeechSession, Error>) { state.withLock { $0 = task } }
-    func clear() { state.withLock { $0 = nil } }
-    func cancel() { state.withLock { $0?.cancel() } }
+    private struct State: Sendable {
+        var task: Task<any SpeechSession, Error>?
+        var cancellationRequested = false
+    }
+    private let state = Mutex(State(task: nil))
+
+    func install(_ task: Task<any SpeechSession, Error>) {
+        let cancelImmediately = state.withLock { state in
+            state.task = task
+            return state.cancellationRequested
+        }
+        if cancelImmediately { task.cancel() }
+    }
+
+    func clear() { state.withLock { $0.task = nil } }
+
+    func cancel() {
+        let task = state.withLock { state in
+            state.cancellationRequested = true
+            return state.task
+        }
+        task?.cancel()
+    }
 }
 
 private final class FallbackSpeechSession: SpeechSession, Sendable {
@@ -211,7 +230,6 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
         let session = active.beginTeardown()
         await session?.stop()
         recoveryTask.cancel()
-        task.cancel()
         await task.value
         active.clear()
     }
