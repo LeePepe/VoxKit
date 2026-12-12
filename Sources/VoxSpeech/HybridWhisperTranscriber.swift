@@ -296,16 +296,7 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
             if !useMerger { sessionRelay.send(.partial(result)) }
             sessionRelay.send(.final(result))
         } catch {
-            let appleFinal = appleSpeechText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !appleFinal.isEmpty {
-                let result = TranscriptionResult(
-                    text: appleSpeechText, type: .final,
-                    confidence: nil, timestamp: Date(), locale: snapshot.locale
-                )
-                sessionRelay.send(.final(result))
-            } else {
-                sessionRelay.finish(throwing: error)
-            }
+            sessionRelay.finish(throwing: error)
             logger.error("ASR finalization failed")
         }
 
@@ -314,17 +305,16 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
 
     private func transcribe(_ snapshot: HybridRecordingLifecycle.Session, fileURL: URL) async throws -> String {
         if let sessionEffects { return try await sessionEffects.finalize(snapshot.locale) }
-        guard let realtime = snapshot.realtime else {
-            return try await whisperEngine.transcribe(fileURL: fileURL, language: snapshot.locale)
+        if let realtime = snapshot.realtime {
+            do {
+                let text = try await realtime.finish()
+                self.logger.info("ASR completed", fields: [.label("path", .source("realtime")), .int("text_length", text.count)])
+                return text
+            } catch {
+                self.logger.warning("Realtime ASR unavailable; actual_path=batch_fallback")
+            }
         }
-        return try await RealtimeASRFinalizer.resolve {
-            let text = try await realtime.finish()
-            self.logger.info("ASR completed", fields: [.label("path", .source("realtime")), .int("text_length", text.count)])
-            return text
-        } fallback: {
-            self.logger.warning("Realtime ASR unavailable; actual_path=batch_fallback")
-            return try await self.whisperEngine.transcribe(fileURL: fileURL, language: snapshot.locale)
-        }
+        return try await whisperEngine.transcribe(fileURL: fileURL, language: snapshot.locale)
     }
 
     private func stopCapture() async -> URL? {
