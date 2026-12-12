@@ -33,7 +33,7 @@ public struct IncrementalRefinementBuffer: Sendable, Equatable {
         let overlap: Int? = min(left.count, right.count) >= 2
             ? (2...min(left.count, right.count)).reversed().first { n in
                 left.suffix(n).caseInsensitiveCompare(right.prefix(n)) == .orderedSame &&
-                Self.hasReliableOverlapEvidence(right: right, length: n)
+                Self.hasReliableOverlapEvidence(left: left, right: right, length: n)
             }
             : nil
         if let overlap {
@@ -43,13 +43,19 @@ public struct IncrementalRefinementBuffer: Sendable, Equatable {
         return left + (needsSpace ? " " : "") + right
     }
 
-    private static func hasReliableOverlapEvidence(right: String, length: Int) -> Bool {
+    private static func hasReliableOverlapEvidence(left: String, right: String, length: Int) -> Bool {
         let rightAfter = right.dropFirst(length).first
         let rightBoundary = rightAfter == nil || rightAfter?.isWhitespace == true || rightAfter?.isPunctuation == true
-        // The matching prefix must end at a token boundary in the suffix.
-        // Otherwise an equal fragment can be two adjacent words (for example,
-        // "the cat" + "ate dinner" or "I am" + "amazing").
-        return rightBoundary
+        guard rightBoundary else { return false }
+
+        // A multi-character word fragment embedded in the left token is too
+        // ambiguous to treat as retransmission: "end" is a valid suffix of
+        // "send", not evidence that "end date" repeats text. Keep the
+        // two-character fragment case for common chunk boundaries such as
+        // "hello" + "lo world".
+        let leftBefore = left.dropLast(length).last
+        let leftBoundary = leftBefore == nil || leftBefore?.isWhitespace == true || leftBefore?.isPunctuation == true
+        return leftBoundary || length <= 2
     }
 
     private static func isCJK(_ character: Character) -> Bool {

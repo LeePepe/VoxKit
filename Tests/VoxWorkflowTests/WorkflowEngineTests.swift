@@ -77,6 +77,24 @@ import VoxSpeech
     #expect(events.contains { if case .completed = $0 { true } else { false } })
 }
 
+@Test func testFallbackChainStopsWhenRecoveryIsCancelled() async throws {
+    let calls = WorkflowCalls()
+    let registry = NodeRegistry()
+    registry.register(NodeSignature(kind: "test.failure.primary", allowedEntries: [.speech], outputType: .text), handler: FailingHandler())
+    registry.register(NodeSignature(kind: "test.cancel.recovery", allowedEntries: [.speech], outputType: .text), handler: CancellationHandler(calls: calls))
+    registry.register(NodeSignature(kind: "test.record.recovery", allowedEntries: [.speech], outputType: .text), handler: RecordingHandler(calls: calls))
+    let definition = WorkflowDefinition(entry: .speech, nodes: [
+        NodeSpec(id: "primary", kind: "test.failure.primary", onFailure: .fallbackChain(["first", "second"])),
+        NodeSpec(id: "first", kind: "test.cancel.recovery"),
+        NodeSpec(id: "second", kind: "test.record.recovery", params: ["value": .string("unexpected")]),
+        NodeSpec(id: "output", kind: .outputText, inputs: [PortRef(nodeID: "primary", port: "text")])
+    ])
+    do {
+        _ = try await WorkflowRuntime(registry: registry).execute(definition)
+        Issue.record("expected cancellation")
+    } catch { #expect(error is CancellationError) }
+    #expect(calls.values == ["first"])
+}
 
 @Test func testQuickDictationSpeechHandsBothRailsToSingleRefineContext() async throws {
     let calls = WorkflowCalls()
@@ -129,6 +147,22 @@ import VoxSpeech
     let chunks = try await Array(runtime.refineStreaming(request, preset: .quickDictation))
     #expect(chunks == ["re", "fined"])
     #expect(calls.values.contains { $0.contains("Keep the output plain") && !$0.contains("输出严格 JSON") })
+}
+
+@Test func testContextfulCustomQuickPromptKeepsStructuredFormatForBatchAndStreaming() async throws {
+    let calls = WorkflowCalls()
+    let runtime = WorkflowRuntime(configuration: workflowConfiguration(calls: calls, completionResult: "{\"text\":\"structured corrected\"}"))
+    let request = RefinementRequest(text: "raw", customPrompt: "Keep the meaning", context: RefinementContext(secondaryTranscript: "left rail"))
+
+    let response = try await runtime.refine(request, preset: .quickDictation)
+    #expect(response.refinedText == "structured corrected")
+    let batchPrompt = calls.values.first { $0.contains("Keep the meaning") }
+    #expect(batchPrompt?.contains("输出严格 JSON") == true)
+
+    let chunks = try await Array(runtime.refineStreaming(request, preset: .quickDictation))
+    #expect(chunks == ["raw"])
+    let streamPrompt = calls.values.first { $0.contains("Keep the meaning") && $0.contains(":stream:") }
+    #expect(streamPrompt?.contains("输出严格 JSON") == true)
 }
 
 @Test func testDSLJSONAndPresetDefinitionsAreEqualAndRoundTripLosslessly() throws {

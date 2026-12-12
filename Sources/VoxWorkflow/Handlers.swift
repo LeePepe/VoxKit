@@ -153,7 +153,7 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
 
     private func fastPrompt(context: WorkflowNodeContext) throws -> WorkflowPrompt {
         let request = try request(from: context)
-        let outputFormat: RefinementPromptBuilder.OutputFormat = request.customPrompt == nil ? .json : .plainText
+        let outputFormat: RefinementPromptBuilder.OutputFormat = request.context == nil && request.customPrompt != nil ? .plainText : .json
         return WorkflowPrompt(request: request,
             text: RefinementPromptBuilder.build(request: request, outputFormat: outputFormat),
             outputFormat: outputFormat, analysis: PartialAnalysis(), missingSteps: Set(AnalysisStep.allCases))

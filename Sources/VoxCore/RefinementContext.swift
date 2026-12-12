@@ -1,5 +1,6 @@
 import Foundation
 
+/// Identifies the app and window receiving the refined text.
 public struct ActiveAppContext: Sendable, Codable, Equatable, Hashable {
     public let bundleIdentifier: String?
     public let applicationName: String?
@@ -12,6 +13,7 @@ public struct ActiveAppContext: Sendable, Codable, Equatable, Hashable {
     }
 }
 
+/// Text surrounding the insertion point; preceding text is required, following text is optional.
 public struct CursorSurroundingContext: Sendable, Codable, Equatable, Hashable {
     public let precedingText: String
     public let followingText: String?
