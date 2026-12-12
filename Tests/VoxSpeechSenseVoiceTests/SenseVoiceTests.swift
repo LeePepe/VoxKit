@@ -140,11 +140,11 @@ final class SenseVoiceTests: XCTestCase {
             return values
         }
         localSession.fail()
-        while apple.startCount == 0 { await Task.yield() }
-        apple.releaseBlockedStart()
+        await apple.waitForStart()
         await session.cancel()
         _ = try? await consumer.value
-        XCTAssertEqual(appleSession.cancelCount, 1)
+        XCTAssertEqual(appleSession.cancelCount, 0)
+        XCTAssertEqual(apple.startCount, 1)
     }
 
     private var manifest: SenseVoiceModelManifest {
