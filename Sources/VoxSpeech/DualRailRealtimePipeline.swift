@@ -198,6 +198,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                     var backupSequences = Set<UInt64>()
                     var backupHealthy = false
                     func installBackup(_ secondary: (ASRProviderID, any RealtimeASRAttempt)) async throws {
+                        guard !replay.hasUnrecoverableGap else { throw RealtimeTranscriptionError.replayGap }
                         for replayChunk in await rotation.replayChunks(from: replay.confirmedCursor) {
                             guard backupSequences.insert(replayChunk.sequence).inserted else { continue }
                             do { try await secondary.1.send(replayChunk.pcm, sequence: replayChunk.sequence) }

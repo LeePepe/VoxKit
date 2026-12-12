@@ -26,6 +26,7 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertEqual(attempts.startCount(for: .azureRealtime), 1)
         XCTAssertGreaterThan(attempts.sendCount(for: .openAIRealtime), 0)
         XCTAssertGreaterThan(attempts.sendCount(for: .azureRealtime), 0)
+        XCTAssertLessThanOrEqual(attempts.sequenceCount(for: .azureRealtime, sequence: 0), 1)
         XCTAssertEqual(fallbackCalls.fallbackCount, 1)
         XCTAssertGreaterThanOrEqual(attempts.cancelCount(for: .openAIRealtime), 1)
         XCTAssertGreaterThanOrEqual(attempts.cancelCount(for: .azureRealtime), 1)
