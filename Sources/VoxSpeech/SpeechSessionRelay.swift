@@ -47,6 +47,7 @@ package final class SpeechSessionRelay: Sendable {
 package protocol SessionDriving: SpeechSessionSource {
     var sessionRelay: SpeechSessionRelay { get }
     var sessionFinalizationPolicy: SpeechFinalizationPolicy { get }
+    func bindSessionID(_ id: UUID)
     func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID)
     var finishesRelayOnStopReturn: Bool { get }
     func start(language: Locale) async throws
@@ -58,6 +59,7 @@ package protocol SessionDriving: SpeechSessionSource {
 }
 
 extension SessionDriving {
+    package func bindSessionID(_ id: UUID) {}
     package var sessionFinalizationPolicy: SpeechFinalizationPolicy { .directAppleFallback }
     package func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) {}
     package var finishesRelayOnStopReturn: Bool { false }
@@ -69,6 +71,7 @@ extension SessionDriving {
     public func startSession(language: Locale) async throws -> any SpeechSession {
         if isActive { await stop() }
         let (id, stream) = sessionRelay.open()
+        bindSessionID(id)
         let session = DrivenSpeechSession(source: self, id: id, stream: stream, levels: audioLevels())
         do {
             try await start(language: language)

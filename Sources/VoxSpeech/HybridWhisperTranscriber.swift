@@ -122,6 +122,7 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
 extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving, MultiRecognizerSpeechSource {
 
     package var sessionFinalizationPolicy: SpeechFinalizationPolicy { finalizationPolicyMutex.withLock { $0 } }
+    package func bindSessionID(_ id: UUID) { pendingRelayID = id }
     public func updateFinalizationPolicy(_ policy: SpeechFinalizationPolicy) { finalizationPolicyMutex.withLock { $0 = policy }; recording.setCurrentFinalizationPolicy(policy) }
     package func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) {
         guard sessionRelay.isCurrent(id) else { return }
