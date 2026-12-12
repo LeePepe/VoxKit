@@ -118,19 +118,27 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                     let injectedFactory = attemptFactory
                     let make: @Sendable (ASRProviderID) -> any RealtimeASRAttempt = { provider in
                         if let injectedFactory { return injectedFactory(provider) }
+                        let providerConfig: AzureRealtimeTranscriptionConfig
+                        if provider == .azureRealtime, let endpoint = config.backupEndpoint,
+                           let apiKey = config.backupApiKey, let deployment = config.backupDeployment {
+                            providerConfig = (try? AzureRealtimeTranscriptionConfig(endpoint: endpoint, apiKey: apiKey, deployment: deployment)) ?? config
+                        } else {
+                            providerConfig = config
+                        }
                         let adapter: any RealtimeProtocolAdapter = provider == .openAIRealtime
-                            ? OpenAIRealtimeAdapter(configuration: config)
-                            : AzureRealtimeAdapter(configuration: config)
+                            ? OpenAIRealtimeAdapter(configuration: providerConfig)
+                            : AzureRealtimeAdapter(configuration: providerConfig)
                         return SessionAttempt(session: DefaultRealtimeTranscriptionSession(
-                            config: config, adapter: adapter, onPartial: onPartial,
+                            config: providerConfig, adapter: adapter, onPartial: onPartial,
                             onAcknowledgement: { sequence in
                                 guard sequence < UInt64.max else { return }
                                 await rotation.acknowledge(upTo: sequence)
                             },
                             onProgress: { await rotation.markRecognitionProgress() }))
                     }
-                    // One deployment configuration maps to one production connection. Tests may inject distinct provider factories.
-                    let startupProviders = attemptFactory == nil ? Array(ordered.prefix(1)) : ordered
+                    // Production opens both rails only when the configuration supplies a distinct backup endpoint.
+                    let hasDistinctBackup = config.backupEndpoint != nil && config.backupApiKey != nil && config.backupDeployment != nil
+                    let startupProviders = hasDistinctBackup || attemptFactory != nil ? ordered : Array(ordered.prefix(1))
                     let candidates = startupProviders.map(make)
                     attempts.append(contentsOf: candidates)
                     let coordinator = StartupCoordinator(expected: candidates.count)
@@ -187,6 +195,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                     do {
                         await refreshBackup()
                         for try await snapshot in stream {
+                            await refreshBackup()
                             try Task.checkCancellation()
                             let chunk = try converter.convert(snapshot)
                             guard !chunk.isEmpty else { continue }
@@ -229,6 +238,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                             }
                         }
                         await stopWatchdog()
+                        await coordinator.waitForCompletion()
                         await refreshBackup()
                         let result: String
                         if activeFailed {

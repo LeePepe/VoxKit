@@ -4,6 +4,46 @@ import VoxCore
 @testable import VoxSpeech
 
 final class DualRailASRTests: XCTestCase {
+    func testProductionMakerStartsBothRailsAndFailsOverThroughPipeline() async throws {
+        let date = TestDate(Date(timeIntervalSince1970: 100))
+        let clock = RealtimeClock(now: { date.value }, sleep: { _ in try Task.checkCancellation() })
+        let attempts = AttemptRegistry()
+        let maker = DefaultRealtimeSessionMaker(cancellation: {}, clock: clock,
+            attemptFactory: { provider in
+                RecordingAttempt(provider: provider, registry: attempts,
+                    result: provider == .azureRealtime ? "backup" : "primary", failSend: provider == .openAIRealtime)
+            })
+        let config = try AzureRealtimeTranscriptionConfig(endpoint: URL(string: "https://primary.invalid")!,
+            apiKey: Credential(rawValue: "key"), deployment: "primary",
+            backupEndpoint: URL(string: "https://backup.invalid")!, backupApiKey: Credential(rawValue: "key"), backupDeployment: "backup")
+        let fallbackCalls = AttemptRegistry()
+        let pipeline = maker.makePipeline(config: config, onPartial: { _ in }, onFallback: { fallbackCalls.fallbacked() })
+        await pipeline.start(language: Locale(identifier: "en"))
+        pipeline.append(audio(frames: 4800))
+        let result = try await pipeline.finish()
+        XCTAssertEqual(result, "backup")
+        XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 1)
+        XCTAssertEqual(attempts.startCount(for: .azureRealtime), 1)
+        XCTAssertGreaterThan(attempts.sendCount(for: .openAIRealtime), 0)
+        XCTAssertGreaterThan(attempts.sendCount(for: .azureRealtime), 0)
+        XCTAssertEqual(fallbackCalls.fallbackCount, 1)
+        XCTAssertGreaterThanOrEqual(attempts.cancelCount(for: .openAIRealtime), 1)
+        XCTAssertGreaterThanOrEqual(attempts.cancelCount(for: .azureRealtime), 1)
+    }
+
+    private func audio(frames: UInt32) -> AVAudioPCMBuffer {
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
+        buffer.frameLength = frames
+        return buffer
+    }
+
+    func testProductionMakerRejectsDuplicateBackupEndpoint() {
+        XCTAssertThrowsError(try AzureRealtimeTranscriptionConfig(endpoint: URL(string: "https://same.invalid")!,
+            apiKey: Credential(rawValue: "key"), deployment: "primary",
+            backupEndpoint: URL(string: "https://same.invalid")!, backupApiKey: Credential(rawValue: "key"), backupDeployment: "backup"))
+    }
+
     func testAdaptersExposeProviderSpecificFramesAndRates() throws {
         let config = try AzureRealtimeTranscriptionConfig(endpoint: URL(string: "https://example.invalid")!, apiKey: Credential(rawValue: "key"), deployment: "live")
         let openAI = OpenAIRealtimeAdapter(configuration: config)
@@ -229,9 +269,19 @@ private struct RecordingAttempt: RealtimeASRAttempt {
     let provider: ASRProviderID
     let registry: AttemptRegistry
     let result: String
+    let failSend: Bool
+    init(provider: ASRProviderID, registry: AttemptRegistry, result: String, failSend: Bool = false) {
+        self.provider = provider; self.registry = registry; self.result = result; self.failSend = failSend
+    }
     func start(language: String) async throws { registry.started(provider) }
-    func send(_ pcm: Data) async throws { registry.sent(provider) }
-    func send(_ pcm: Data, sequence: UInt64) async throws { registry.sequenced(provider, sequence); registry.sent(provider) }
+    func send(_ pcm: Data) async throws {
+        registry.sent(provider)
+        if failSend { throw RealtimeTranscriptionError.connectionFailed }
+    }
+    func send(_ pcm: Data, sequence: UInt64) async throws {
+        registry.sequenced(provider, sequence); registry.sent(provider)
+        if failSend { throw RealtimeTranscriptionError.connectionFailed }
+    }
     func finish() async throws -> String { result }
     func cancel() async { registry.cancelled(provider) }
 }

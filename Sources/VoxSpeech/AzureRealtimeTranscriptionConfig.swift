@@ -13,20 +13,40 @@ public struct AzureRealtimeTranscriptionConfig: Sendable, CustomStringConvertibl
     let endpoint: URL
     let apiKey: Credential
     let deployment: String
+    let backupEndpoint: URL?
+    let backupApiKey: Credential?
+    let backupDeployment: String?
 
-    public init(endpoint: URL, apiKey: Credential, deployment: String) throws {
+    public init(endpoint: URL, apiKey: Credential, deployment: String,
+                backupEndpoint: URL? = nil, backupApiKey: Credential? = nil,
+                backupDeployment: String? = nil) throws {
         guard endpoint.scheme == "https", endpoint.host?.isEmpty == false,
               endpoint.user == nil, endpoint.password == nil, endpoint.query == nil, endpoint.fragment == nil,
               endpoint.path.isEmpty || endpoint.path == "/",
               !apiKey.isEmpty, apiKey.rawValue.count <= 8192,
               !apiKey.rawValue.contains("\r"), !apiKey.rawValue.contains("\n"),
               deployment.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", options: .regularExpression) != nil,
-              !deployment.contains("\r"), !deployment.contains("\n") else {
+              !deployment.contains("\r"), !deployment.contains("\n"),
+              (backupEndpoint == nil) == (backupApiKey == nil),
+              (backupEndpoint == nil) == (backupDeployment == nil) else {
             throw RealtimeTranscriptionError.invalidConfiguration
+        }
+        if let backupEndpoint, let backupApiKey, let backupDeployment {
+            guard backupEndpoint != endpoint, backupEndpoint.scheme == "https", backupEndpoint.host?.isEmpty == false,
+                  backupEndpoint.user == nil, backupEndpoint.password == nil, backupEndpoint.query == nil, backupEndpoint.fragment == nil,
+                  backupEndpoint.path.isEmpty || backupEndpoint.path == "/", !backupApiKey.isEmpty,
+                  backupApiKey.rawValue.count <= 8192, !backupApiKey.rawValue.contains("\r"), !backupApiKey.rawValue.contains("\n"),
+                  backupDeployment.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", options: .regularExpression) != nil,
+                  !backupDeployment.contains("\r"), !backupDeployment.contains("\n") else {
+                throw RealtimeTranscriptionError.invalidConfiguration
+            }
         }
         self.endpoint = endpoint
         self.apiKey = apiKey
         self.deployment = deployment
+        self.backupEndpoint = backupEndpoint
+        self.backupApiKey = backupApiKey
+        self.backupDeployment = backupDeployment
     }
 
     public var description: String { "AzureRealtimeTranscriptionConfig(configured: true)" }
