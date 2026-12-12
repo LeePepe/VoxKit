@@ -32,7 +32,7 @@ public struct AzureRealtimeTranscriptionConfig: Sendable, CustomStringConvertibl
             throw RealtimeTranscriptionError.invalidConfiguration
         }
         if let backupEndpoint, let backupApiKey, let backupDeployment {
-            guard backupEndpoint != endpoint, backupEndpoint.scheme == "https", backupEndpoint.host?.isEmpty == false,
+            guard Self.canonicalEndpoint(endpoint) != Self.canonicalEndpoint(backupEndpoint), backupEndpoint.scheme == "https", backupEndpoint.host?.isEmpty == false,
                   backupEndpoint.user == nil, backupEndpoint.password == nil, backupEndpoint.query == nil, backupEndpoint.fragment == nil,
                   backupEndpoint.path.isEmpty || backupEndpoint.path == "/", !backupApiKey.isEmpty,
                   backupApiKey.rawValue.count <= 8192, !backupApiKey.rawValue.contains("\r"), !backupApiKey.rawValue.contains("\n"),
@@ -50,6 +50,14 @@ public struct AzureRealtimeTranscriptionConfig: Sendable, CustomStringConvertibl
     }
 
     public var description: String { "AzureRealtimeTranscriptionConfig(configured: true)" }
+
+    private static func canonicalEndpoint(_ endpoint: URL) -> String {
+        var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
+        components?.scheme = "wss"
+        components?.path = "/openai/v1/realtime"
+        components?.queryItems = [URLQueryItem(name: "intent", value: "transcription")]
+        return components?.url?.absoluteString ?? endpoint.absoluteString
+    }
 
     func request() throws -> URLRequest {
         var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)

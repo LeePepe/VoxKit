@@ -8,6 +8,7 @@ private actor StartupCoordinator {
     private var completed = 0
     private var successes: [(ASRProviderID, any RealtimeASRAttempt)] = []
     private var firstWaiter: CheckedContinuation<(ASRProviderID, any RealtimeASRAttempt), Error>?
+    private var additionalWaiter: CheckedContinuation<(ASRProviderID, any RealtimeASRAttempt), Error>?
     private var failureWaiter: CheckedContinuation<Void, Never>?
 
     init(expected: Int) { self.expected = expected }
@@ -19,12 +20,21 @@ private actor StartupCoordinator {
             if let firstWaiter, successes.count == 1 {
                 self.firstWaiter = nil
                 firstWaiter.resume(returning: (provider, attempt))
+            } else if let additionalWaiter, successes.count == 2 {
+                self.additionalWaiter = nil
+                additionalWaiter.resume(returning: (provider, attempt))
             }
         } else if completed == expected, successes.isEmpty, let firstWaiter {
             self.firstWaiter = nil
             firstWaiter.resume(throwing: RealtimeTranscriptionError.connectionFailed)
         }
-        if completed == expected { failureWaiter?.resume(); failureWaiter = nil }
+        if completed == expected {
+            if let additionalWaiter {
+                self.additionalWaiter = nil
+                additionalWaiter.resume(throwing: RealtimeTranscriptionError.connectionFailed)
+            }
+            failureWaiter?.resume(); failureWaiter = nil
+        }
     }
 
     func waitForFirst() async throws -> (ASRProviderID, any RealtimeASRAttempt) {
@@ -34,6 +44,12 @@ private actor StartupCoordinator {
 
     func successful(excluding provider: ASRProviderID) -> [(ASRProviderID, any RealtimeASRAttempt)] {
         successes.filter { $0.0 != provider }
+    }
+
+    func waitForAdditional(excluding provider: ASRProviderID) async throws -> (ASRProviderID, any RealtimeASRAttempt) {
+        if let result = successes.first(where: { $0.0 != provider }) { return result }
+        if completed == expected { throw RealtimeTranscriptionError.connectionFailed }
+        return try await withCheckedThrowingContinuation { additionalWaiter = $0 }
     }
 
     func isComplete() -> Bool { completed == expected }
@@ -175,10 +191,17 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                     var backupHealthy = false
                     func refreshBackup() async {
                         guard backup == nil else { return }
-                        if let secondary = await coordinator.successful(excluding: activeID).first {
+                        guard let secondary = await coordinator.successful(excluding: activeID).first else { return }
+                        do {
+                            for replayChunk in await rotation.replayChunks(from: replay.confirmedCursor) {
+                                try await secondary.1.send(replayChunk.pcm, sequence: replayChunk.sequence)
+                            }
                             backupID = secondary.0
                             backup = secondary.1
                             backupHealthy = true
+                        } catch {
+                            await health.recordFailure(for: secondary.0)
+                            await secondary.1.cancel()
                         }
                     }
                     func sendToBackup(_ attempt: any RealtimeASRAttempt, _ pcm: Data, sequence: UInt64) async throws {
@@ -209,6 +232,16 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                                     activeFailed = true
                                     await health.recordFailure(for: activeID)
                                     fallback.call()
+                                    if backup == nil {
+                                        let secondary = try await coordinator.waitForAdditional(excluding: activeID)
+                                        let replayChunks = await rotation.replayChunks(from: replay.confirmedCursor)
+                                        for replayChunk in replayChunks {
+                                            try await secondary.1.send(replayChunk.pcm, sequence: replayChunk.sequence)
+                                        }
+                                        backupID = secondary.0
+                                        backup = secondary.1
+                                        backupHealthy = true
+                                    }
                                     guard let backup else { throw error }
                                     try await sendToBackup(backup, chunk, sequence: sequence)
                                 }
