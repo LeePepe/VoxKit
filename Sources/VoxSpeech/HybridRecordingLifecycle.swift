@@ -6,6 +6,7 @@ import Synchronization
 final class HybridRecordingLifecycle: Sendable {
     struct Session: Sendable {
         let id: UUID
+        var relayID: UUID?
         var locale: Locale
         var appleText = ""
         var cloudText = ""
@@ -43,7 +44,7 @@ final class HybridRecordingLifecycle: Sendable {
     func prepareQuickRecording() throws {
         try state.withLock { state in
             guard state.phase == .idle else { throw RealtimeTranscriptionError.protocolRejected }
-            state.session = Session(id: UUID(), locale: Locale(identifier: "zh-Hans"), isQuick: true)
+            state.session = Session(id: UUID(), relayID: nil, locale: Locale(identifier: "zh-Hans"), isQuick: true)
             state.phase = .prepared
         }
     }
@@ -58,7 +59,7 @@ final class HybridRecordingLifecycle: Sendable {
             }
             guard state.phase == .idle else { throw RealtimeTranscriptionError.protocolRejected }
             let id = UUID()
-            state.session = Session(id: id, locale: locale)
+            state.session = Session(id: id, relayID: nil, locale: locale)
             state.phase = .starting
             return id
         }
@@ -183,10 +184,17 @@ final class HybridRecordingLifecycle: Sendable {
         }
     }
 
-    @discardableResult
-    func setFinalizationPolicyIfCurrent(_ policy: SpeechFinalizationPolicy, id: UUID) -> Bool {
+    func bindRelayID(_ relayID: UUID, to sessionID: UUID) {
         state.withLock { state in
-            guard state.session?.id == id else { return false }
+            guard state.session?.id == sessionID else { return }
+            state.session?.relayID = relayID
+        }
+    }
+
+    @discardableResult
+    func setFinalizationPolicyIfCurrent(_ policy: SpeechFinalizationPolicy, id: UUID, relayID: UUID? = nil) -> Bool {
+        state.withLock { state in
+            guard state.session?.id == id, relayID == nil || state.session?.relayID == relayID else { return false }
             state.session?.finalizationPolicy = policy
             return true
         }

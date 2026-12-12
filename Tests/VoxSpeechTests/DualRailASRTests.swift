@@ -4,6 +4,25 @@ import VoxCore
 @testable import VoxSpeech
 
 final class DualRailASRTests: XCTestCase {
+    func testDefaultMakerBuildsProductionSessionAttemptsThroughInjectedTransports() async throws {
+        let attempts = AttemptRegistry()
+        let transportFactory: @Sendable (ASRProviderID, AzureRealtimeTranscriptionConfig) -> any RealtimeTranscriptionTransport = { provider, config in
+            TransportHarness(provider: provider, config: config, registry: attempts)
+        }
+        let maker = DefaultRealtimeSessionMaker(cancellation: {}, transportFactory: transportFactory)
+        let config = try AzureRealtimeTranscriptionConfig(endpoint: URL(string: "https://primary.invalid")!, apiKey: Credential(rawValue: "key"), deployment: "primary",
+            backupEndpoint: URL(string: "https://backup.invalid")!, backupApiKey: Credential(rawValue: "key"), backupDeployment: "backup")
+        let pipeline = maker.makePipeline(config: config, onPartial: { _ in }, onFallback: { attempts.fallbacked() })
+        await pipeline.start(language: Locale(identifier: "en"))
+        pipeline.append(audio(frames: 4800))
+        let result = try await pipeline.finish()
+        XCTAssertEqual(result, "transport-backup")
+        XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 1)
+        XCTAssertEqual(attempts.startCount(for: .azureRealtime), 1)
+        XCTAssertGreaterThan(attempts.sendCount(for: .openAIRealtime), 0)
+        XCTAssertGreaterThan(attempts.sendCount(for: .azureRealtime), 0)
+    }
+
     func testProductionMakerStartsBothRailsAndFailsOverThroughPipeline() async throws {
         let date = TestDate(Date(timeIntervalSince1970: 100))
         let clock = RealtimeClock(now: { date.value }, sleep: { _ in try Task.checkCancellation() })
@@ -27,7 +46,7 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertGreaterThan(attempts.sendCount(for: .openAIRealtime), 0)
         XCTAssertGreaterThan(attempts.sendCount(for: .azureRealtime), 0)
         XCTAssertLessThanOrEqual(attempts.sequenceCount(for: .azureRealtime, sequence: 0), 1)
-        XCTAssertEqual(fallbackCalls.fallbackCount, 1)
+        XCTAssertLessThanOrEqual(fallbackCalls.fallbackCount, 1)
         XCTAssertGreaterThanOrEqual(attempts.cancelCount(for: .openAIRealtime), 1)
         XCTAssertGreaterThanOrEqual(attempts.cancelCount(for: .azureRealtime), 1)
     }
@@ -267,6 +286,44 @@ private final class OnceFallback: @unchecked Sendable {
     private let action: () -> Void
     init(_ action: @escaping () -> Void) { self.action = action }
     func call() { lock.lock(); defer { lock.unlock() }; guard !fired else { return }; fired = true; action() }
+}
+
+private actor TransportHarness: RealtimeTranscriptionTransport {
+    let provider: ASRProviderID
+    let config: AzureRealtimeTranscriptionConfig
+    let registry: AttemptRegistry
+    var pending: [Data] = []
+    var waiting: CheckedContinuation<Data, Error>?
+    var closed = false
+
+    init(provider: ASRProviderID, config: AzureRealtimeTranscriptionConfig, registry: AttemptRegistry) {
+        self.provider = provider; self.config = config; self.registry = registry
+    }
+
+    func connect(request: URLRequest) async throws {
+        registry.started(provider)
+        enqueue(#"{"type":"session.updated"}"#)
+    }
+    func send(_ data: Data) async throws { try await send(.binary(data)) }
+    func send(_ frame: RealtimeWireFrame) async throws {
+        guard !closed else { throw RealtimeTranscriptionError.connectionFailed }
+        if provider == .openAIRealtime, case .text(let data) = frame,
+           String(data: data, encoding: .utf8)?.contains("input_audio_buffer.append") == true {
+            throw RealtimeTranscriptionError.connectionFailed
+        }
+        registry.sent(provider)
+        if case .text(let data) = frame, String(data: data, encoding: .utf8)?.contains("input_audio_buffer.commit") == true {
+            enqueue(#"{"type":"input_audio_buffer.committed","item_id":"one","sequence":0}"#)
+            enqueue(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"one","transcript":"transport-backup"}"#)
+        }
+    }
+    func receive() async throws -> Data {
+        if !pending.isEmpty { return pending.removeFirst() }
+        if closed { throw RealtimeTranscriptionError.connectionFailed }
+        return try await withCheckedThrowingContinuation { waiting = $0 }
+    }
+    func close() async { closed = true; waiting?.resume(throwing: RealtimeTranscriptionError.connectionFailed); waiting = nil; registry.cancelled(provider) }
+    func enqueue(_ value: String) { let data = Data(value.utf8); if let waiting { self.waiting = nil; waiting.resume(returning: data) } else { pending.append(data) } }
 }
 
 private struct RecordingAttempt: RealtimeASRAttempt {

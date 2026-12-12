@@ -75,6 +75,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
     private let health: ProviderHealthTracker
     private let clock: RealtimeClock
     private let attemptFactory: (@Sendable (ASRProviderID) -> any RealtimeASRAttempt)?
+    private let transportFactory: (@Sendable (ASRProviderID, AzureRealtimeTranscriptionConfig) -> any RealtimeTranscriptionTransport)?
     private let stream: AsyncThrowingStream<RealtimeAudioSnapshot, Error>
     private let continuation: AsyncThrowingStream<RealtimeAudioSnapshot, Error>.Continuation
     private let worker = Mutex(State())
@@ -100,18 +101,20 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
         }
     }
 
-    package init(config: AzureRealtimeTranscriptionConfig,
+    init(config: AzureRealtimeTranscriptionConfig,
                  onPartial: @escaping @Sendable (String) -> Void,
                  onFallback: @escaping @Sendable () -> Void,
                  health: ProviderHealthTracker = ProviderHealthTracker(),
                  clock: RealtimeClock = .init(),
-                 attemptFactory: (@Sendable (ASRProviderID) -> any RealtimeASRAttempt)? = nil) {
+                 attemptFactory: (@Sendable (ASRProviderID) -> any RealtimeASRAttempt)? = nil,
+                 transportFactory: (@Sendable (ASRProviderID, AzureRealtimeTranscriptionConfig) -> any RealtimeTranscriptionTransport)? = nil) {
         self.config = config
         self.onPartial = onPartial
         self.onFallback = onFallback
         self.health = health
         self.clock = clock
         self.attemptFactory = attemptFactory
+        self.transportFactory = transportFactory
         let pair = AsyncThrowingStream<RealtimeAudioSnapshot, Error>.makeStream(bufferingPolicy: .bufferingOldest(128))
         stream = pair.stream
         continuation = pair.continuation
@@ -139,6 +142,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                     await rotation.begin(language: language.identifier)
                     let ordered = await health.ordered([.openAIRealtime, .azureRealtime])
                     let injectedFactory = attemptFactory
+                    let injectedTransportFactory = transportFactory
                     let make: @Sendable (ASRProviderID) -> any RealtimeASRAttempt = { provider in
                         if let injectedFactory { return injectedFactory(provider) }
                         let providerConfig: AzureRealtimeTranscriptionConfig
@@ -151,8 +155,9 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         let adapter: any RealtimeProtocolAdapter = provider == .openAIRealtime
                             ? OpenAIRealtimeAdapter(configuration: providerConfig)
                             : AzureRealtimeAdapter(configuration: providerConfig)
+                        let transport = injectedTransportFactory?(provider, providerConfig) ?? DefaultRealtimeTranscriptionTransport()
                         return SessionAttempt(session: DefaultRealtimeTranscriptionSession(
-                            config: providerConfig, adapter: adapter, onPartial: onPartial,
+                            config: providerConfig, transport: transport, adapter: adapter, onPartial: onPartial,
                             onAcknowledgement: { sequence in
                                 guard sequence < UInt64.max else { return }
                                 await rotation.acknowledge(upTo: sequence)

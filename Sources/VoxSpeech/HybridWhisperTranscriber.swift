@@ -45,6 +45,7 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
     private let temporaryAudioStore: TemporaryAudioStore?
     private let logger: any VoxLogger
     private let recording = HybridRecordingLifecycle()
+    private var pendingRelayID: UUID?
     private let sessionEffects: QuickRecordingSessionEffects?
 
     // MARK: - 多识别器结果合并
@@ -123,8 +124,9 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
     package var sessionFinalizationPolicy: SpeechFinalizationPolicy { finalizationPolicyMutex.withLock { $0 } }
     public func updateFinalizationPolicy(_ policy: SpeechFinalizationPolicy) { finalizationPolicyMutex.withLock { $0 = policy }; recording.setCurrentFinalizationPolicy(policy) }
     package func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) {
-        guard sessionRelay.withCurrent(id, { recording.setFinalizationPolicyIfCurrent(policy, id: id) }) else { return }
-        finalizationPolicyMutex.withLock { $0 = policy }
+        _ = recording.setFinalizationPolicyIfCurrent(policy, id: id) {
+            finalizationPolicyMutex.withLock { $0 = policy }
+        }
     }
     package func setCurrentFinalizationPolicy(_ policy: SpeechFinalizationPolicy) { recording.setCurrentFinalizationPolicy(policy) }
 
@@ -154,6 +156,7 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
         logger.info("start()", fields: [.label("language", .source("locale"))])
 
         let id = try recording.begin(locale: language)
+        if let pendingRelayID { recording.bindRelayID(pendingRelayID, to: id) }
         do {
             if let sessionEffects {
                 try await sessionEffects.start(id, language) { [weak self] result in
