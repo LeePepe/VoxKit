@@ -57,8 +57,9 @@ final class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProvidi
     private(set) var prepareCount = 0
     private(set) var freezeCount = 0
     private(set) var completeCount = 0
-    private let counters = Mutex((start: 0, prepare: 0, freeze: 0, complete: 0))
     private let gate: Mutex<CheckedContinuation<any SpeechSession, Error>?>
+    private let startSignal: AsyncStream<Void>.Continuation
+    private let startStream: AsyncStream<Void>
     let blocksStart: Bool
     let ignoresCancellation: Bool
 
@@ -67,6 +68,9 @@ final class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProvidi
         self.blocksStart = blocksStart
         self.ignoresCancellation = ignoresCancellation
         gate = Mutex(nil)
+        let pair = AsyncStream<Void>.makeStream()
+        startSignal = pair.continuation
+        startStream = pair.stream
     }
 
     var providerKind: ASRProviderType { .custom }
@@ -80,6 +84,7 @@ final class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProvidi
     func audioLevels() -> AsyncStream<Float> { AsyncStream { $0.finish() } }
     func startSession(language: Locale) async throws -> any SpeechSession {
         startCount += 1
+        startSignal.yield(())
         if blocksStart {
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
@@ -96,6 +101,11 @@ final class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProvidi
         }
         return session
     }
+    func waitForStart() async {
+        var iterator = startStream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
     func releaseBlockedStart() {
         let continuation = gate.withLock { value in
             defer { value = nil }
@@ -139,7 +149,7 @@ final class LifecycleSpeechSession: SpeechSession, @unchecked Sendable {
     }
 
     func send(_ event: TranscriptionEvent) {
-        state.withLock { $0.continuation?.yield(event) }
+        _ = state.withLock { $0.continuation?.yield(event) }
     }
 
     func fail() {
