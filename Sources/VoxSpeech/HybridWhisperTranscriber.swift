@@ -25,6 +25,7 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
         var recognitionTask: (any SpeechRecognitionTasking)?
     }
     private let stateMutex = Mutex(State())
+    private let finalizationPolicyMutex = Mutex(SpeechFinalizationPolicy.directAppleFallback)
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest? {
         get { stateMutex.withLock { $0.recognitionRequest } }
         set { stateMutex.withLock { $0.recognitionRequest = newValue } }
@@ -119,8 +120,10 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
 
 extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving, MultiRecognizerSpeechSource {
 
-    package var sessionFinalizationPolicy: SpeechFinalizationPolicy { .directAppleFallback }
-    package func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) { recording.setFinalizationPolicy(policy, id: id) }
+    package var sessionFinalizationPolicy: SpeechFinalizationPolicy { finalizationPolicyMutex.withLock { $0 } }
+    public func updateFinalizationPolicy(_ policy: SpeechFinalizationPolicy) { finalizationPolicyMutex.withLock { $0 = policy }; recording.setCurrentFinalizationPolicy(policy) }
+    package func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) { finalizationPolicyMutex.withLock { $0 = policy }; recording.setFinalizationPolicy(policy, id: id) }
+    package func setCurrentFinalizationPolicy(_ policy: SpeechFinalizationPolicy) { recording.setCurrentFinalizationPolicy(policy) }
 
     public var isSpeechAvailable: Bool { hasSpeechPermission && speechRecognizerProvider.isAvailable }
     public var providerKind: ASRProviderType { .whisper }
@@ -298,7 +301,7 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
             if !useMerger { sessionRelay.send(.partial(result)) }
             sessionRelay.send(.final(result))
         } catch {
-            if snapshot.finalizationPolicy == .workflowBatchOwned {
+            if sessionFinalizationPolicy == .workflowBatchOwned {
                 sessionRelay.finish(throwing: error)
             } else {
                 let appleFinal = appleSpeechText.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -74,7 +74,7 @@ extension SessionDriving {
     }
 }
 
-private final class DrivenSpeechSession: SpeechSession, SpeechFinalizationPolicySetting {
+private final class DrivenSpeechSession: SpeechSession {
     private let source: any SessionDriving
     private let id: UUID
     private let stream: AsyncThrowingStream<TranscriptionEvent, Error>
@@ -108,7 +108,7 @@ private final class DrivenSpeechSession: SpeechSession, SpeechFinalizationPolicy
     }
     deinit { levels.cancel(); interruptions.cancel() }
     var finalizationPolicy: SpeechFinalizationPolicy { source.sessionFinalizationPolicy }
-    func setFinalizationPolicy(_ policy: SpeechFinalizationPolicy) { source.setSessionFinalizationPolicy(policy, id: id) }
+    func updateFinalizationPolicy(_ policy: SpeechFinalizationPolicy) { source.setSessionFinalizationPolicy(policy, id: id) }
     func events() -> AsyncThrowingStream<TranscriptionEvent, Error> { stream }
     func pause() async { if source.sessionRelay.isCurrent(id) { await source.pause() } }
     func resume() async { if source.sessionRelay.isCurrent(id) { await source.resume() } }

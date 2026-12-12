@@ -12,12 +12,9 @@ public enum SpeechFinalizationPolicy: Sendable, Equatable {
     case workflowBatchOwned
 }
 
-package protocol SpeechFinalizationPolicySetting: AnyObject, Sendable {
-    func setFinalizationPolicy(_ policy: SpeechFinalizationPolicy)
-}
-
 public protocol SpeechSession: Sendable {
     var finalizationPolicy: SpeechFinalizationPolicy { get }
+    func updateFinalizationPolicy(_ policy: SpeechFinalizationPolicy)
     func events() -> AsyncThrowingStream<TranscriptionEvent, Error>
     func pause() async
     func resume() async
@@ -27,4 +24,5 @@ public protocol SpeechSession: Sendable {
 
 public extension SpeechSession {
     var finalizationPolicy: SpeechFinalizationPolicy { .directAppleFallback }
+    func updateFinalizationPolicy(_ policy: SpeechFinalizationPolicy) {}
 }
