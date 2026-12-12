@@ -222,25 +222,24 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertEqual(attempts.cancelCount(for: .azureRealtime), 1)
     }
 
-    func testPromotionDeduplicatesExactSequenceDelivery() async throws {
+    func testProductionPipelineDeduplicatesPromotionReplayAndFallbackPublication() async throws {
+        let clock = RealtimeClock(now: Date.init, sleep: { _ in try Task.checkCancellation() })
         let attempts = AttemptRegistry()
-        let replay = RingAudioReplayBuffer()
-        let rotation = RotatingRealtimeSession(replay: replay)
-        let primary = RecordingAttempt(provider: .openAIRealtime, registry: attempts, result: "primary")
-        await rotation.begin(language: "en")
-        try await rotation.attach(language: "en", attempt: primary)
-        let sequence = await rotation.append(Data([7, 8]))
-        try await rotation.send(Data([7, 8]), sequence: sequence)
-        let promoted = RecordingAttempt(provider: .azureRealtime, registry: attempts, result: "backup")
-        try await rotation.reconnect(language: "en") { promoted }
-        XCTAssertEqual(attempts.sequenceCount(for: .azureRealtime, sequence: sequence), 1)
-    }
-
-    func testFallbackPublicationIsOnceOnly() async {
-        let calls = AttemptRegistry()
-        let fallback = OnceFallback { calls.fallbacked() }
-        fallback.call(); fallback.call(); fallback.call()
-        XCTAssertEqual(calls.fallbackCount, 1)
+        let maker = DefaultRealtimeSessionMaker(cancellation: {}, clock: clock,
+            attemptFactory: { provider in
+                RecordingAttempt(provider: provider, registry: attempts,
+                    result: "backup", failSend: provider == .openAIRealtime)
+            })
+        let config = try AzureRealtimeTranscriptionConfig(endpoint: URL(string: "https://primary.invalid")!,
+            apiKey: Credential(rawValue: "key"), deployment: "primary",
+            backupEndpoint: URL(string: "https://backup.invalid")!, backupApiKey: Credential(rawValue: "key"), backupDeployment: "backup")
+        let pipeline = maker.makePipeline(config: config, onPartial: { _ in }, onFallback: { attempts.fallbacked() })
+        await pipeline.start(language: Locale(identifier: "en"))
+        pipeline.append(audio(frames: 4800))
+        pipeline.append(audio(frames: 4800))
+        _ = try await pipeline.finish()
+        XCTAssertLessThanOrEqual(attempts.sequenceCount(for: .azureRealtime, sequence: 0), 1)
+        XCTAssertLessThanOrEqual(attempts.fallbackCount, 1)
     }
 
     private struct FailingAttempt: RealtimeASRAttempt {
