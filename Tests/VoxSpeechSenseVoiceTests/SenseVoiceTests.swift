@@ -40,7 +40,6 @@ final class SenseVoiceTests: XCTestCase {
         let first = Task { try await engine.prepare() }
         await runtime.waitForFirstLoad()
         let second = Task { try await engine.prepare() }
-        await runtime.waitForSecondLoad()
         runtime.failFirstLoad()
         do { try await first.value; XCTFail("Expected first prepare failure") }
         catch is CancellationError { XCTFail("First prepare unexpectedly cancelled") }
@@ -49,10 +48,10 @@ final class SenseVoiceTests: XCTestCase {
         catch is CancellationError { XCTFail("Second prepare unexpectedly cancelled") }
         catch { }
         let retry = Task { try await engine.prepare() }
-        await runtime.waitForThirdLoad()
-        runtime.releaseThirdLoad()
+        await runtime.waitForSecondLoad()
+        runtime.releaseSecondLoad()
         try await retry.value
-        XCTAssertEqual(runtime.loadCount, 3)
+        XCTAssertEqual(runtime.loadCount, 2)
         XCTAssertEqual(engine.runtimeReadiness.modelLoadingState, .ready)
     }
 
@@ -407,9 +406,8 @@ private final class RetryRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked Sendab
 
     func waitForFirstLoad() async { await wait(for: 0) }
     func waitForSecondLoad() async { await wait(for: 1) }
-    func waitForThirdLoad() async { await wait(for: 2) }
     func failFirstLoad() { resume(index: 0, error: Failure()) }
-    func releaseThirdLoad() { resume(index: 2) }
+    func releaseSecondLoad() { resume(index: 1) }
 
     private func wait(for index: Int) async {
         var iterator = signals[index].1.makeAsyncIterator()
