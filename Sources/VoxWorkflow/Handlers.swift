@@ -35,13 +35,13 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
     package static func transcribe(context: WorkflowNodeContext) async throws -> WorkflowNodeValue {
         let session: any SpeechSession
         if case .speechSession(let supplied) = context.inputs.first {
-            session = supplied
+            session = WorkflowOwnedSpeechSession(supplied)
         } else if case .audio(let capture) = context.inputs.first {
-            session = try await capture.session(for: context.node.kind)
+            session = WorkflowOwnedSpeechSession(try await capture.session(for: context.node.kind))
         } else {
             let source = try await context.configuration.speechSource(for: context.node.kind)
             let language = context.node.params["language"]?.stringValue ?? "zh-Hans"
-            session = try await source.startSession(language: Locale(identifier: language))
+            session = WorkflowOwnedSpeechSession(try await source.startSession(language: Locale(identifier: language)))
         }
         return try await consume(session: session, context: context)
     }

@@ -122,7 +122,7 @@ actor DefaultRealtimeTranscriptionSession {
             throw RealtimeTranscriptionError.protocolRejected
         case .completed:
             guard phase == .streaming || phase == .finishing, let id = event.itemID else { throw RealtimeTranscriptionError.invalidEvent }
-            if let sequence = event.sequence { await onAcknowledgement(sequence) }
+            if let sequence = adapter.acknowledgementSequence(from: event) { await onAcknowledgement(sequence) }
             try transcript.commit(itemID: id)
             if let text = event.text {
                 try transcript.complete(itemID: id, text: text)
@@ -134,7 +134,7 @@ actor DefaultRealtimeTranscriptionSession {
             onPartial(transcript.partialText)
         case .final:
             guard let id = event.itemID, let text = event.text else { throw RealtimeTranscriptionError.invalidEvent }
-            if let sequence = event.sequence { await onAcknowledgement(sequence) }
+            if let sequence = adapter.acknowledgementSequence(from: event) { await onAcknowledgement(sequence) }
             try transcript.complete(itemID: id, text: text)
             onPartial(transcript.partialText)
         }

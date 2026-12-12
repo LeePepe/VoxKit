@@ -128,7 +128,8 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         do { try await attempt.send(pcm, sequence: sequence) }
                         catch { backupSequences.remove(sequence); throw error }
                     }
-                    func markBackupFailed() {
+                    func markBackupFailed() async {
+                        if let backupID { await health.recordFailure(for: backupID) }
                         backupHealthy = false
                         backup = nil
                         backupID = nil
@@ -153,7 +154,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                                 }
                                 if let backup, backupHealthy {
                                     do { try await sendToBackup(backup, chunk, sequence: sequence) }
-                                    catch { markBackupFailed() }
+                                    catch { await markBackupFailed() }
                                 }
                             }
                         }
@@ -172,7 +173,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                                 }
                                 if let backup, backupHealthy {
                                     do { try await sendToBackup(backup, tail, sequence: sequence) }
-                                    catch { markBackupFailed() }
+                                    catch { await markBackupFailed() }
                                 }
                             }
                         }
