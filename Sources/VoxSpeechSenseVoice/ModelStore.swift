@@ -148,11 +148,28 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
     }
 }
 
+public protocol SenseVoiceModelDownloadTransport: Sendable {
+    func download(from source: URL, using session: URLSession) async throws -> (URL, URLResponse)
+}
+
+public struct URLSessionSenseVoiceModelDownloadTransport: SenseVoiceModelDownloadTransport, Sendable {
+    public init() {}
+
+    public func download(from source: URL, using session: URLSession) async throws -> (URL, URLResponse) {
+        try await session.download(from: source)
+    }
+}
+
 public struct URLSessionSenseVoiceModelDownloader: SenseVoiceModelDownloading, Sendable {
     private let session: URLSession
+    private let transport: any SenseVoiceModelDownloadTransport
 
-    public init(session: URLSession = .shared) {
+    public init(
+        session: URLSession = .shared,
+        transport: any SenseVoiceModelDownloadTransport = URLSessionSenseVoiceModelDownloadTransport()
+    ) {
         self.session = session
+        self.transport = transport
     }
 
     public func download(
@@ -163,7 +180,7 @@ public struct URLSessionSenseVoiceModelDownloader: SenseVoiceModelDownloading, S
         let temporary: URL
         let response: URLResponse
         do {
-            (temporary, response) = try await session.download(from: source)
+            (temporary, response) = try await transport.download(from: source, using: session)
         } catch let error as CancellationError {
             throw error
         } catch let error as URLError where error.code == .cancelled {

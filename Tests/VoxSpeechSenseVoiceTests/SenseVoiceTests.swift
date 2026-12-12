@@ -301,7 +301,7 @@ final class SenseVoiceTests: XCTestCase {
     }
 
     func testURLSessionDownloadPreservesCancellationError() async throws {
-        let downloader = ThrowingDownloader(error: CancellationError())
+        let downloader = URLSessionSenseVoiceModelDownloader(transport: CancellationErrorTransport())
         do {
             try await downloader.download(from: URL(string: "https://example.invalid/model")!,
                                            to: URL(fileURLWithPath: "/sensevoice-destination"),
@@ -677,6 +677,19 @@ private final class CancelledURLProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() { client?.urlProtocol(self, didFailWithError: URLError(.cancelled)) }
+    override func stopLoading() {}
+}
+
+private struct CancellationErrorTransport: SenseVoiceModelDownloadTransport {
+    func download(from source: URL, using session: URLSession) async throws -> (URL, URLResponse) {
+        throw CancellationError()
+    }
+}
+
+private final class CancellationErrorURLProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { client?.urlProtocol(self, didFailWithError: CancellationError()) }
     override func stopLoading() {}
 }
 

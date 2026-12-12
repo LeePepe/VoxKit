@@ -87,14 +87,11 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     }
 
     public func freezeQuickRecordingRelease() throws -> QuickRecordingReleaseSnapshot {
-        let selected = rail.activeRail(preferred: preferredRail)
-        let source: (any QuickRecordingReleaseControlling)? = selected == .local
-            ? (local as? any QuickRecordingReleaseControlling)
-            : (apple as? any QuickRecordingReleaseControlling)
-        guard let source else { throw QuickRecordingReleaseError.unsupported }
-        let snapshot = try source.freezeQuickRecordingRelease()
-        rail.record(snapshot.sessionID, rail: selected)
-        return snapshot
+        try rail.freeze(
+            preferred: preferredRail,
+            local: local as? any QuickRecordingReleaseControlling,
+            apple: apple as? any QuickRecordingReleaseControlling
+        )
     }
 
     public func completeQuickRecordingRelease(_ snapshot: QuickRecordingReleaseSnapshot) async throws {
@@ -160,6 +157,21 @@ private final class RailState: Sendable {
         state.withLock { state in
             if state.prepared == source { state.prepared = target }
             if state.current == source { state.current = target }
+        }
+    }
+
+    func freeze(
+        preferred: SenseVoiceAppleFallbackSource.Rail,
+        local: (any QuickRecordingReleaseControlling)?,
+        apple: (any QuickRecordingReleaseControlling)?
+    ) throws -> QuickRecordingReleaseSnapshot {
+        try state.withLock { state in
+            let selected = state.current ?? state.prepared ?? state.recovering ?? preferred
+            let source = selected == .local ? local : apple
+            guard let source else { throw QuickRecordingReleaseError.unsupported }
+            let snapshot = try source.freezeQuickRecordingRelease()
+            state.releases[snapshot.sessionID] = selected
+            return snapshot
         }
     }
 
