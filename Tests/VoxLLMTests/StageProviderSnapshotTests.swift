@@ -49,15 +49,24 @@ final class StageProviderSnapshotTests: XCTestCase {
         XCTAssertEqual(next.refinedText, "azureFoundry")
     }
 
-    func testCumulativeStructuredChunksNormalizeBeforeValidation() {
-        var accumulator = RefinementStreamAccumulator()
-        for chunk in ["{\"text\":\"", "{\"text\":\"corrected", "{\"text\":\"corrected\"}"] { accumulator.append(chunk) }
-        XCTAssertEqual(accumulator.text, "{\"text\":\"corrected\"}")
-        XCTAssertEqual(RefinementOutputValidator().validated(accumulator.text, raw: "raw"), "corrected")
+    func testStreamAccumulatorModesPreserveDeltaChunksAndNormalizeCumulativeSnapshots() {
+        var cumulative = RefinementStreamAccumulator(mode: .cumulative)
+        for chunk in ["{\"text\":\"", "{\"text\":\"corrected", "{\"text\":\"corrected\"}"] { cumulative.append(chunk) }
+        XCTAssertEqual(cumulative.text, "{\"text\":\"corrected\"}")
+        XCTAssertEqual(RefinementOutputValidator().validated(cumulative.text, raw: "raw"), "corrected")
 
-        var deltas = RefinementStreamAccumulator()
+        var deltas = RefinementStreamAccumulator(mode: .delta)
+        for chunk in ["ha", "ha", "ha"] { deltas.append(chunk) }
+        XCTAssertEqual(deltas.text, "hahaha")
         for chunk in ["{\"text\":\"", "corrected", "\"}"] { deltas.append(chunk) }
-        XCTAssertEqual(deltas.text, "{\"text\":\"corrected\"}")
+        XCTAssertEqual(deltas.text, "hahaha{\"text\":\"corrected\"}")
+    }
+
+    func testValidatorHandlesExtremeMultiplierWithoutOverflow() {
+        let candidate = String(repeating: "x", count: 48)
+        let output = "{\"text\":\"\(candidate)\"}"
+        XCTAssertEqual(RefinementOutputValidator(maximumDivergenceMultiplier: Int.max).validated(output, raw: "raw"), candidate)
+        XCTAssertEqual(RefinementOutputValidator(maximumDivergenceMultiplier: -1).maximumDivergenceMultiplier, 0)
     }
 
     func testContextRefinementUsesJSONValidationForBatchAndStreaming() async throws {

@@ -23,7 +23,7 @@ public struct IncrementalRefinementBuffer: Sendable, Equatable {
     }
 
     public var unprocessedDelta: String { remainingDelta }
-    public var joinedText: String { Self.join(frozenPrefix, delta + remainingDelta) }
+    public var joinedText: String { frozenPrefix + delta + remainingDelta }
 
     public static func join(_ prefix: String, _ suffix: String) -> String {
         let left = prefix.trimmingCharacters(in: .whitespacesAndNewlines)

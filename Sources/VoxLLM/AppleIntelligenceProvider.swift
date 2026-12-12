@@ -581,12 +581,21 @@ public actor AppleIntelligenceProvider: LLMProvider {
                             instructions: "Based on the user's voice text, provide the actual needed text. Output only the processed text without any explanation."
                         )
                         let responses = session.streamResponse(to: prompt, options: .init())
-                        // response.content 是累积的完整文本，直接返回完整内容
+                        // Foundation Models emits cumulative snapshots; expose deltas at the provider boundary.
+                        var previous = ""
                         for try await response in responses {
                             guard !Task.isCancelled else {
                                 throw CancellationError()
                             }
-                            continuation.yield(response.content)
+                            let snapshot = response.content
+                            let delta: String
+                            if snapshot.hasPrefix(previous) {
+                                delta = String(snapshot.dropFirst(previous.count))
+                            } else {
+                                delta = snapshot
+                            }
+                            previous = snapshot
+                            continuation.yield(delta)
                         }
                     }
                     guard !Task.isCancelled else {
@@ -645,7 +654,7 @@ public actor AppleIntelligenceProvider: LLMProvider {
         return AsyncThrowingStream { continuation in
             let task = Task { @Sendable in
                 do {
-                    var accumulator = RefinementStreamAccumulator()
+                    var accumulator = RefinementStreamAccumulator(mode: .delta)
                     for try await chunk in stream { accumulator.append(chunk) }
                     continuation.yield(RefinementOutputValidator().validated(accumulator.text, raw: request.text))
                     continuation.finish()

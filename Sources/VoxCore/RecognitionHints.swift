@@ -6,10 +6,22 @@ public struct RecognitionHints: Sendable, Codable, Equatable {
     public let locale: Locale?
     public let maximumHotwords: Int
 
+    private enum CodingKeys: String, CodingKey { case hotwords, locale, maximumHotwords }
+
     public init(hotwords: [HotwordEntry] = [], locale: Locale? = nil, maximumHotwords: Int = 12) {
         self.hotwords = Array(hotwords.prefix(max(0, maximumHotwords)))
         self.locale = locale
         self.maximumHotwords = max(0, maximumHotwords)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let maximumHotwords = max(0, try container.decodeIfPresent(Int.self, forKey: .maximumHotwords) ?? 12)
+        self.init(
+            hotwords: try container.decodeIfPresent([HotwordEntry].self, forKey: .hotwords) ?? [],
+            locale: try container.decodeIfPresent(Locale.self, forKey: .locale),
+            maximumHotwords: maximumHotwords
+        )
     }
 
     /// Returns the bounded provider payload while preserving declaration order.

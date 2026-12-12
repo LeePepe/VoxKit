@@ -12,6 +12,8 @@ final class ContextRefinementTests: XCTestCase {
         let buffer = IncrementalRefinementBuffer(previous: "第一句。第二句", current: "第一句。第二句新增", maxDelta: 600, maxPreceding: 240)
         XCTAssertEqual(buffer.frozenPrefix, "第一句。")
         XCTAssertEqual(buffer.joinedText, "第一句。第二句新增")
+        let repeated = IncrementalRefinementBuffer(previous: "I am moving. ", current: "I am moving. I am moving.")
+        XCTAssertEqual(repeated.joinedText, "I am moving. I am moving.")
         let contextBuffer = IncrementalRefinementBuffer(previous: "一。二。三。四。", current: "一。二。三。四。五", maxPreceding: 240)
         XCTAssertEqual(contextBuffer.precedingContext, "三。四。")
         XCTAssertEqual(IncrementalRefinementBuffer.join("hello", "lo world"), "hello world")
@@ -22,6 +24,12 @@ final class ContextRefinementTests: XCTestCase {
         let validator = RefinementOutputValidator()
         XCTAssertEqual(validator.validated("{\"text\":\"fixed\"}", raw: "raw"), "fixed")
         XCTAssertEqual(validator.validated("not json", raw: "raw"), "raw")
+        let longCandidate = String(repeating: "x", count: 48)
+        XCTAssertEqual(
+            RefinementOutputValidator(maximumDivergenceMultiplier: Int.max)
+                .validated("{\"text\":\"\(longCandidate)\"}", raw: "raw"),
+            longCandidate
+        )
         let context = RefinementContext(
             matchedHotwords: [HotwordEntry("Swift"), HotwordEntry("swift")],
             secondaryTranscript: "left rail",

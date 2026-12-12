@@ -1,13 +1,26 @@
 import Foundation
 
-/// Normalizes providers that emit cumulative snapshots with providers that emit deltas.
+/// Accumulates a stream according to the provider's explicit chunk contract.
 public struct RefinementStreamAccumulator: Sendable, Equatable {
-    public private(set) var text: String
+    public enum Mode: Sendable, Equatable {
+        case delta
+        case cumulative
+    }
 
-    public init() { text = "" }
+    public private(set) var text: String
+    private let mode: Mode
+
+    public init(mode: Mode = .delta) {
+        text = ""
+        self.mode = mode
+    }
 
     public mutating func append(_ chunk: String) {
         guard !chunk.isEmpty else { return }
+        guard mode == .cumulative else {
+            text += chunk
+            return
+        }
         if text.isEmpty {
             text = chunk
         } else if chunk.hasPrefix(text) {
@@ -22,12 +35,22 @@ public struct RefinementStreamAccumulator: Sendable, Equatable {
 
 public struct RefinementOutputValidator: Sendable {
     public let maximumDivergenceMultiplier: Int
-    public init(maximumDivergenceMultiplier: Int = 3) { self.maximumDivergenceMultiplier = maximumDivergenceMultiplier }
+    public init(maximumDivergenceMultiplier: Int = 3) {
+        self.maximumDivergenceMultiplier = max(0, maximumDivergenceMultiplier)
+    }
 
     public func validated(_ output: String, raw: String) -> String {
         let candidate = Self.extractText(output)
         guard !candidate.isEmpty else { return raw }
-        guard candidate.count < 48 || candidate.count <= max(1, raw.count * maximumDivergenceMultiplier) else { return raw }
+        let maximumLength: Int
+        if maximumDivergenceMultiplier == 0 {
+            maximumLength = 0
+        } else if raw.count > Int.max / maximumDivergenceMultiplier {
+            maximumLength = Int.max
+        } else {
+            maximumLength = max(1, raw.count * maximumDivergenceMultiplier)
+        }
+        guard candidate.count < 48 || candidate.count <= maximumLength else { return raw }
         return candidate
     }
 

@@ -302,7 +302,7 @@ package final class DefaultLLMService: LLMService, Sendable {
             let task = Task { @Sendable in
                 do {
                     if shouldValidate {
-                        var accumulator = RefinementStreamAccumulator()
+                        var accumulator = RefinementStreamAccumulator(mode: .delta)
                         for try await chunk in stream { accumulator.append(chunk) }
                         continuation.yield(RefinementOutputValidator().validated(accumulator.text, raw: request.text))
                     } else {

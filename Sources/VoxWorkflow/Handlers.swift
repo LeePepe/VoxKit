@@ -164,7 +164,7 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
         let shouldValidateStructuredOutput = context.node.params["structured.output"] == .bool(true)
             || prompt.request.context != nil
         if context.node.params["streaming"] == .bool(true) {
-            var accumulator = RefinementStreamAccumulator()
+            var accumulator = RefinementStreamAccumulator(mode: .delta)
             for try await chunk in try await provider.completeStreaming(prompt: prompt.text) {
                 try Task.checkCancellation()
                 accumulator.append(chunk)

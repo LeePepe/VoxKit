@@ -19,5 +19,9 @@ import Testing
     )
     let decoded = try JSONDecoder().decode(RefinementContext.self, from: JSONEncoder().encode(context))
     #expect(decoded == context)
+    let oversized = try JSONDecoder().decode(RecognitionHints.self, from: Data(#"{"hotwords":[{"phrase":"a","aliases":[],"weight":1},{"phrase":"b","aliases":[],"weight":1}],"maximumHotwords":1}"#.utf8))
+    #expect(oversized.hotwords.map(\.phrase) == ["a"])
+    let negative = try JSONDecoder().decode(RecognitionHints.self, from: Data(#"{"hotwords":[{"phrase":"a","aliases":[],"weight":1}],"maximumHotwords":-1}"#.utf8))
+    #expect(negative.hotwords.isEmpty)
     #expect(PassthroughAudioFrameGate().shouldForward(frameIndex: 0, timestamp: 0))
 }
