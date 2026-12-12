@@ -66,8 +66,9 @@ public protocol SenseVoiceFileSystem: Sendable {
     func fileExists(at url: URL) -> Bool
     func createDirectory(at url: URL) throws
     func removeItem(at url: URL) throws
+    func subdirectories(at url: URL) -> [URL]
     func atomicallyInstallImmutable(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String,
-                                    modelSHA256: String, tokensSHA256: String) throws
+                                    modelSHA256: String, tokensSHA256: String) throws -> URL
     func sha256(of url: URL) throws -> String
 }
 
@@ -86,19 +87,31 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
         try FileManager.default.removeItem(at: url)
     }
 
+    public func subdirectories(at url: URL) -> [URL] {
+        var result: [URL] = []
+        guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey]) else { return result }
+        for case let candidate as URL in enumerator {
+            if (try? candidate.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { result.append(candidate) }
+        }
+        return result
+    }
+
     public func atomicallyInstallImmutable(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String,
-                                           modelSHA256: String, tokensSHA256: String) throws {
+                                           modelSHA256: String, tokensSHA256: String) throws -> URL {
         try Self.activationLock.withLock { _ in
             try createDirectory(at: directory)
-            let installedModel = directory.appendingPathComponent(modelFileName)
-            let installedTokens = directory.appendingPathComponent(tokensFileName)
-            if fileExists(at: installedModel), fileExists(at: installedTokens),
-               (try? sha256(of: installedModel)) == modelSHA256,
-               (try? sha256(of: installedTokens)) == tokensSHA256 { return }
-            if fileExists(at: installedModel) { try removeItem(at: installedModel) }
-            if fileExists(at: installedTokens) { try removeItem(at: installedTokens) }
-            try FileManager.default.copyItem(at: model, to: installedModel)
-            try FileManager.default.copyItem(at: tokens, to: installedTokens)
+            for generation in subdirectories(at: directory) {
+                let installedModel = generation.appendingPathComponent(modelFileName)
+                let installedTokens = generation.appendingPathComponent(tokensFileName)
+                if fileExists(at: installedModel), fileExists(at: installedTokens),
+                   (try? sha256(of: installedModel)) == modelSHA256,
+                   (try? sha256(of: installedTokens)) == tokensSHA256 { return generation }
+            }
+            let generation = directory.appendingPathComponent("generation-\(UUID().uuidString)", isDirectory: true)
+            try createDirectory(at: generation)
+            try FileManager.default.copyItem(at: model, to: generation.appendingPathComponent(modelFileName))
+            try FileManager.default.copyItem(at: tokens, to: generation.appendingPathComponent(tokensFileName))
+            return generation
         }
     }
 
@@ -234,10 +247,16 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
     }
 
     private func paths(for names: (model: String, tokens: String)) -> SenseVoiceModelPaths? {
-        let directory = installationDirectory
-        guard let model = contained(directory.appendingPathComponent(names.model), in: directory),
-              let tokens = contained(directory.appendingPathComponent(names.tokens), in: directory) else { return nil }
-        return SenseVoiceModelPaths(modelURL: model, tokensURL: tokens)
+        let root = installationDirectory
+        for generation in fileSystem.subdirectories(at: root).sorted(by: { $0.path < $1.path }) {
+            guard let model = contained(generation.appendingPathComponent(names.model), in: generation),
+                  let tokens = contained(generation.appendingPathComponent(names.tokens), in: generation),
+                  fileSystem.fileExists(at: model), fileSystem.fileExists(at: tokens),
+                  (try? fileSystem.sha256(of: model)) == manifest.modelSHA256,
+                  (try? fileSystem.sha256(of: tokens)) == manifest.tokensSHA256 else { continue }
+            return SenseVoiceModelPaths(modelURL: model, tokensURL: tokens)
+        }
+        return nil
     }
 
     private var paths: SenseVoiceModelPaths {
@@ -248,7 +267,6 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
     private func install() async throws -> SenseVoiceModelPaths {
         try Task.checkCancellation()
         let names = try validatedFileNames()
-        guard paths(for: names) != nil else { throw SenseVoiceModelStoreError.invalidManifest }
         try fileSystem.createDirectory(at: cacheDirectory)
         let staging = cacheDirectory.appendingPathComponent(".sensevoice-staging-\(UUID().uuidString)", isDirectory: true)
         try fileSystem.createDirectory(at: staging)
@@ -292,11 +310,11 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
         try Task.checkCancellation()
         let installation = installationDirectory
         try fileSystem.createDirectory(at: installation)
-        try fileSystem.atomicallyInstallImmutable(model: model, tokens: tokens, in: installation,
-                                                   modelFileName: names.model,
-                                                   tokensFileName: names.tokens,
-                                                   modelSHA256: manifest.modelSHA256,
-                                                   tokensSHA256: manifest.tokensSHA256)
+        _ = try fileSystem.atomicallyInstallImmutable(model: model, tokens: tokens, in: installation,
+                                                       modelFileName: names.model,
+                                                       tokensFileName: names.tokens,
+                                                       modelSHA256: manifest.modelSHA256,
+                                                       tokensSHA256: manifest.tokensSHA256)
         guard let installed = paths(for: names) else { throw SenseVoiceModelStoreError.missingInstalledFile(file: .model) }
         return installed
     }
