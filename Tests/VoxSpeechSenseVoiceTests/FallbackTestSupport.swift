@@ -168,12 +168,17 @@ final class LifecycleSpeechSession: SpeechSession, @unchecked Sendable {
     private let state: Mutex<State>
     private let eventsSignal: AsyncStream<Void>.Continuation
     private let eventsStream: AsyncStream<Void>
+    private let cancellationSignal: AsyncStream<Void>.Continuation
+    private let cancellationStream: AsyncStream<Void>
 
     init(finalOnStop: Bool = false) {
         state = Mutex(State(finalOnStop: finalOnStop))
         let pair = AsyncStream<Void>.makeStream()
         eventsSignal = pair.continuation
         eventsStream = pair.stream
+        let cancellation = AsyncStream<Void>.makeStream()
+        cancellationSignal = cancellation.continuation
+        cancellationStream = cancellation.stream
     }
 
     func events() -> AsyncThrowingStream<TranscriptionEvent, Error> {
@@ -221,6 +226,12 @@ final class LifecycleSpeechSession: SpeechSession, @unchecked Sendable {
             return state.continuation
         }
         continuation?.finish()
+        cancellationSignal.yield(())
+    }
+
+    func waitForCancellation() async {
+        var iterator = cancellationStream.makeAsyncIterator()
+        _ = await iterator.next()
     }
 
     var stopCount: Int { state.withLock { $0.stopCount } }

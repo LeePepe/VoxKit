@@ -443,6 +443,7 @@ final class SenseVoiceTests: XCTestCase {
         apple.releaseBlockedStart()
         await stopper.value
         _ = try? await consumer.value
+        await appleSession.waitForCancellation()
         XCTAssertEqual(appleSession.cancelCount, 1)
     }
 
@@ -466,6 +467,48 @@ final class SenseVoiceTests: XCTestCase {
         _ = try? await consumer.value
         XCTAssertEqual(apple.startCancellationCount, 1)
         XCTAssertEqual(appleSession.cancelCount, 0)
+    }
+
+    func testBlockedAppleRecoveryFreezeUsesAppleProviderAndSnapshotOwnership() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = LifecycleSpeechSource(session: localSession)
+        let appleSession = LifecycleSpeechSession()
+        let apple = LifecycleSpeechSource(session: appleSession, blocksStart: true)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let events = session.events()
+        let consumer = Task {
+            for try await _ in events {}
+        }
+        await localSession.waitForEvents()
+        localSession.fail()
+        await apple.waitForStart()
+        apple.releaseBlockedStart()
+        await session.cancel()
+        _ = try? await consumer.value
+        let snapshot = try source.freezeQuickRecordingRelease()
+        XCTAssertEqual(local.freezeCount, 0)
+        XCTAssertEqual(apple.freezeCount, 1)
+        _ = snapshot
+    }
+
+    func testFallbackDisposalCancelsLateRecoverySession() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = LifecycleSpeechSource(session: localSession)
+        let appleSession = LifecycleSpeechSession()
+        let apple = LifecycleSpeechSource(session: appleSession, blocksStart: true, ignoresCancellation: true)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        var session: (any SpeechSession)? = try await source.startSession(language: Locale(identifier: "en-US"))
+        weak let disposed: AnyObject? = session as AnyObject?
+        await localSession.waitForEvents()
+        localSession.fail()
+        await apple.waitForStart()
+        session = nil
+        XCTAssertNil(disposed)
+
+        apple.releaseBlockedStart()
+        await appleSession.waitForCancellation()
     }
 
     private var manifest: SenseVoiceModelManifest {
