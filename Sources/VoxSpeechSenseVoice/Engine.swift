@@ -97,10 +97,10 @@ public actor SherpaOnnxSenseVoiceEngine: SenseVoiceEngine, SenseVoiceRuntimeRead
             readiness.update(.failed("runtime_load"))
             throw error
         }
-        try Task.checkCancellation()
         runtimeReady = true
         loadTask = nil
         readiness.update(.ready)
+        try Task.checkCancellation()
     }
 
     public func transcribe(pcm16: [Float], sampleRate: Double) async throws -> String {
