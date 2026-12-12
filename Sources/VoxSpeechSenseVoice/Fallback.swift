@@ -119,12 +119,13 @@ private final class RailState: Sendable {
     private struct State: Sendable {
         var current: SenseVoiceAppleFallbackSource.Rail?
         var prepared: SenseVoiceAppleFallbackSource.Rail?
+        var recovering: SenseVoiceAppleFallbackSource.Rail?
         var releases: [UUID: SenseVoiceAppleFallbackSource.Rail] = [:]
     }
     private let state = Mutex(State(current: nil, prepared: nil))
 
     func activeRail(preferred: SenseVoiceAppleFallbackSource.Rail) -> SenseVoiceAppleFallbackSource.Rail {
-        state.withLock { state in state.current ?? state.prepared ?? preferred }
+        state.withLock { state in state.current ?? state.prepared ?? state.recovering ?? preferred }
     }
 
     func activate(_ rail: SenseVoiceAppleFallbackSource.Rail) {
@@ -139,6 +140,21 @@ private final class RailState: Sendable {
     }
 
     func clearPrepared() { state.withLock { $0.prepared = nil } }
+
+    func beginRecovery(from source: SenseVoiceAppleFallbackSource.Rail, to target: SenseVoiceAppleFallbackSource.Rail) {
+        state.withLock { state in
+            state.recovering = target
+            if state.current == source { state.current = target }
+            if state.prepared == source { state.prepared = target }
+        }
+    }
+
+    func finishRecovery(_ rail: SenseVoiceAppleFallbackSource.Rail) {
+        state.withLock { state in
+            if state.recovering == rail { state.recovering = nil }
+            state.current = rail
+        }
+    }
 
     func transfer(from source: SenseVoiceAppleFallbackSource.Rail, to target: SenseVoiceAppleFallbackSource.Rail) {
         state.withLock { state in
@@ -267,7 +283,7 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
                     pair.continuation.finish()
                     return
                 }
-                rail.transfer(from: .local, to: .apple)
+                rail.beginRecovery(from: .local, to: .apple)
                 do {
                     let recovery = Task { () throws -> any SpeechSession in
                         let session = try await apple.startSession(language: language)
@@ -288,10 +304,11 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
                     recoveryTask.clear(ifGeneration: generation)
                     if Task.isCancelled { await fallback.cancel(); throw CancellationError() }
                     guard await active.install(fallback) else {
+                        await fallback.cancel()
                         pair.continuation.finish()
                         return
                     }
-                    rail.activate(.apple)
+                    rail.finishRecovery(.apple)
                     if let latestPreview, !latestPreview.text.isEmpty {
                         pair.continuation.yield(.partial(latestPreview))
                     }

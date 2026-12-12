@@ -473,7 +473,7 @@ final class SenseVoiceTests: XCTestCase {
         let localSession = LifecycleSpeechSession()
         let local = LifecycleSpeechSource(session: localSession)
         let appleSession = LifecycleSpeechSession()
-        let apple = LifecycleSpeechSource(session: appleSession, blocksStart: true)
+        let apple = LifecycleSpeechSource(session: appleSession, blocksStart: true, ignoresCancellation: true)
         let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
         try source.prepareQuickRecording()
         let session = try await source.startSession(language: Locale(identifier: "en-US"))
@@ -484,13 +484,19 @@ final class SenseVoiceTests: XCTestCase {
         await localSession.waitForEvents()
         localSession.fail()
         await apple.waitForStart()
-        apple.releaseBlockedStart()
-        await session.cancel()
-        _ = try? await consumer.value
+
         let snapshot = try source.freezeQuickRecordingRelease()
         XCTAssertEqual(local.freezeCount, 0)
         XCTAssertEqual(apple.freezeCount, 1)
-        _ = snapshot
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.completeCount, 0)
+        XCTAssertEqual(apple.completeCount, 1)
+
+        let cancellation = Task { await session.cancel() }
+        await apple.waitForStartCancellation()
+        apple.releaseBlockedStart()
+        await cancellation.value
+        _ = try? await consumer.value
     }
 
     func testFallbackDisposalCancelsLateRecoverySession() async throws {
