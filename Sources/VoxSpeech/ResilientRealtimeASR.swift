@@ -280,12 +280,6 @@ public extension HedgedRealtimeASRRunner {
         let secondary = secondaryID.map { factoryForResult($0) }
         await rotation?.begin(language: language)
         let winner: HedgedRealtimeResult? = await withTaskGroup(of: HedgeTaskOutcome.self) { group -> HedgedRealtimeResult? in
-            group.addTask {
-                do { try await primary.start(language: language) }
-                catch { return .failure(provider: primaryID) }
-                return await self.runOutcome(primary, provider: primaryID, language: language, audio: audio, recordAudio: true, alreadyStarted: true)
-            }
-            await Task.yield()
             if let secondary, let secondaryID {
                 group.addTask {
                     do { try await self.clockForResult().sleep(self.hedgeDelay); try Task.checkCancellation() }
@@ -294,6 +288,11 @@ public extension HedgedRealtimeASRRunner {
                     catch { return .failure(provider: secondaryID) }
                     return await self.runOutcome(secondary, provider: secondaryID, language: language, audio: audio, recordAudio: false, alreadyStarted: true)
                 }
+            }
+            group.addTask {
+                do { try await primary.start(language: language) }
+                catch { return .failure(provider: primaryID) }
+                return await self.runOutcome(primary, provider: primaryID, language: language, audio: audio, recordAudio: true, alreadyStarted: true)
             }
             let expected = secondary == nil ? 1 : 2
             var completed = 0
