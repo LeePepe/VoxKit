@@ -251,7 +251,7 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
         defer { sessionRelay.finish() }
 
         switch recording.requestStop() {
-        case .none: return
+        case .none: finalizationPolicyMutex.withLock { $0 = .directAppleFallback }; return
         case .cancelStart(let session):
             await session.realtime?.cancel()
             await recording.waitForCleanup(session.id)
@@ -264,7 +264,10 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
     }
 
     private func finishRecording(_ snapshot: HybridRecordingLifecycle.Session) async {
-        defer { recording.complete(snapshot.id) }
+        defer {
+            recording.complete(snapshot.id)
+            finalizationPolicyMutex.withLock { $0 = .directAppleFallback }
+        }
         if let sessionEffects { sessionEffects.endAppleAudio() }
         else { recognitionRequest?.endAudio() }
         let fileURL = await stopCapture()
