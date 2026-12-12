@@ -39,6 +39,12 @@ public struct ASRProviderID: RawRepresentable, Hashable, Codable, Sendable, Cust
         }
     }
 
+    /// Providers with a wire-level sequence/ack contract are eligible for replay rotation.
+    /// Other providers remain available as explicit non-rotating fallbacks.
+    public var supportsReplayAcknowledgements: Bool {
+        self == .openAIRealtime || self == .azureRealtime
+    }
+
     public var legacyType: ASRProviderType {
         switch rawValue {
         case Self.apple.rawValue: return .apple

@@ -28,6 +28,10 @@ public protocol RealtimeProtocolAdapter: Sendable {
 
 public extension RealtimeProtocolAdapter {
     func audioFrame(_ pcm16: Data, sequence: UInt64) -> RealtimeWireFrame { audioFrame(pcm16) }
+
+    /// Generic providers must return an explicit sequence on an acknowledgement
+    /// event before their replay cursor can advance.
+    func acknowledgementSequence(from event: RealtimeProtocolEvent) -> UInt64? { event.sequence }
 }
 
 public struct RealtimeProtocolEvent: Sendable, Equatable {
@@ -61,6 +65,8 @@ private func sequence(_ object: [String: Any]) -> UInt64? {
     (object["sequence"] as? NSNumber)?.uint64Value
         ?? (object["audio_sequence"] as? NSNumber)?.uint64Value
         ?? (object["chunk_sequence"] as? NSNumber)?.uint64Value
+        ?? (object["seq"] as? NSNumber)?.uint64Value
+        ?? (object["audio_seq"] as? NSNumber)?.uint64Value
 }
 
 private func parseOpenAI(_ data: Data) throws -> RealtimeProtocolEvent? {
@@ -124,6 +130,9 @@ public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter {
         return [.text(try jsonData(["type": "start", "language": language, "format": "pcm", "codec": useGzip ? "gzip" : "raw", "app": ["app_key": appKey, "access_token": accessToken], "context": context]))]
     }
     public func audioFrame(_ pcm16: Data) -> RealtimeWireFrame {
+        audioFrame(pcm16, sequence: 0)
+    }
+    public func audioFrame(_ pcm16: Data, sequence: UInt64) -> RealtimeWireFrame {
         .binary(useGzip ? gzip(pcm16) : pcm16)
     }
     public func commitFrames() -> [RealtimeWireFrame] { [.text(Data(#"{"type":"finish"}"#.utf8))] }
@@ -137,7 +146,8 @@ public struct Qwen3RealtimeASRAdapter: RealtimeProtocolAdapter {
     public func openFrames(language: String, hints: RealtimeProviderHints = .init()) throws -> [RealtimeWireFrame] {
         [.text(try jsonData(["type": "start", "language": language, "server_vad": true, "context": hints.recentContext ?? ""]))]
     }
-    public func audioFrame(_ pcm16: Data) -> RealtimeWireFrame { .binary(pcm16) }
+    public func audioFrame(_ pcm16: Data) -> RealtimeWireFrame { audioFrame(pcm16, sequence: 0) }
+    public func audioFrame(_ pcm16: Data, sequence: UInt64) -> RealtimeWireFrame { .binary(pcm16) }
     public func commitFrames() -> [RealtimeWireFrame] { [.text(Data(#"{"type":"stop"}"#.utf8))] }
     public func parse(_ frame: Data) throws -> RealtimeProtocolEvent? { try parseGeneric(frame) }
 }
@@ -150,7 +160,8 @@ public struct ElevenLabsScribeAdapter: RealtimeProtocolAdapter {
     public func openFrames(language: String, hints: RealtimeProviderHints = .init()) throws -> [RealtimeWireFrame] {
         [.text(try jsonData(["type": "session.start", "model": version, "language": language, "keyterms": hints.hotwords]))]
     }
-    public func audioFrame(_ pcm16: Data) -> RealtimeWireFrame { .binary(pcm16) }
+    public func audioFrame(_ pcm16: Data) -> RealtimeWireFrame { audioFrame(pcm16, sequence: 0) }
+    public func audioFrame(_ pcm16: Data, sequence: UInt64) -> RealtimeWireFrame { .binary(pcm16) }
     public func commitFrames() -> [RealtimeWireFrame] { [.text(Data(#"{"type":"session.end"}"#.utf8))] }
     public func parse(_ frame: Data) throws -> RealtimeProtocolEvent? { try parseGeneric(frame) }
 }
@@ -160,12 +171,13 @@ private func parseGeneric(_ data: Data) throws -> RealtimeProtocolEvent? {
           let type = object["type"] as? String else { throw RealtimeAdapterError.invalidFrame }
     let text = (object["text"] as? String) ?? (object["transcript"] as? String)
     let itemID = stableItemID(object)
-    if type.localizedCaseInsensitiveContains("error") { return .init(kind: .failure, itemID: itemID) }
-    if type.localizedCaseInsensitiveContains("ready") || type.localizedCaseInsensitiveContains("started") { return .init(kind: .ready, itemID: itemID) }
+    let eventSequence = sequence(object)
+    if type.localizedCaseInsensitiveContains("error") { return .init(kind: .failure, itemID: itemID, sequence: eventSequence) }
+    if type.localizedCaseInsensitiveContains("ready") || type.localizedCaseInsensitiveContains("started") { return .init(kind: .ready, itemID: itemID, sequence: eventSequence) }
     if type.localizedCaseInsensitiveContains("completed") {
-        return .init(kind: .completed, text: text, itemID: itemID)
+        return .init(kind: .completed, text: text, itemID: itemID, sequence: eventSequence)
     }
-    if type.localizedCaseInsensitiveContains("final") { return .init(kind: .final, text: text, itemID: itemID) }
-    if text != nil { return .init(kind: .partial, text: text, itemID: itemID) }
+    if type.localizedCaseInsensitiveContains("final") { return .init(kind: .final, text: text, itemID: itemID, sequence: eventSequence) }
+    if text != nil { return .init(kind: .partial, text: text, itemID: itemID, sequence: eventSequence) }
     return nil
 }
