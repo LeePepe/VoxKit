@@ -38,8 +38,7 @@ final class SenseVoiceTests: XCTestCase {
         let first = Task { try await engine.prepare() }
         await runtime.waitForFirstLoad()
         let second = Task {
-            runtime.markSecondPrepareJoined()
-            return try await engine.prepare()
+            try await engine.prepareForTesting(existingLoadObserved: { runtime.recordExistingLoadObservation() })
         }
         await runtime.waitForSecondLoad()
         runtime.failFirstLoad()
@@ -416,19 +415,16 @@ private final class RetryRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked Sendab
 
     var loadCount: Int { count.withLock { $0 } }
 
-    private func recordPrepareJoin() {
+    func recordExistingLoadObservation() {
         let joined = joinCount.withLock { count in
             count += 1
-            return count == 2
+            return count == 1
         }
         if joined { joinSignal.yield(()) }
     }
 
-    func markSecondPrepareJoined() { recordPrepareJoin() }
-
     func load(modelURL: URL, tokensURL: URL) async throws {
         let index = count.withLock { value -> Int in defer { value += 1 }; return value }
-        if index == 0 { recordPrepareJoin() }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             continuations.withLock { $0[index] = continuation }
             signals[index].0.yield(())
@@ -436,12 +432,11 @@ private final class RetryRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked Sendab
     }
 
     func waitForFirstLoad() async { await wait(for: 0) }
-    func waitForSecondLoad() async { await waitForRetryJoin() }
-    func waitForRetryLoad() async { await wait(for: 1) }
-    func waitForRetryJoin() async {
+    func waitForSecondLoad() async {
         var iterator = joinStream.makeAsyncIterator()
         _ = await iterator.next()
     }
+    func waitForRetryLoad() async { await wait(for: 1) }
     func failFirstLoad() { resume(index: 0, error: Failure()) }
     func releaseRetryLoad() { resume(index: 1) }
 
