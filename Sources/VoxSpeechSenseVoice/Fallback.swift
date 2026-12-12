@@ -134,10 +134,18 @@ private final class ActiveSpeechSession: Sendable {
     func clear() { state.withLock { $0.session = nil } }
 }
 
+private final class RecoveryTaskState: Sendable {
+    private let state = Mutex<Task<any SpeechSession, Error>?>(nil)
+    func install(_ task: Task<any SpeechSession, Error>) { state.withLock { $0 = task } }
+    func clear() { state.withLock { $0 = nil } }
+    func cancel() { state.withLock { $0?.cancel() } }
+}
+
 private final class FallbackSpeechSession: SpeechSession, Sendable {
     private let stream: AsyncThrowingStream<TranscriptionEvent, Error>
     private let active: ActiveSpeechSession
     private let task: Task<Void, Never>
+    private let recoveryTask: RecoveryTaskState
 
     init(primary: any SpeechSession, primaryRail: SenseVoiceAppleFallbackSource.Rail, language: Locale,
          apple: any SpeechSessionSource, rail: RailState) {
@@ -145,6 +153,8 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
         let active = ActiveSpeechSession(primary)
         self.stream = pair.stream
         self.active = active
+        self.recoveryTask = RecoveryTaskState()
+        let recoveryTask = self.recoveryTask
         self.task = Task {
             var latestPreview: TranscriptionResult?
             do {
@@ -162,12 +172,12 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
                 }
                 await primary.stop()
                 do {
-                    let fallback = try await withThrowingTaskGroup(of: (any SpeechSession).self) { group in
-                        group.addTask { try await apple.startSession(language: language) }
-                        guard let session = try await group.next() else { throw CancellationError() }
-                        group.cancelAll()
-                        return session
+                    let recovery = Task { () throws -> any SpeechSession in
+                        try await apple.startSession(language: language)
                     }
+                    recoveryTask.install(recovery)
+                    let fallback = try await recovery.value
+                    recoveryTask.clear()
                     if Task.isCancelled { await fallback.cancel(); throw CancellationError() }
                     guard await active.install(fallback) else {
                         pair.continuation.finish()
@@ -193,12 +203,15 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
     func stop() async {
         let session = active.beginTeardown()
         await session?.stop()
+        recoveryTask.cancel()
+        task.cancel()
         await task.value
         active.clear()
     }
     func cancel() async {
         let session = active.beginTeardown()
         await session?.cancel()
+        recoveryTask.cancel()
         task.cancel()
         await task.value
         active.clear()

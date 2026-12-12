@@ -50,8 +50,13 @@ public final class HybridLocalSenseVoiceTranscriber: SpeechAvailabilityProviding
     public func audioLevels() -> AsyncStream<Float> { fallback.audioLevels() }
     public func startSession(language: Locale) async throws -> any SpeechSession { try await fallback.startSession(language: language) }
 
-    public var modelLoadingState: ModelLoadingState { store.modelLoadingState }
-    public func modelLoadingStates() -> AsyncStream<ModelLoadingState> { store.modelLoadingStates() }
+    private var runtimeReadiness: (any ModelLoadingStateProviding)? {
+        (engine as? any SenseVoiceRuntimeReadinessProviding)?.runtimeReadiness
+    }
+    public var modelLoadingState: ModelLoadingState { runtimeReadiness?.modelLoadingState ?? store.modelLoadingState }
+    public func modelLoadingStates() -> AsyncStream<ModelLoadingState> {
+        runtimeReadiness?.modelLoadingStates() ?? store.modelLoadingStates()
+    }
 
     public func prepareQuickRecording() throws { try fallback.prepareQuickRecording() }
     public func freezeQuickRecordingRelease() throws -> QuickRecordingReleaseSnapshot { try fallback.freezeQuickRecordingRelease() }

@@ -13,16 +13,11 @@ public protocol SenseVoiceRuntimeReadinessProviding: Sendable {
 }
 
 public final class SenseVoiceRuntimeReadiness: ModelLoadingStateProviding, Sendable {
-    private let state = Mutex<ModelLoadingState>(.idle)
+    private let relay = AsyncValueRelay<ModelLoadingState>(.idle)
     public init() {}
-    public var modelLoadingState: ModelLoadingState { state.withLock { $0 } }
-    public func modelLoadingStates() -> AsyncStream<ModelLoadingState> {
-        AsyncStream { continuation in
-            continuation.yield(modelLoadingState)
-            continuation.finish()
-        }
-    }
-    func update(_ value: ModelLoadingState) { state.withLock { $0 = value } }
+    public var modelLoadingState: ModelLoadingState { relay.value }
+    public func modelLoadingStates() -> AsyncStream<ModelLoadingState> { relay.stream() }
+    func update(_ value: ModelLoadingState) { relay.send(value) }
 }
 
 public struct SenseVoicePCM16: Sendable, Equatable {
