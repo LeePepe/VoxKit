@@ -53,7 +53,8 @@ public actor SherpaOnnxSenseVoiceEngine: SenseVoiceEngine, SenseVoiceRuntimeRead
     private let runtime: (any SherpaOnnxSenseVoiceRuntime)?
     private let readiness: SenseVoiceRuntimeReadiness
     private var runtimeReady = false
-    private var loadTask: Task<Void, Error>?
+    private var loadGeneration: UInt64 = 0
+    private var loadTask: (generation: UInt64, task: Task<Void, Error>)?
 
     public nonisolated let runtimeReadiness: any ModelLoadingStateProviding
 
@@ -69,10 +70,14 @@ public actor SherpaOnnxSenseVoiceEngine: SenseVoiceEngine, SenseVoiceRuntimeRead
         guard let runtime else { throw SenseVoiceEngineError.unavailable }
         if runtimeReady { return }
 
+        let generation: UInt64
         let task: Task<Void, Error>
         if let existing = loadTask {
-            task = existing
+            generation = existing.generation
+            task = existing.task
         } else {
+            loadGeneration &+= 1
+            generation = loadGeneration
             readiness.update(.loading)
             let store = self.store
             task = Task {
@@ -81,21 +86,27 @@ public actor SherpaOnnxSenseVoiceEngine: SenseVoiceEngine, SenseVoiceRuntimeRead
                 try await runtime.load(modelURL: paths.modelURL, tokensURL: paths.tokensURL)
                 try Task.checkCancellation()
             }
-            loadTask = task
+            loadTask = (generation, task)
         }
 
         do {
             try await task.value
         } catch is CancellationError {
+            guard loadTask?.generation == generation else { throw CancellationError() }
             runtimeReady = false
             loadTask = nil
             readiness.update(.idle)
             throw CancellationError()
         } catch {
+            guard loadTask?.generation == generation else { throw error }
             runtimeReady = false
             loadTask = nil
             readiness.update(.failed("runtime_load"))
             throw error
+        }
+        guard loadTask?.generation == generation else {
+            if runtimeReady { return }
+            throw SenseVoiceEngineError.modelNotReady
         }
         runtimeReady = true
         loadTask = nil
