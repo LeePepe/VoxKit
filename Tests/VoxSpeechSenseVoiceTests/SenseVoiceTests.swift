@@ -4,8 +4,6 @@ import Synchronization
 import XCTest
 @testable import VoxSpeechSenseVoice
 import VoxCore
-import VoxWorkflow
-import VoxWorkflowSenseVoice
 
 final class SenseVoiceTests: XCTestCase {
     func testManifestAndEngineRejectNonFiniteAudio() async throws {
@@ -40,6 +38,7 @@ final class SenseVoiceTests: XCTestCase {
         let first = Task { try await engine.prepare() }
         await runtime.waitForFirstLoad()
         let second = Task { try await engine.prepare() }
+        await Task.yield()
         runtime.failFirstLoad()
         do { try await first.value; XCTFail("Expected first prepare failure") }
         catch is CancellationError { XCTFail("First prepare unexpectedly cancelled") }
@@ -204,35 +203,6 @@ final class SenseVoiceTests: XCTestCase {
             do { _ = try await store.prepare(); XCTFail("Expected invalid manifest") }
             catch let error as SenseVoiceModelStoreError { XCTAssertEqual(error, .invalidManifest) }
         }
-    }
-
-    func testWorkflowPresetExecutesWithInjectedFactory() async throws {
-        let calls = SenseWorkflowCalls()
-        let registry = NodeRegistry()
-        _ = WorkflowSenseVoice.registerNodes(in: registry)
-        let factory = SenseWorkflowFactory(source: SenseWorkflowSource(calls: calls))
-        let runtime = WorkflowRuntime(registry: registry, configuration: WorkflowExecutionConfiguration(providers: [:], speechFactories: [.speechSenseVoiceLocal: factory]))
-        let events = try await runtime.execute(Preset.hybridSenseVoice.speech)
-        XCTAssertTrue(events.contains { if case .final(let result) = $0 { result.text == "sensevoice" } else { false } })
-        XCTAssertEqual(calls.values, ["sensevoice"])
-    }
-
-    func testWorkflowPresetFailsWithoutSenseVoiceFactory() async throws {
-        let registry = NodeRegistry()
-        _ = WorkflowSenseVoice.registerNodes(in: registry)
-        let runtime = WorkflowRuntime(registry: registry, configuration: WorkflowExecutionConfiguration(providers: [:]))
-        do {
-            _ = try await runtime.execute(Preset.hybridSenseVoice.speech)
-            XCTFail("Expected missing SenseVoice factory failure")
-        } catch { XCTAssertTrue(error is WorkflowRuntimeError) }
-    }
-
-    func testWorkflowPresetRegistersSenseVoiceKind() {
-        XCTAssertEqual(NodeKindID.speechSenseVoiceLocal.rawValue, "speech.sensevoice.local")
-        let registry = NodeRegistry(registerBuiltIns: false)
-        let label = WorkflowSenseVoice.registerNodes(in: registry)
-        XCTAssertEqual(label, .custom(index: 0))
-        XCTAssertNotNil(registry.signature(for: .speechSenseVoiceLocal))
     }
 
     func testBadChecksumDoesNotBecomeReady() async throws {
@@ -443,9 +413,9 @@ private final class CancellationRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked
 
     func load(modelURL: URL, tokensURL: URL) async throws {
         count.withLock { $0 += 1 }
-        loadSignal.yield(())
         await withCheckedContinuation { continuation in
             release.withLock { $0 = continuation }
+            loadSignal.yield(())
         }
     }
 
@@ -463,48 +433,6 @@ private final class CancellationRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked
     }
 
     func transcribe(pcm16: [Float], sampleRate: Int) async throws -> String { "ok" }
-}
-
-private final class SenseWorkflowCalls: Sendable {
-    private let valuesStorage = Mutex<[String]>([])
-    func append(_ value: String) { valuesStorage.withLock { $0.append(value) } }
-    var values: [String] { valuesStorage.withLock { $0 } }
-}
-
-private struct SenseWorkflowFactory: SpeechSessionFactory {
-    let source: SenseWorkflowSource
-    func makeSource() async throws -> any SpeechSessionSource { source }
-}
-
-private final class SenseWorkflowSource: SpeechSessionSource, Sendable {
-    let calls: SenseWorkflowCalls
-    init(calls: SenseWorkflowCalls) { self.calls = calls }
-    var providerKind: ASRProviderType { .custom }
-    var supportedLanguages: [Locale] { [] }
-    var isActive: Bool { false }
-    var hasMicrophonePermission: Bool { true }
-    var hasSpeechPermission: Bool { true }
-    func requestMicrophonePermission() async -> Bool { true }
-    func requestSpeechPermission() async -> Bool { true }
-    func captureStates() -> AsyncStream<AudioCaptureState> { AsyncStream { $0.finish() } }
-    func audioLevels() -> AsyncStream<Float> { AsyncStream { $0.finish() } }
-    func startSession(language: Locale) async throws -> any SpeechSession {
-        calls.append("sensevoice")
-        return SenseWorkflowSession()
-    }
-}
-
-private struct SenseWorkflowSession: SpeechSession {
-    func events() -> AsyncThrowingStream<TranscriptionEvent, Error> {
-        AsyncThrowingStream { continuation in
-            continuation.yield(.final(.init(text: "sensevoice", type: .final)))
-            continuation.finish()
-        }
-    }
-    func pause() async {}
-    func resume() async {}
-    func stop() async {}
-    func cancel() async {}
 }
 
 private func sha256(_ data: Data) -> String {

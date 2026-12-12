@@ -1,6 +1,6 @@
 ---
 layer: VoxWorkflowSenseVoice
-owns: ["Sources/VoxWorkflowSenseVoice/**"]
+owns: ["Sources/VoxWorkflowSenseVoice/**", "Tests/VoxWorkflowSenseVoiceTests/**"]
 depends_on: ['VoxCore', 'VoxSpeech', 'VoxLLM', 'VoxWorkflow', 'VoxSpeechSenseVoice']
 gate:
   build: swift build --target VoxWorkflowSenseVoice
