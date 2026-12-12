@@ -21,6 +21,14 @@ package final class SpeechSessionRelay: Sendable {
         return (id, pair.stream)
     }
     package func isCurrent(_ id: UUID) -> Bool { state.withLock { $0.id == id && $0.continuation != nil } }
+    @discardableResult
+    package func withCurrent(_ id: UUID, _ action: () -> Void) -> Bool {
+        state.withLock {
+            guard $0.id == id, $0.continuation != nil else { return false }
+            action()
+            return true
+        }
+    }
     package func send(_ event: TranscriptionEvent) { state.withLock { $0.continuation }?.yield(event) }
     package func send(_ event: TranscriptionEvent, id: UUID) {
         let current = state.withLock { state in state.id == id ? state.continuation : nil }
