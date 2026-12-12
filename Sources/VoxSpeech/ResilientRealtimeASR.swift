@@ -190,7 +190,9 @@ public actor RotatingRealtimeSession {
         let replacement = factory()
         do {
             try await replacement.start(language: language)
-            for chunk in replay.replay(from: replay.confirmedCursor) { try await replacement.send(chunk.pcm) }
+            for chunk in replay.replay(from: replay.confirmedCursor) {
+                try await replacement.send(chunk.pcm, sequence: chunk.sequence)
+            }
             active = replacement
             let now = clock.now()
             startedAt = now
