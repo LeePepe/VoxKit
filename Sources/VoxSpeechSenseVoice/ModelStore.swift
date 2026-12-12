@@ -46,6 +46,7 @@ public enum SenseVoiceModelStoreError: Error, Sendable, Equatable {
     case invalidChecksum(file: SenseVoiceModelFile)
     case missingInstalledFile(file: SenseVoiceModelFile)
     case invalidManifest
+    case downloadFailed
     case unavailable
 }
 
@@ -148,14 +149,28 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
 }
 
 public struct URLSessionSenseVoiceModelDownloader: SenseVoiceModelDownloading, Sendable {
-    public init() {}
+    private let session: URLSession
+
+    public init(session: URLSession = .shared) {
+        self.session = session
+    }
 
     public func download(
         from source: URL,
         to destination: URL,
         progress: @escaping @Sendable (Int64, Int64) -> Void
     ) async throws {
-        let (temporary, response) = try await URLSession.shared.download(from: source)
+        let temporary: URL
+        let response: URLResponse
+        do {
+            (temporary, response) = try await session.download(from: source)
+        } catch let error as CancellationError {
+            throw error
+        } catch let error as URLError where error.code == .cancelled {
+            throw error
+        } catch {
+            throw SenseVoiceModelStoreError.downloadFailed
+        }
         let total = response.expectedContentLength
         progress(total > 0 ? total : 1, total)
         try FileManager.default.moveItem(at: temporary, to: destination)
