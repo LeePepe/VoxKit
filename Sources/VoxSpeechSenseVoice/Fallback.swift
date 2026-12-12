@@ -162,11 +162,11 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
                 }
                 await primary.stop()
                 do {
-                    let recovery = Task { try await apple.startSession(language: language) }
-                    let fallback = try await withTaskCancellationHandler {
-                        try await recovery.value
-                    } onCancel: {
-                        recovery.cancel()
+                    let fallback = try await withThrowingTaskGroup(of: (any SpeechSession).self) { group in
+                        group.addTask { try await apple.startSession(language: language) }
+                        guard let session = try await group.next() else { throw CancellationError() }
+                        group.cancelAll()
+                        return session
                     }
                     if Task.isCancelled { await fallback.cancel(); throw CancellationError() }
                     guard await active.install(fallback) else {

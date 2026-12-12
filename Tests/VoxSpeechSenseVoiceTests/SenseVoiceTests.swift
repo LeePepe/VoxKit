@@ -120,6 +120,7 @@ final class SenseVoiceTests: XCTestCase {
             for try await event in events { values.append(event) }
             return values
         }
+        await localSession.waitForEvents()
         await session.stop()
         let values = (try? await consumer.value) ?? []
         XCTAssertTrue(values.contains { if case .final(let result) = $0 { return result.text == "stop final" }; return false })
@@ -139,6 +140,7 @@ final class SenseVoiceTests: XCTestCase {
             for try await event in events { values.append(event) }
             return values
         }
+        await localSession.waitForEvents()
         localSession.fail()
         await apple.waitForStart()
         await session.cancel()
