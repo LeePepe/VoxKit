@@ -43,6 +43,31 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertLessThanOrEqual(replay.bufferedBytes, 20)
     }
 
+    func testReplayCursorMovesOnlyAfterAcknowledgement() async throws {
+        let replay = RingAudioReplayBuffer()
+        let rotation = RotatingRealtimeSession(replay: replay)
+        let attempt = RecordingAttempt(provider: .openAIRealtime, registry: AttemptRegistry(), result: "ok")
+        await rotation.begin(language: "en")
+        try await rotation.attach(language: "en", attempt: attempt)
+        let sequence = await rotation.append(Data([1, 2]))
+        try await rotation.send(Data([1, 2]), sequence: sequence)
+        XCTAssertEqual(replay.confirmedCursor, 0)
+        await rotation.acknowledge(upTo: sequence)
+        XCTAssertEqual(replay.confirmedCursor, 1)
+    }
+
+    func testIndependentWatchdogDetectsSilentStall() async {
+        let date = TestDate(Date(timeIntervalSince1970: 100))
+        let callback = expectation(description: "stall callback")
+        let clock = RealtimeClock(now: { date.value }, sleep: { _ in date.value = Date(timeIntervalSince1970: 105) })
+        let rotation = RotatingRealtimeSession(clock: clock, stallTimeout: .seconds(4), maximumReconnects: 0)
+        await rotation.begin(language: "en")
+        await rotation.runWatchdog(language: "en", factory: { FailingAttempt() }) {
+            callback.fulfill()
+        }
+        await fulfillment(of: [callback], timeout: 1)
+    }
+
     func testReleaseGateAcceptsOnlyAppleText() async {
         let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime], factory: { _ in FailingAttempt() })
         let transcriber = HybridRealtimeTranscriber(runner: runner)
@@ -56,7 +81,7 @@ final class DualRailASRTests: XCTestCase {
 
     func testHedgeUsesReplayOnceAndCancelsLoser() async throws {
         let health = ProviderHealthTracker()
-        let clock = RealtimeClock(sleep: { _ in })
+        let clock = RealtimeClock(now: Date.init, sleep: { _ in })
         let attempts = AttemptRegistry()
         let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime, .azureRealtime], health: health,
                                              hedgeDelay: .zero, clock: clock) { provider in
@@ -72,7 +97,7 @@ final class DualRailASRTests: XCTestCase {
         let health = ProviderHealthTracker()
         let attempts = AttemptRegistry()
         let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime, .azureRealtime], health: health,
-                                             hedgeDelay: .zero, clock: .init(sleep: { _ in })) { provider in
+                                             hedgeDelay: .zero, clock: .init(now: Date.init, sleep: { _ in })) { provider in
             RecordingAttempt(provider: provider, registry: attempts, result: "ok")
         }
         _ = try await runner.run(language: "en", audio: [Data([1])])
@@ -85,6 +110,16 @@ final class DualRailASRTests: XCTestCase {
         func send(_ pcm: Data) async throws {}
         func finish() async throws -> String { throw RealtimeTranscriptionError.connectionFailed }
         func cancel() async {}
+    }
+}
+
+private final class TestDate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Date
+    init(_ value: Date) { storage = value }
+    var value: Date {
+        get { lock.lock(); defer { lock.unlock() }; return storage }
+        set { lock.lock(); storage = newValue; lock.unlock() }
     }
 }
 
