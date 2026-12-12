@@ -168,6 +168,7 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
                     } onCancel: {
                         recovery.cancel()
                     }
+                    if Task.isCancelled { await fallback.cancel(); throw CancellationError() }
                     guard await active.install(fallback) else {
                         pair.continuation.finish()
                         return
