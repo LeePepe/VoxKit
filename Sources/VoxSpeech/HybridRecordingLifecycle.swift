@@ -11,12 +11,17 @@ final class HybridRecordingLifecycle: Sendable {
         var cloudText = ""
         var realtime: (any RealtimePipelining)?
         var cancelRealtime: (@Sendable () async -> Void)?
+        var finalizationPolicy: SpeechFinalizationPolicy = .directAppleFallback
         var isQuick = false
         var hasRecognizedSpeech = false
         var release: QuickRecordingReleaseSnapshot?
         var releaseClaimed = false
 
-        var shouldFinalize: Bool { realtime?.hasMinimumAudio == true || !appleText.isEmpty || !cloudText.isEmpty }
+        var shouldFinalize: Bool {
+            let appleEvidence = !appleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasRecognizedSpeech
+            if release != nil { return appleEvidence }
+            return appleEvidence || realtime?.hasMinimumAudio == true || !cloudText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
     }
     enum StopAction: Sendable {
         case none
@@ -176,6 +181,21 @@ final class HybridRecordingLifecycle: Sendable {
             $0.session?.id == id && $0.phase != .cancelling &&
                 $0.session?.release?.hasRecognizedSpeech != false
         }
+    }
+
+    func setFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) {
+        state.withLock { state in
+            guard state.session?.id == id else { return }
+            state.session?.finalizationPolicy = policy
+        }
+    }
+
+    var currentFinalizationPolicy: SpeechFinalizationPolicy {
+        state.withLock { $0.session?.finalizationPolicy ?? .directAppleFallback }
+    }
+
+    func setCurrentFinalizationPolicy(_ policy: SpeechFinalizationPolicy) {
+        state.withLock { $0.session?.finalizationPolicy = policy }
     }
 
     func session(_ id: UUID) -> Session? {

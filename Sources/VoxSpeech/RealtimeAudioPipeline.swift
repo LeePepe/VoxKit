@@ -4,12 +4,12 @@ import Foundation
 import Synchronization
 
 /// 音频 tap 只复制有界快照；AVAudioConverter 和网络均在后台串行执行。
-struct RealtimeAudioSnapshot: Sendable {
-    let sampleRate: Double
-    let channels: [Data]
-    let frames: AVAudioFrameCount
+public struct RealtimeAudioSnapshot: Sendable {
+    public let sampleRate: Double
+    public let channels: [Data]
+    public let frames: AVAudioFrameCount
 
-    init(_ buffer: AVAudioPCMBuffer) throws {
+    public init(_ buffer: AVAudioPCMBuffer) throws {
         guard buffer.format.commonFormat == .pcmFormatFloat32, !buffer.format.isInterleaved,
               buffer.format.sampleRate >= 8_000, buffer.format.sampleRate <= 192_000,
               buffer.format.channelCount > 0, buffer.format.channelCount <= 8,
@@ -22,7 +22,7 @@ struct RealtimeAudioSnapshot: Sendable {
         }
     }
 
-    func buffer() throws -> AVAudioPCMBuffer {
+    public func buffer() throws -> AVAudioPCMBuffer {
         guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: UInt32(channels.count)),
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
               let output = buffer.floatChannelData else { throw RealtimeTranscriptionError.unsupportedAudio }
@@ -35,12 +35,24 @@ struct RealtimeAudioSnapshot: Sendable {
 }
 
 /// 单一后台任务独占 converter，包含跨 buffer 的重采样状态和末尾排空。
-final class RealtimePCMConverter {
+public final class RealtimePCMConverter {
     private var converter: AVAudioConverter?
-    private let output = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000,
-                                       channels: 1, interleaved: true)!
+    public let targetSampleRate: Double
+    private let output: AVAudioFormat
 
-    func convert(_ snapshot: RealtimeAudioSnapshot) throws -> Data {
+    public init(targetSampleRate: Double = 24_000) {
+        guard targetSampleRate == 16_000 || targetSampleRate == 24_000 else {
+            self.targetSampleRate = 24_000
+            self.output = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000,
+                                        channels: 1, interleaved: true)!
+            return
+        }
+        self.targetSampleRate = targetSampleRate
+        self.output = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: targetSampleRate,
+                                    channels: 1, interleaved: true)!
+    }
+
+    public func convert(_ snapshot: RealtimeAudioSnapshot) throws -> Data {
         let input = try snapshot.buffer()
         if converter == nil { converter = AVAudioConverter(from: input.format, to: output) }
         guard let converter, converter.inputFormat == input.format else {
