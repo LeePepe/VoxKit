@@ -152,12 +152,14 @@ public protocol SenseVoiceModelDownloadTransport: Sendable {
     func download(from source: URL, using session: URLSession) async throws -> (URL, URLResponse)
 }
 
-public struct URLSessionSenseVoiceModelDownloadTransport: SenseVoiceModelDownloadTransport, Sendable {
-    public init() {}
-
+extension SenseVoiceModelDownloadTransport {
     public func download(from source: URL, using session: URLSession) async throws -> (URL, URLResponse) {
         try await session.download(from: source)
     }
+}
+
+public struct URLSessionSenseVoiceModelDownloadTransport: SenseVoiceModelDownloadTransport, Sendable {
+    public init() {}
 }
 
 public struct URLSessionSenseVoiceModelDownloader: SenseVoiceModelDownloading, Sendable {
