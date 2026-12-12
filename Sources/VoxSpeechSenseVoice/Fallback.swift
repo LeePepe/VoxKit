@@ -52,6 +52,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         } catch {
             guard localSourceFailed(error, selected: selected) else {
                 rail.clearCurrent()
+                rail.clearPrepared()
                 throw error
             }
             rail.value = .apple
@@ -60,6 +61,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                 return FallbackSpeechSession(primary: session, primaryRail: .apple, language: language, apple: apple, rail: rail)
             } catch {
                 rail.clearCurrent()
+                rail.clearPrepared()
                 throw error
             }
         }
@@ -84,7 +86,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             throw QuickRecordingReleaseError.unsupported
         }
         let snapshot = try source.freezeQuickRecordingRelease()
-        rail.record(snapshot.sessionID, rail: rail.value ?? .apple)
+        rail.record(snapshot.sessionID, rail: rail.value ?? rail.prepared ?? .apple)
         return snapshot
     }
 
@@ -196,6 +198,7 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
     private let active: ActiveSpeechSession
     private let task: Task<Void, Never>
     private let recoveryTask: RecoveryTaskState
+    private let rail: RailState
 
     init(primary: any SpeechSession, primaryRail: SenseVoiceAppleFallbackSource.Rail, language: Locale,
          apple: any SpeechSessionSource, rail: RailState) {
@@ -204,6 +207,7 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
         self.stream = pair.stream
         self.active = active
         self.recoveryTask = RecoveryTaskState()
+        self.rail = rail
         let recoveryTask = self.recoveryTask
         self.task = Task {
             defer { rail.clearCurrent() }
@@ -264,6 +268,7 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
         let recoveryInFlight = recoveryTask.cancel()
         if recoveryInFlight { task.cancel() }
         await task.value
+        rail.clearPrepared()
         active.clear()
     }
     func cancel() async {
@@ -272,6 +277,7 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
         recoveryTask.cancel()
         task.cancel()
         await task.value
+        rail.clearPrepared()
         active.clear()
     }
 }

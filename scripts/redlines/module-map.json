@@ -139,7 +139,8 @@
     },
     "VoxWorkflowSenseVoice": {
       "depends_on": ["VoxCore", "VoxSpeech", "VoxLLM", "VoxWorkflow", "VoxSpeechSenseVoice"],
-      "files": ["VoxWorkflowSenseVoice/Registration.swift"]
+      "files": ["VoxWorkflowSenseVoice/Registration.swift"],
+      "test_files": ["Tests/VoxWorkflowSenseVoiceTests/SenseVoiceWorkflowTests.swift"]
     }
   },
   "phase": 3
