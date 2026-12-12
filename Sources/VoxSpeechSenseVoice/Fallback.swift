@@ -42,17 +42,25 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     public func audioLevels() -> AsyncStream<Float> { activeSource.audioLevels() }
 
     public func startSession(language: Locale) async throws -> any SpeechSession {
-        let source: any SpeechSessionSource = preferredSource
-        let selected: Rail = source === (local as AnyObject) ? .local : .apple
+        let selected = rail.value ?? (preferredSource === (local as AnyObject) ? .local : .apple)
+        let source: any SpeechSessionSource = selected == .local ? local : apple
         rail.value = selected
         do {
             let session = try await source.startSession(language: language)
             return FallbackSpeechSession(primary: session, primaryRail: selected, language: language, apple: apple, rail: rail)
         } catch {
-            guard localSourceFailed(error, selected: selected) else { throw error }
+            guard localSourceFailed(error, selected: selected) else {
+                rail.clearCurrent()
+                throw error
+            }
             rail.value = .apple
-            let session = try await apple.startSession(language: language)
-            return FallbackSpeechSession(primary: session, primaryRail: .apple, language: language, apple: apple, rail: rail)
+            do {
+                let session = try await apple.startSession(language: language)
+                return FallbackSpeechSession(primary: session, primaryRail: .apple, language: language, apple: apple, rail: rail)
+            } catch {
+                rail.clearCurrent()
+                throw error
+            }
         }
     }
 
@@ -96,6 +104,7 @@ private final class RailState: Sendable {
     func record(_ id: UUID, rail: SenseVoiceAppleFallbackSource.Rail) { state.withLock { $0.releases[id] = rail } }
     func recorded(_ id: UUID) -> SenseVoiceAppleFallbackSource.Rail? { state.withLock { $0.releases[id] } }
     func remove(_ id: UUID) { _ = state.withLock { $0.releases.removeValue(forKey: id) } }
+    func clearCurrent() { state.withLock { $0.current = nil } }
 }
 
 private final class IdleModelLoadingState: ModelLoadingStateProviding, Sendable {
@@ -178,6 +187,7 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
         self.recoveryTask = RecoveryTaskState()
         let recoveryTask = self.recoveryTask
         self.task = Task {
+            defer { rail.clearCurrent() }
             var latestPreview: TranscriptionResult?
             do {
                 for try await event in primary.events() {

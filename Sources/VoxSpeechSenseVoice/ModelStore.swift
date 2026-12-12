@@ -66,8 +66,7 @@ public protocol SenseVoiceFileSystem: Sendable {
     func fileExists(at url: URL) -> Bool
     func createDirectory(at url: URL) throws
     func removeItem(at url: URL) throws
-    func replaceItem(at destination: URL, with source: URL) throws
-    func atomicallyActivate(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws
+    func atomicallyInstallImmutable(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws
     func sha256(of url: URL) throws -> String
 }
 
@@ -86,31 +85,16 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
         try FileManager.default.removeItem(at: url)
     }
 
-    public func replaceItem(at destination: URL, with source: URL) throws {
-        if fileExists(at: destination) {
-            _ = try FileManager.default.replaceItemAt(destination, withItemAt: source)
-        } else {
-            try FileManager.default.moveItem(at: source, to: destination)
-        }
-    }
-
-    public func atomicallyActivate(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws {
+    public func atomicallyInstallImmutable(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws {
         try Self.activationLock.withLock { _ in
-            try activate(model: model, tokens: tokens, in: directory, modelFileName: modelFileName, tokensFileName: tokensFileName)
-        }
-    }
-
-    private func activate(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws {
-        let activation = directory.appendingPathComponent(".sensevoice-activation-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: activation) }
-        try createDirectory(at: activation)
-        try FileManager.default.moveItem(at: model, to: activation.appendingPathComponent(modelFileName))
-        try FileManager.default.moveItem(at: tokens, to: activation.appendingPathComponent(tokensFileName))
-        let active = directory.appendingPathComponent("active")
-        if fileExists(at: active) {
-            _ = try FileManager.default.replaceItemAt(active, withItemAt: activation)
-        } else {
-            try FileManager.default.moveItem(at: activation, to: active)
+            try createDirectory(at: directory)
+            let installedModel = directory.appendingPathComponent(modelFileName)
+            let installedTokens = directory.appendingPathComponent(tokensFileName)
+            if fileExists(at: installedModel), fileExists(at: installedTokens) { return }
+            if fileExists(at: installedModel) { try removeItem(at: installedModel) }
+            if fileExists(at: installedTokens) { try removeItem(at: installedTokens) }
+            try FileManager.default.copyItem(at: model, to: installedModel)
+            try FileManager.default.copyItem(at: tokens, to: installedTokens)
         }
     }
 
@@ -239,10 +223,16 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
         return candidate.path.hasPrefix(rootPath) ? candidate : nil
     }
 
+    private var installationDirectory: URL {
+        let identity = "\(manifest.modelFileName)\0\(manifest.tokensFileName)\0\(manifest.modelSHA256)\0\(manifest.tokensSHA256)"
+        let key = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        return cacheDirectory.appendingPathComponent("installations", isDirectory: true).appendingPathComponent(key, isDirectory: true)
+    }
+
     private func paths(for names: (model: String, tokens: String)) -> SenseVoiceModelPaths? {
-        let active = cacheDirectory.appendingPathComponent("active", isDirectory: true)
-        guard let model = contained(active.appendingPathComponent(names.model), in: active),
-              let tokens = contained(active.appendingPathComponent(names.tokens), in: active) else { return nil }
+        let directory = installationDirectory
+        guard let model = contained(directory.appendingPathComponent(names.model), in: directory),
+              let tokens = contained(directory.appendingPathComponent(names.tokens), in: directory) else { return nil }
         return SenseVoiceModelPaths(modelURL: model, tokensURL: tokens)
     }
 
@@ -296,10 +286,13 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
 
         publishState(.loading)
         try Task.checkCancellation()
-        try fileSystem.atomicallyActivate(model: model, tokens: tokens, in: cacheDirectory,
-                                          modelFileName: names.model,
-                                          tokensFileName: names.tokens)
-        return paths
+        let installation = installationDirectory
+        try fileSystem.createDirectory(at: installation)
+        try fileSystem.atomicallyInstallImmutable(model: model, tokens: tokens, in: installation,
+                                                   modelFileName: names.model,
+                                                   tokensFileName: names.tokens)
+        guard let installed = paths(for: names) else { throw SenseVoiceModelStoreError.missingInstalledFile(file: .model) }
+        return installed
     }
 
     private func publishState(_ value: ModelLoadingState) {

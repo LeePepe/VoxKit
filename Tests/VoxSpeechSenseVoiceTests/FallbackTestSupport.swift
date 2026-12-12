@@ -5,11 +5,15 @@ import VoxSpeech
 @testable import VoxSpeechSenseVoice
 
 final class FakeSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, QuickRecordingReleaseControlling, @unchecked Sendable {
-    let state: ModelLoadingState
+    private let loadingState: Mutex<ModelLoadingState>
     let failureAfterPartial: Bool
     var quickReleaseCompletions = 0
     var startCount = 0
-    init(state: ModelLoadingState, failureAfterPartial: Bool) { self.state = state; self.failureAfterPartial = failureAfterPartial }
+    init(state: ModelLoadingState, failureAfterPartial: Bool) {
+        loadingState = Mutex(state)
+        self.failureAfterPartial = failureAfterPartial
+    }
+    func setLoadingState(_ state: ModelLoadingState) { loadingState.withLock { $0 = state } }
     var providerKind: ASRProviderType { .custom }
     var supportedLanguages: [Locale] { [Locale(identifier: "en-US")] }
     var isActive: Bool { false }
@@ -23,8 +27,11 @@ final class FakeSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, Q
         startCount += 1
         return FakeSpeechSession(failureAfterPartial: failureAfterPartial)
     }
-    var modelLoadingState: ModelLoadingState { state }
-    func modelLoadingStates() -> AsyncStream<ModelLoadingState> { AsyncStream { $0.yield(state); $0.finish() } }
+    var modelLoadingState: ModelLoadingState { loadingState.withLock { $0 } }
+    func modelLoadingStates() -> AsyncStream<ModelLoadingState> {
+        let state = modelLoadingState
+        return AsyncStream { $0.yield(state); $0.finish() }
+    }
     func prepareQuickRecording() throws {}
     func freezeQuickRecordingRelease() throws -> QuickRecordingReleaseSnapshot { .init(sessionID: UUID(), hasRecognizedSpeech: true) }
     func completeQuickRecordingRelease(_ snapshot: QuickRecordingReleaseSnapshot) async throws { quickReleaseCompletions += 1 }
@@ -62,6 +69,8 @@ final class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProvidi
     private let gate: Mutex<CheckedContinuation<any SpeechSession, Error>?>
     private let startSignal: AsyncStream<Void>.Continuation
     private let startStream: AsyncStream<Void>
+    private let cancellationSignal: AsyncStream<Void>.Continuation
+    private let cancellationStream: AsyncStream<Void>
     let blocksStart: Bool
     let ignoresCancellation: Bool
 
@@ -73,6 +82,9 @@ final class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProvidi
         let pair = AsyncStream<Void>.makeStream()
         startSignal = pair.continuation
         startStream = pair.stream
+        let cancellationPair = AsyncStream<Void>.makeStream()
+        cancellationSignal = cancellationPair.continuation
+        cancellationStream = cancellationPair.stream
     }
 
     var providerKind: ASRProviderType { .custom }
@@ -94,6 +106,7 @@ final class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProvidi
                 }
             } onCancel: {
                 counters.withLock { $0.cancellations += 1 }
+                cancellationSignal.yield(())
                 guard !ignoresCancellation else { return }
                 let continuation = gate.withLock { value in
                     defer { value = nil }
@@ -106,6 +119,11 @@ final class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProvidi
     }
     func waitForStart() async {
         var iterator = startStream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    func waitForStartCancellation() async {
+        var iterator = cancellationStream.makeAsyncIterator()
         _ = await iterator.next()
     }
 
