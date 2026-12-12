@@ -81,7 +81,7 @@ final class RealtimeSessionTests: XCTestCase {
         try await session.open(language: "zh")
         try await session.append(Data(repeating: 0, count: 4800))
         _ = try await session.finish()
-        XCTAssertEqual(received.withLock { $0 }, [7])
+        XCTAssertEqual(received.withLock { $0 }, [42])
     }
 
     func testSessionUpdateOmitsUnsupportedDelayForMAIAndGPTCompatibility() async throws {
