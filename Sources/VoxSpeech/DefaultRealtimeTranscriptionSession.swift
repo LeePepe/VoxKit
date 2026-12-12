@@ -121,7 +121,7 @@ actor DefaultRealtimeTranscriptionSession {
         case .failure:
             throw RealtimeTranscriptionError.protocolRejected
         case .completed:
-            guard phase == .finishing, let id = event.itemID else { throw RealtimeTranscriptionError.invalidEvent }
+            guard phase == .streaming || phase == .finishing, let id = event.itemID else { throw RealtimeTranscriptionError.invalidEvent }
             if let sequence = event.sequence { await onAcknowledgement(sequence) }
             try transcript.commit(itemID: id)
             if let text = event.text {
