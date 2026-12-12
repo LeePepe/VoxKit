@@ -297,9 +297,7 @@ final class SenseVoiceTests: XCTestCase {
                 progress: { _, _ in }
             )
             XCTFail("Expected cancellation")
-        } catch let error as URLError {
-            XCTAssertEqual(error.code, .cancelled)
-        }
+        } catch is CancellationError {}
     }
 
     func testURLSessionDownloadPreservesCancellationError() async throws {
