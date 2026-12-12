@@ -51,9 +51,37 @@ actor FakeRealtimeTransport: RealtimeTranscriptionTransport {
     }
 }
 
+private struct NormalizingACKAdapter: RealtimeProtocolAdapter {
+    let base: OpenAIRealtimeAdapter
+    init() { base = OpenAIRealtimeAdapter(configuration: try! AzureRealtimeTranscriptionConfig(endpoint: URL(string: "https://example.invalid")!, apiKey: Credential(rawValue: "key"), deployment: "live")) }
+    var providerID: ASRProviderID { base.providerID }
+    var targetSampleRate: Int { base.targetSampleRate }
+    func openFrames(language: String, hints: RealtimeProviderHints) throws -> [RealtimeWireFrame] { try base.openFrames(language: language, hints: hints) }
+    func audioFrame(_ pcm16: Data) -> RealtimeWireFrame { base.audioFrame(pcm16) }
+    func audioFrame(_ pcm16: Data, sequence: UInt64) -> RealtimeWireFrame { base.audioFrame(pcm16, sequence: sequence) }
+    func commitFrames() -> [RealtimeWireFrame] { base.commitFrames() }
+    func parse(_ frame: Data) throws -> RealtimeProtocolEvent? {
+        guard let event = try base.parse(frame) else { return nil }
+        return event.kind == .completed ? .init(kind: event.kind, text: event.text, itemID: event.itemID, sequence: 7) : event
+    }
+    func acknowledgementSequence(from event: RealtimeProtocolEvent) -> UInt64? { event.sequence.map { $0 + 35 } }
+}
+
 final class RealtimeSessionTests: XCTestCase {
     private func config() throws -> AzureRealtimeTranscriptionConfig {
         try .init(endpoint: URL(string: "https://example.invalid")!, apiKey: Credential(rawValue: "synthetic-key"), deployment: "live")
+    }
+
+    func testAcknowledgementHookControlsReplaySequence() async throws {
+        let socket = FakeRealtimeTransport()
+        let received = Mutex<[UInt64]>([])
+        let adapter = NormalizingACKAdapter()
+        let session = DefaultRealtimeTranscriptionSession(config: try config(), transport: socket, adapter: adapter,
+            onPartial: { _ in }, onAcknowledgement: { sequence in received.withLock { $0.append(sequence) } })
+        try await session.open(language: "zh")
+        try await session.append(Data(repeating: 0, count: 4800))
+        _ = try await session.finish()
+        XCTAssertEqual(received.withLock { $0 }, [7])
     }
 
     func testSessionUpdateOmitsUnsupportedDelayForMAIAndGPTCompatibility() async throws {
