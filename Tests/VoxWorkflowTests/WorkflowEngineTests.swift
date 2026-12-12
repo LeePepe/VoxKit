@@ -321,6 +321,18 @@ import VoxSpeech
     }
 }
 
+@Test func testWorkflowOwnedSessionAppliesBatchPolicyOnceAndPreservesFallbackFailure() async throws {
+    let calls = WorkflowCalls()
+    let base = WorkflowSession(text: "workflow", fails: true)
+    let owned = WorkflowOwnedSpeechSession(base)
+    #expect(owned.finalizationPolicy == .workflowBatchOwned)
+    owned.updateFinalizationPolicy(.workflowBatchOwned)
+    let events = try? await BuiltInWorkflowNodeHandler.consume(session: owned, context: WorkflowNodeContext(
+        node: NodeSpec(id: "speech", kind: .speechAzureRealtime),
+        inputs: [], configuration: workflowConfiguration(calls: calls)))
+    #expect(events == nil)
+}
+
 @Test func testFailurePoliciesFailFallbackAndDefaultReproduceEB2EB3EB8() async throws {
     for failing in [false, true] {
         let calls = WorkflowCalls()

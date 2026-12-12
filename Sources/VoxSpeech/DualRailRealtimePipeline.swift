@@ -3,6 +3,47 @@ import Foundation
 import Synchronization
 import VoxCore
 
+private actor StartupCoordinator {
+    private let expected: Int
+    private var completed = 0
+    private var successes: [(ASRProviderID, any RealtimeASRAttempt)] = []
+    private var firstWaiter: CheckedContinuation<(ASRProviderID, any RealtimeASRAttempt), Error>?
+    private var failureWaiter: CheckedContinuation<Void, Never>?
+
+    init(expected: Int) { self.expected = expected }
+
+    func report(provider: ASRProviderID, attempt: any RealtimeASRAttempt, succeeded: Bool) {
+        completed += 1
+        if succeeded {
+            successes.append((provider, attempt))
+            if let firstWaiter, successes.count == 1 {
+                self.firstWaiter = nil
+                firstWaiter.resume(returning: (provider, attempt))
+            }
+        } else if completed == expected, successes.isEmpty, let firstWaiter {
+            self.firstWaiter = nil
+            firstWaiter.resume(throwing: RealtimeTranscriptionError.connectionFailed)
+        }
+        if completed == expected { failureWaiter?.resume(); failureWaiter = nil }
+    }
+
+    func waitForFirst() async throws -> (ASRProviderID, any RealtimeASRAttempt) {
+        if let first = successes.first { return first }
+        return try await withCheckedThrowingContinuation { firstWaiter = $0 }
+    }
+
+    func successful(excluding provider: ASRProviderID) -> [(ASRProviderID, any RealtimeASRAttempt)] {
+        successes.filter { $0.0 != provider }
+    }
+
+    func isComplete() -> Bool { completed == expected }
+
+    func waitForCompletion() async {
+        guard completed < expected else { return }
+        await withCheckedContinuation { failureWaiter = $0 }
+    }
+}
+
 package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
     private let config: AzureRealtimeTranscriptionConfig
     private let replay = RingAudioReplayBuffer(seconds: 165)
@@ -82,47 +123,56 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                             : AzureRealtimeAdapter(configuration: config)
                         return SessionAttempt(session: DefaultRealtimeTranscriptionSession(
                             config: config, adapter: adapter, onPartial: onPartial,
-                            onAcknowledgement: { sequence in await rotation.acknowledge(upTo: sequence) }))
+                            onAcknowledgement: { sequence in
+                                guard sequence < UInt64.max else { return }
+                                await rotation.acknowledge(upTo: sequence)
+                            },
+                            onProgress: { await rotation.markRecognitionProgress() }))
                     }
-                    let candidates = ordered.map(make)
+                    // One deployment configuration maps to one production connection. Tests may inject distinct provider factories.
+                    let startupProviders = attemptFactory == nil ? Array(ordered.prefix(1)) : ordered
+                    let candidates = startupProviders.map(make)
                     attempts.append(contentsOf: candidates)
-                    let started = await withTaskGroup(of: (ASRProviderID, any RealtimeASRAttempt, Bool).self) { group in
-                        for (provider, candidate) in zip(ordered, candidates) {
-                            group.addTask {
-                                do {
-                                    try await candidate.start(language: language.identifier)
-                                    return (provider, candidate, true)
-                                } catch {
-                                    return (provider, candidate, false)
-                                }
+                    let coordinator = StartupCoordinator(expected: candidates.count)
+                    var startupTasks: [Task<Void, Never>] = []
+                    for (provider, candidate) in zip(startupProviders, candidates) {
+                        startupTasks.append(Task {
+                            do {
+                                try await candidate.start(language: language.identifier)
+                                await coordinator.report(provider: provider, attempt: candidate, succeeded: true)
+                            } catch {
+                                await health.recordFailure(for: provider)
+                                await coordinator.report(provider: provider, attempt: candidate, succeeded: false)
                             }
-                        }
-                        var results: [(ASRProviderID, any RealtimeASRAttempt, Bool)] = []
-                        for await result in group { results.append(result) }
-                        return results
+                        })
                     }
-                    for (provider, _, succeeded) in started where !succeeded {
-                        await health.recordFailure(for: provider)
-                    }
-                    let successful = ordered.compactMap { provider in
-                        started.first { $0.0 == provider && $0.2 }.map { (provider: $0.0, attempt: $0.1) }
-                    }
-                    guard let primary = successful.first else { throw RealtimeTranscriptionError.connectionFailed }
-                    let activeID = primary.provider
-                    let active = primary.attempt
-                    var backup = successful.dropFirst().first?.attempt
-                    var backupID = successful.dropFirst().first?.provider
+                    let primary = try await coordinator.waitForFirst()
+                    let activeID = primary.0
+                    let active = primary.1
                     try await rotation.attach(language: language.identifier, attempt: active, alreadyStarted: true)
+                    var backup: (any RealtimeASRAttempt)?
+                    var backupID: ASRProviderID?
                     let watchdog = Task { [rotation, continuation, fallback] in
                         await rotation.runWatchdog(language: language.identifier, factory: { make(activeID) }) {
                             fallback.call()
                             continuation.finish(throwing: RealtimeTranscriptionError.connectionFailed)
                         }
                     }
-                    defer { watchdog.cancel() }
+                    func stopWatchdog() async {
+                        watchdog.cancel()
+                        _ = await watchdog.result
+                    }
                     var activeFailed = false
                     var backupSequences = Set<UInt64>()
-                    var backupHealthy = backup != nil
+                    var backupHealthy = false
+                    func refreshBackup() async {
+                        guard backup == nil else { return }
+                        if let secondary = await coordinator.successful(excluding: activeID).first {
+                            backupID = secondary.0
+                            backup = secondary.1
+                            backupHealthy = true
+                        }
+                    }
                     func sendToBackup(_ attempt: any RealtimeASRAttempt, _ pcm: Data, sequence: UInt64) async throws {
                         guard backupSequences.insert(sequence).inserted else { return }
                         do { try await attempt.send(pcm, sequence: sequence) }
@@ -135,6 +185,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         backupID = nil
                     }
                     do {
+                        await refreshBackup()
                         for try await snapshot in stream {
                             try Task.checkCancellation()
                             let chunk = try converter.convert(snapshot)
@@ -177,6 +228,8 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                                 }
                             }
                         }
+                        await stopWatchdog()
+                        await refreshBackup()
                         let result: String
                         if activeFailed {
                             guard let backup else { throw RealtimeTranscriptionError.connectionFailed }
@@ -188,9 +241,22 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                                 throw error
                             }
                         } else {
-                            result = try await rotation.finish()
-                            await health.recordSuccess(for: activeID)
-                            if let backup {
+                            do {
+                                result = try await rotation.finish()
+                                await health.recordSuccess(for: activeID)
+                            } catch {
+                                await health.recordFailure(for: activeID)
+                                fallback.call()
+                                guard let backup else { throw error }
+                                do {
+                                    result = try await backup.finish()
+                                    await health.recordSuccess(for: backupID ?? .azureRealtime)
+                                } catch {
+                                    if let backupID { await health.recordFailure(for: backupID) }
+                                    throw error
+                                }
+                            }
+                            if let backup, !activeFailed {
                                 do { _ = try await backup.finish() }
                                 catch { if let backupID { await health.recordFailure(for: backupID) } }
                             }
@@ -198,6 +264,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         await teardown()
                         return result
                     } catch {
+                        await stopWatchdog()
                         await teardown()
                         throw error
                     }

@@ -11,6 +11,7 @@ actor DefaultRealtimeTranscriptionSession {
     private let onPartial: @Sendable (String) -> Void
     private let timeout: Duration
     private let onAcknowledgement: @Sendable (UInt64) async -> Void
+    private let onProgress: @Sendable () async -> Void
     private var phase: Phase = .idle
     private var failure: RealtimeTranscriptionError?
     private var receiver: Task<Void, Never>?
@@ -26,13 +27,15 @@ actor DefaultRealtimeTranscriptionSession {
          adapter: (any RealtimeProtocolAdapter)? = nil,
          timeout: Duration = .seconds(8),
          onPartial: @escaping @Sendable (String) -> Void,
-         onAcknowledgement: @escaping @Sendable (UInt64) async -> Void = { _ in }) {
+         onAcknowledgement: @escaping @Sendable (UInt64) async -> Void = { _ in },
+         onProgress: @escaping @Sendable () async -> Void = {}) {
         self.config = config
         self.adapter = adapter ?? OpenAIRealtimeAdapter(configuration: config)
         self.transport = transport
         self.timeout = timeout
         self.onPartial = onPartial
         self.onAcknowledgement = onAcknowledgement
+        self.onProgress = onProgress
     }
 
     func open(language: String) async throws {
@@ -121,7 +124,8 @@ actor DefaultRealtimeTranscriptionSession {
         case .failure:
             throw RealtimeTranscriptionError.protocolRejected
         case .completed:
-            guard phase == .streaming || phase == .finishing, let id = event.itemID else { throw RealtimeTranscriptionError.invalidEvent }
+            guard phase == .streaming || phase == .finishing, let id = event.itemID, !event.hasInvalidSequence else { throw RealtimeTranscriptionError.invalidEvent }
+            await onProgress()
             if let sequence = adapter.acknowledgementSequence(from: event) { await onAcknowledgement(sequence) }
             try transcript.commit(itemID: id)
             if let text = event.text {
@@ -130,10 +134,12 @@ actor DefaultRealtimeTranscriptionSession {
             }
         case .partial:
             guard let id = event.itemID, let text = event.text else { throw RealtimeTranscriptionError.invalidEvent }
+            await onProgress()
             try transcript.append(itemID: id, delta: text)
             onPartial(transcript.partialText)
         case .final:
-            guard let id = event.itemID, let text = event.text else { throw RealtimeTranscriptionError.invalidEvent }
+            guard let id = event.itemID, let text = event.text, !event.hasInvalidSequence else { throw RealtimeTranscriptionError.invalidEvent }
+            await onProgress()
             if let sequence = adapter.acknowledgementSequence(from: event) { await onAcknowledgement(sequence) }
             try transcript.complete(itemID: id, text: text)
             onPartial(transcript.partialText)

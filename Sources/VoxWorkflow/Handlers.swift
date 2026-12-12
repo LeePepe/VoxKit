@@ -34,9 +34,7 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
     }
 
     private static func workflowOwnedSession(_ session: any SpeechSession) -> any SpeechSession {
-        let owned = WorkflowOwnedSpeechSession(session)
-        owned.updateFinalizationPolicy(.workflowBatchOwned)
-        return owned
+        return WorkflowOwnedSpeechSession(session)
     }
 
     package static func transcribe(context: WorkflowNodeContext) async throws -> WorkflowNodeValue {

@@ -25,6 +25,19 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertEqual(event?.sequence, 7)
     }
 
+    func testACKParserRejectsNegativeFractionalAndOverflowSequences() throws {
+        let adapter = Qwen3RealtimeASRAdapter()
+        for payload in [
+            #"{"type":"transcript.completed","text":"ok","seq":-1}"#,
+            #"{"type":"transcript.completed","text":"ok","seq":1.5}"#,
+            #"{"type":"transcript.completed","text":"ok","seq":18446744073709551615}"#,
+            #"{"type":"transcript.completed","text":"ok","seq":true}"#
+        ] {
+            let event = try adapter.parse(Data(payload.utf8))
+            XCTAssertTrue(event?.hasInvalidSequence == true)
+        }
+    }
+
     func testNonReplayProvidersAreExplicitlyExcludedFromRotation() {
         XCTAssertTrue(ASRProviderID.openAIRealtime.supportsReplayAcknowledgements)
         XCTAssertTrue(ASRProviderID.azureRealtime.supportsReplayAcknowledgements)
@@ -55,6 +68,14 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertLessThanOrEqual(replay.bufferedBytes, 20)
         replay.confirm(upTo: 11)
         XCTAssertLessThanOrEqual(replay.bufferedBytes, 20)
+    }
+
+    func testReplayRejectsUnrecoverableTrimmedGap() {
+        let replay = RingAudioReplayBuffer(seconds: 1, sampleRate: 10, channels: 1)
+        _ = replay.append(Data(repeating: 0, count: 20))
+        _ = replay.append(Data(repeating: 0, count: 20))
+        XCTAssertTrue(replay.hasUnrecoverableGap)
+        XCTAssertTrue(replay.replay().isEmpty)
     }
 
     func testReplayCursorMovesOnlyAfterAcknowledgement() async throws {

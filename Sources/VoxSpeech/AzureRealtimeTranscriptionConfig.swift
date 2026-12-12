@@ -2,7 +2,7 @@ import VoxCore
 import Foundation
 
 public enum RealtimeTranscriptionError: String, Error, Sendable, LocalizedError {
-    case invalidConfiguration, connectionFailed, protocolRejected, invalidEvent
+    case invalidConfiguration, connectionFailed, protocolRejected, invalidEvent, replayGap
     case timeout, cancelled, audioOverflow, unsupportedAudio, emptyTranscript
 
     public var errorDescription: String? { "实时转写不可用（\(rawValue)）。" }

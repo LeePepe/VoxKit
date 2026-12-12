@@ -41,9 +41,12 @@ public struct RealtimeProtocolEvent: Sendable, Equatable {
     public let text: String?
     public let itemID: String?
     public let sequence: UInt64?
+    public let hasInvalidSequence: Bool
 
-    public init(kind: Kind, text: String? = nil, itemID: String? = nil, sequence: UInt64? = nil) {
+    public init(kind: Kind, text: String? = nil, itemID: String? = nil, sequence: UInt64? = nil,
+                hasInvalidSequence: Bool = false) {
         self.kind = kind; self.text = text; self.itemID = itemID; self.sequence = sequence
+        self.hasInvalidSequence = hasInvalidSequence
     }
 }
 
@@ -62,25 +65,30 @@ private func stableItemID(_ object: [String: Any]) -> String {
     (object["item_id"] as? String) ?? (object["utterance_id"] as? String) ?? (object["id"] as? String) ?? "default"
 }
 
-private func sequence(_ object: [String: Any]) -> UInt64? {
-    (object["sequence"] as? NSNumber)?.uint64Value
-        ?? (object["audio_sequence"] as? NSNumber)?.uint64Value
-        ?? (object["chunk_sequence"] as? NSNumber)?.uint64Value
-        ?? (object["seq"] as? NSNumber)?.uint64Value
-        ?? (object["audio_seq"] as? NSNumber)?.uint64Value
+private func sequence(_ object: [String: Any]) -> (value: UInt64?, invalid: Bool) {
+    for key in ["sequence", "audio_sequence", "chunk_sequence", "seq", "audio_seq"] {
+        guard let number = object[key] as? NSNumber else { continue }
+        if CFGetTypeID(number) == CFBooleanGetTypeID() { return (nil, true) }
+        let value = number.int64Value
+        guard value >= 0, number.doubleValue.rounded() == number.doubleValue,
+              number.doubleValue <= Double(UInt64.max) else { return (nil, true) }
+        return (UInt64(value), false)
+    }
+    return (nil, false)
 }
 
 private func parseOpenAI(_ data: Data) throws -> RealtimeProtocolEvent? {
     guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
           let type = object["type"] as? String else { throw RealtimeAdapterError.invalidFrame }
     let itemID = stableItemID(object)
+    let parsedSequence = sequence(object)
     switch type {
-    case "session.updated": return .init(kind: .ready, itemID: itemID, sequence: sequence(object))
+    case "session.updated": return .init(kind: .ready, itemID: itemID, sequence: parsedSequence.value, hasInvalidSequence: parsedSequence.invalid)
     case "conversation.item.input_audio_transcription.delta":
-        return .init(kind: .partial, text: object["delta"] as? String, itemID: itemID, sequence: sequence(object))
+        return .init(kind: .partial, text: object["delta"] as? String, itemID: itemID, sequence: parsedSequence.value, hasInvalidSequence: parsedSequence.invalid)
     case "conversation.item.input_audio_transcription.completed":
-        return .init(kind: .final, text: object["transcript"] as? String, itemID: itemID, sequence: sequence(object))
-    case "input_audio_buffer.committed": return .init(kind: .completed, itemID: itemID, sequence: sequence(object))
+        return .init(kind: .final, text: object["transcript"] as? String, itemID: itemID, sequence: parsedSequence.value, hasInvalidSequence: parsedSequence.invalid)
+    case "input_audio_buffer.committed": return .init(kind: .completed, itemID: itemID, sequence: parsedSequence.value, hasInvalidSequence: parsedSequence.invalid)
     case "error", "conversation.item.input_audio_transcription.failed": return .init(kind: .failure, itemID: itemID)
     default: return nil
     }
@@ -173,12 +181,12 @@ private func parseGeneric(_ data: Data) throws -> RealtimeProtocolEvent? {
     let text = (object["text"] as? String) ?? (object["transcript"] as? String)
     let itemID = stableItemID(object)
     let eventSequence = sequence(object)
-    if type.localizedCaseInsensitiveContains("error") { return .init(kind: .failure, itemID: itemID, sequence: eventSequence) }
-    if type.localizedCaseInsensitiveContains("ready") || type.localizedCaseInsensitiveContains("started") { return .init(kind: .ready, itemID: itemID, sequence: eventSequence) }
+    if type.localizedCaseInsensitiveContains("error") { return .init(kind: .failure, itemID: itemID, sequence: eventSequence.value, hasInvalidSequence: eventSequence.invalid) }
+    if type.localizedCaseInsensitiveContains("ready") || type.localizedCaseInsensitiveContains("started") { return .init(kind: .ready, itemID: itemID, sequence: eventSequence.value, hasInvalidSequence: eventSequence.invalid) }
     if type.localizedCaseInsensitiveContains("completed") {
-        return .init(kind: .completed, text: text, itemID: itemID, sequence: eventSequence)
+        return .init(kind: .completed, text: text, itemID: itemID, sequence: eventSequence.value, hasInvalidSequence: eventSequence.invalid)
     }
-    if type.localizedCaseInsensitiveContains("final") { return .init(kind: .final, text: text, itemID: itemID, sequence: eventSequence) }
-    if text != nil { return .init(kind: .partial, text: text, itemID: itemID, sequence: eventSequence) }
+    if type.localizedCaseInsensitiveContains("final") { return .init(kind: .final, text: text, itemID: itemID, sequence: eventSequence.value, hasInvalidSequence: eventSequence.invalid) }
+    if text != nil { return .init(kind: .partial, text: text, itemID: itemID, sequence: eventSequence.value, hasInvalidSequence: eventSequence.invalid) }
     return nil
 }

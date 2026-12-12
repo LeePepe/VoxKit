@@ -122,7 +122,10 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
 
     package var sessionFinalizationPolicy: SpeechFinalizationPolicy { finalizationPolicyMutex.withLock { $0 } }
     public func updateFinalizationPolicy(_ policy: SpeechFinalizationPolicy) { finalizationPolicyMutex.withLock { $0 = policy }; recording.setCurrentFinalizationPolicy(policy) }
-    package func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) { finalizationPolicyMutex.withLock { $0 = policy }; recording.setFinalizationPolicy(policy, id: id) }
+    package func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) {
+        guard sessionRelay.isCurrent(id) else { return }
+        recording.setCurrentFinalizationPolicy(policy)
+    }
     package func setCurrentFinalizationPolicy(_ policy: SpeechFinalizationPolicy) { recording.setCurrentFinalizationPolicy(policy) }
 
     public var isSpeechAvailable: Bool { hasSpeechPermission && speechRecognizerProvider.isAvailable }
@@ -307,7 +310,7 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
             if !useMerger { sessionRelay.send(.partial(result)) }
             sessionRelay.send(.final(result))
         } catch {
-            if sessionFinalizationPolicy == .workflowBatchOwned {
+            if snapshot.finalizationPolicy == .workflowBatchOwned {
                 sessionRelay.finish(throwing: error)
             } else {
                 let appleFinal = appleSpeechText.trimmingCharacters(in: .whitespacesAndNewlines)
