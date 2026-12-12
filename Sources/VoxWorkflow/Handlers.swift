@@ -32,17 +32,22 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
         }
     }
 
+    private static func workflowOwnedSession(_ session: any SpeechSession) -> any SpeechSession {
+        let owned = WorkflowOwnedSpeechSession(session)
+        owned.updateFinalizationPolicy(.workflowBatchOwned)
+        return owned
+    }
+
     package static func transcribe(context: WorkflowNodeContext) async throws -> WorkflowNodeValue {
         let session: any SpeechSession
         if case .speechSession(let supplied) = context.inputs.first {
-            if let configurable = supplied as? SpeechFinalizationPolicySetting { configurable.setFinalizationPolicy(.workflowBatchOwned) }
-            session = WorkflowOwnedSpeechSession(supplied)
+            session = workflowOwnedSession(supplied)
         } else if case .audio(let capture) = context.inputs.first {
-            session = WorkflowOwnedSpeechSession(try await capture.session(for: context.node.kind))
+            session = workflowOwnedSession(try await capture.session(for: context.node.kind))
         } else {
             let source = try await context.configuration.speechSource(for: context.node.kind)
             let language = context.node.params["language"]?.stringValue ?? "zh-Hans"
-            session = WorkflowOwnedSpeechSession(try await source.startSession(language: Locale(identifier: language)))
+            session = workflowOwnedSession(try await source.startSession(language: Locale(identifier: language)))
         }
         return try await consume(session: session, context: context)
     }

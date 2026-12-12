@@ -190,6 +190,14 @@ final class HybridRecordingLifecycle: Sendable {
         }
     }
 
+    var currentFinalizationPolicy: SpeechFinalizationPolicy {
+        state.withLock { $0.session?.finalizationPolicy ?? .directAppleFallback }
+    }
+
+    func setCurrentFinalizationPolicy(_ policy: SpeechFinalizationPolicy) {
+        state.withLock { $0.session?.finalizationPolicy = policy }
+    }
+
     func session(_ id: UUID) -> Session? {
         state.withLock { $0.session?.id == id ? $0.session : nil }
     }
