@@ -171,6 +171,13 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
                     return
                 }
                 await primary.stop()
+                if let latestPreview, !latestPreview.text.isEmpty {
+                    pair.continuation.yield(.final(TranscriptionResult(
+                        text: latestPreview.text, type: .final, confidence: latestPreview.confidence,
+                        timestamp: Date(), locale: latestPreview.locale)))
+                    pair.continuation.finish()
+                    return
+                }
                 do {
                     let recovery = Task { () throws -> any SpeechSession in
                         try await apple.startSession(language: language)
