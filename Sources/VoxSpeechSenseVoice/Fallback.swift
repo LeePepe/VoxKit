@@ -141,22 +141,25 @@ private final class RecoveryTaskState: Sendable {
     }
     private let state = Mutex(State(task: nil))
 
-    func install(_ task: Task<any SpeechSession, Error>) {
+    func install(_ task: Task<any SpeechSession, Error>) -> Bool {
         let cancelImmediately = state.withLock { state in
             state.task = task
             return state.cancellationRequested
         }
         if cancelImmediately { task.cancel() }
+        return cancelImmediately
     }
 
     func clear() { state.withLock { $0.task = nil } }
 
-    func cancel() {
-        let task = state.withLock { state in
+    @discardableResult
+    func cancel() -> Bool {
+        let result = state.withLock { state in
             state.cancellationRequested = true
-            return state.task
+            return (state.task != nil, state.task)
         }
-        task?.cancel()
+        result.1?.cancel()
+        return result.0
     }
 }
 
@@ -201,7 +204,7 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
                     let recovery = Task { () throws -> any SpeechSession in
                         try await apple.startSession(language: language)
                     }
-                    recoveryTask.install(recovery)
+                    _ = recoveryTask.install(recovery)
                     let fallback = try await recovery.value
                     recoveryTask.clear()
                     if Task.isCancelled { await fallback.cancel(); throw CancellationError() }
@@ -229,7 +232,8 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
     func stop() async {
         let session = active.beginTeardown()
         await session?.stop()
-        recoveryTask.cancel()
+        let recoveryInFlight = recoveryTask.cancel()
+        if recoveryInFlight { task.cancel() }
         await task.value
         active.clear()
     }
