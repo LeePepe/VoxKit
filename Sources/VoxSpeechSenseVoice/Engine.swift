@@ -66,7 +66,15 @@ public actor SherpaOnnxSenseVoiceEngine: SenseVoiceEngine, SenseVoiceRuntimeRead
         self.runtimeReadiness = readiness
     }
 
+    package func prepareForTesting(existingLoadObserved: @escaping @Sendable () -> Void) async throws {
+        try await prepare(existingLoadObserved: existingLoadObserved)
+    }
+
     public func prepare() async throws {
+        try await prepare(existingLoadObserved: nil)
+    }
+
+    private func prepare(existingLoadObserved: (@Sendable () -> Void)?) async throws {
         guard let runtime else { throw SenseVoiceEngineError.unavailable }
         if runtimeReady { return }
 
@@ -75,6 +83,7 @@ public actor SherpaOnnxSenseVoiceEngine: SenseVoiceEngine, SenseVoiceRuntimeRead
         if let existing = loadTask {
             generation = existing.generation
             task = existing.task
+            existingLoadObserved?()
         } else {
             loadGeneration &+= 1
             generation = loadGeneration
