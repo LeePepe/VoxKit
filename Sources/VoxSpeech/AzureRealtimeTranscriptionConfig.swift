@@ -54,6 +54,8 @@ public struct AzureRealtimeTranscriptionConfig: Sendable, CustomStringConvertibl
     private static func canonicalEndpoint(_ endpoint: URL) -> String {
         var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
         components?.scheme = "wss"
+        if let host = components?.host { components?.host = host.lowercased() }
+        if components?.port == 443 { components?.port = nil }
         components?.path = "/openai/v1/realtime"
         components?.queryItems = [URLQueryItem(name: "intent", value: "transcription")]
         return components?.url?.absoluteString ?? endpoint.absoluteString

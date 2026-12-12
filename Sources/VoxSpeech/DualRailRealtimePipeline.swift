@@ -189,17 +189,24 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                     var activeFailed = false
                     var backupSequences = Set<UInt64>()
                     var backupHealthy = false
+                    func installBackup(_ secondary: (ASRProviderID, any RealtimeASRAttempt)) async throws {
+                        for replayChunk in await rotation.replayChunks(from: replay.confirmedCursor) {
+                            guard backupSequences.insert(replayChunk.sequence).inserted else { continue }
+                            do { try await secondary.1.send(replayChunk.pcm, sequence: replayChunk.sequence) }
+                            catch {
+                                backupSequences.remove(replayChunk.sequence)
+                                throw error
+                            }
+                        }
+                        backupID = secondary.0
+                        backup = secondary.1
+                        backupHealthy = true
+                    }
                     func refreshBackup() async {
                         guard backup == nil else { return }
                         guard let secondary = await coordinator.successful(excluding: activeID).first else { return }
-                        do {
-                            for replayChunk in await rotation.replayChunks(from: replay.confirmedCursor) {
-                                try await secondary.1.send(replayChunk.pcm, sequence: replayChunk.sequence)
-                            }
-                            backupID = secondary.0
-                            backup = secondary.1
-                            backupHealthy = true
-                        } catch {
+                        do { try await installBackup(secondary) }
+                        catch {
                             await health.recordFailure(for: secondary.0)
                             await secondary.1.cancel()
                         }
@@ -234,13 +241,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                                     fallback.call()
                                     if backup == nil {
                                         let secondary = try await coordinator.waitForAdditional(excluding: activeID)
-                                        let replayChunks = await rotation.replayChunks(from: replay.confirmedCursor)
-                                        for replayChunk in replayChunks {
-                                            try await secondary.1.send(replayChunk.pcm, sequence: replayChunk.sequence)
-                                        }
-                                        backupID = secondary.0
-                                        backup = secondary.1
-                                        backupHealthy = true
+                                        try await installBackup(secondary)
                                     }
                                     guard let backup else { throw error }
                                     try await sendToBackup(backup, chunk, sequence: sequence)
@@ -262,7 +263,12 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                                     activeFailed = true
                                     await health.recordFailure(for: activeID)
                                     fallback.call()
-                                    if let backup { try await sendToBackup(backup, tail, sequence: sequence) } else { throw error }
+                                    if backup == nil {
+                                        let secondary = try await coordinator.waitForAdditional(excluding: activeID)
+                                        try await installBackup(secondary)
+                                    }
+                                    if let backup { try await sendToBackup(backup, tail, sequence: sequence) }
+                                    else { throw error }
                                 }
                                 if let backup, backupHealthy {
                                     do { try await sendToBackup(backup, tail, sequence: sequence) }

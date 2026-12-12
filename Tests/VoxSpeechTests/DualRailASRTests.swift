@@ -39,9 +39,12 @@ final class DualRailASRTests: XCTestCase {
     }
 
     func testProductionMakerRejectsDuplicateBackupEndpoint() {
-        XCTAssertThrowsError(try AzureRealtimeTranscriptionConfig(endpoint: URL(string: "https://same.invalid/")!,
-            apiKey: Credential(rawValue: "key"), deployment: "primary",
-            backupEndpoint: URL(string: "https://same.invalid")!, backupApiKey: Credential(rawValue: "key"), backupDeployment: "backup"))
+        for (primary, backup) in [("https://same.invalid/", "https://same.invalid"),
+                                   ("https://SAME.INVALID", "https://same.invalid:443")] {
+            XCTAssertThrowsError(try AzureRealtimeTranscriptionConfig(endpoint: URL(string: primary)!,
+                apiKey: Credential(rawValue: "key"), deployment: "primary",
+                backupEndpoint: URL(string: backup)!, backupApiKey: Credential(rawValue: "key"), backupDeployment: "backup"))
+        }
     }
 
     func testAdaptersExposeProviderSpecificFramesAndRates() throws {
