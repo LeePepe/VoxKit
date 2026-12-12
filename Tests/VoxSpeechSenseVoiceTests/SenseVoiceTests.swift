@@ -33,6 +33,23 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(runtime.loadCount, 1)
     }
 
+    func testEngineCancellationAfterRuntimeLoadCommitsCoherentReadiness() async throws {
+        let runtime = CancellationRuntime()
+        let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: TestDownloader(), fileSystem: TestFileSystem())
+        let engine = SherpaOnnxSenseVoiceEngine(store: store, runtime: runtime)
+        let preparation = Task { try await engine.prepare() }
+        await runtime.waitForLoad()
+        preparation.cancel()
+        runtime.releaseLoad()
+        do {
+            try await preparation.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        XCTAssertEqual(engine.runtimeReadiness.modelLoadingState, .ready)
+        try await engine.prepare()
+        XCTAssertEqual(runtime.loadCount, 1)
+    }
+
     func testStoreUsesRealTemporaryDirectoryAndReusesVerifiedActivation() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("sensevoice-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -54,6 +71,40 @@ final class SenseVoiceTests: XCTestCase {
         let secondPaths = try await second.prepare()
         XCTAssertEqual(secondPaths, paths)
         XCTAssertEqual(downloader.downloadCount, 2)
+
+        try Data("corrupt-model".utf8).write(to: paths.modelURL, options: .atomic)
+        let repaired = SenseVoiceModelStore(manifest: manifest, cacheDirectory: root, downloader: downloader, fileSystem: fileSystem)
+        let repairedPaths = try await repaired.prepare()
+        XCTAssertEqual(try Data(contentsOf: repairedPaths.modelURL), modelBytes)
+        XCTAssertEqual(try Data(contentsOf: repairedPaths.tokensURL), tokensBytes)
+        XCTAssertEqual(downloader.downloadCount, 4)
+
+        try Data("corrupt-tokens".utf8).write(to: repairedPaths.tokensURL, options: .atomic)
+        let repairedTokens = SenseVoiceModelStore(manifest: manifest, cacheDirectory: root, downloader: downloader, fileSystem: fileSystem)
+        let repairedTokenPaths = try await repairedTokens.prepare()
+        XCTAssertEqual(try Data(contentsOf: repairedTokenPaths.modelURL), modelBytes)
+        XCTAssertEqual(try Data(contentsOf: repairedTokenPaths.tokensURL), tokensBytes)
+        XCTAssertEqual(downloader.downloadCount, 6)
+    }
+
+    func testCorruptInstalledPairIsReplacedBeforeReuse() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sensevoice-corrupt-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let modelBytes = Data("model-bytes".utf8)
+        let tokensBytes = Data("tokens-bytes".utf8)
+        let modelHash = sha256(modelBytes)
+        let tokensHash = sha256(tokensBytes)
+        let manifest = SenseVoiceModelManifest(modelURL: URL(string: "https://example.invalid/model")!, tokensURL: URL(string: "https://example.invalid/tokens")!, modelSHA256: modelHash, tokensSHA256: tokensHash)
+        let downloader = RealTemporaryDownloader(modelBytes: modelBytes, tokensBytes: tokensBytes)
+        let fileSystem = SystemSenseVoiceFileSystem()
+        let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: root, downloader: downloader, fileSystem: fileSystem)
+        let paths = try await store.prepare()
+        try Data("corrupt-pair".utf8).write(to: paths.modelURL, options: .atomic)
+        try Data("corrupt-pair".utf8).write(to: paths.tokensURL, options: .atomic)
+        let repaired = try await SenseVoiceModelStore(manifest: manifest, cacheDirectory: root, downloader: downloader, fileSystem: fileSystem).prepare()
+        XCTAssertEqual(try Data(contentsOf: repaired.modelURL), modelBytes)
+        XCTAssertEqual(try Data(contentsOf: repaired.tokensURL), tokensBytes)
+        XCTAssertEqual(downloader.downloadCount, 4)
     }
 
     func testConcurrentManifestInstallationsRemainImmutableAndDistinct() async throws {
@@ -287,6 +338,45 @@ private final class CountingRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked Sen
     func transcribe(pcm16: [Float], sampleRate: Int) async throws -> String { "ok" }
 }
 
+private final class CancellationRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked Sendable {
+    private let count = Mutex(0)
+    private let loadSignal: AsyncStream<Void>.Continuation
+    private let loadStream: AsyncStream<Void>
+    private let release: Mutex<CheckedContinuation<Void, Never>?>
+
+    init() {
+        let pair = AsyncStream<Void>.makeStream()
+        loadSignal = pair.continuation
+        loadStream = pair.stream
+        release = Mutex(nil)
+    }
+
+    var loadCount: Int { count.withLock { $0 } }
+
+    func load(modelURL: URL, tokensURL: URL) async throws {
+        count.withLock { $0 += 1 }
+        loadSignal.yield(())
+        await withCheckedContinuation { continuation in
+            release.withLock { $0 = continuation }
+        }
+    }
+
+    func waitForLoad() async {
+        var iterator = loadStream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    func releaseLoad() {
+        let continuation = release.withLock { value in
+            defer { value = nil }
+            return value
+        }
+        continuation?.resume()
+    }
+
+    func transcribe(pcm16: [Float], sampleRate: Int) async throws -> String { "ok" }
+}
+
 private final class SenseWorkflowCalls: Sendable {
     private let valuesStorage = Mutex<[String]>([])
     func append(_ value: String) { valuesStorage.withLock { $0.append(value) } }
@@ -377,7 +467,8 @@ private final class TestFileSystem: SenseVoiceFileSystem, @unchecked Sendable {
     func fileExists(at url: URL) -> Bool { installed }
     func createDirectory(at url: URL) throws {}
     func removeItem(at url: URL) throws { installed = false }
-    func atomicallyInstallImmutable(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws { installed = true }
+    func atomicallyInstallImmutable(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String,
+                                     modelSHA256: String, tokensSHA256: String) throws { installed = true }
     func write(_ data: Data, to url: URL) { }
     func sha256(of url: URL) throws -> String {
         url.pathExtension == "onnx" ? expectedModelHash : Self.tokensHash

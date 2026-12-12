@@ -66,7 +66,8 @@ public protocol SenseVoiceFileSystem: Sendable {
     func fileExists(at url: URL) -> Bool
     func createDirectory(at url: URL) throws
     func removeItem(at url: URL) throws
-    func atomicallyInstallImmutable(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws
+    func atomicallyInstallImmutable(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String,
+                                    modelSHA256: String, tokensSHA256: String) throws
     func sha256(of url: URL) throws -> String
 }
 
@@ -85,12 +86,15 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
         try FileManager.default.removeItem(at: url)
     }
 
-    public func atomicallyInstallImmutable(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws {
+    public func atomicallyInstallImmutable(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String,
+                                           modelSHA256: String, tokensSHA256: String) throws {
         try Self.activationLock.withLock { _ in
             try createDirectory(at: directory)
             let installedModel = directory.appendingPathComponent(modelFileName)
             let installedTokens = directory.appendingPathComponent(tokensFileName)
-            if fileExists(at: installedModel), fileExists(at: installedTokens) { return }
+            if fileExists(at: installedModel), fileExists(at: installedTokens),
+               (try? sha256(of: installedModel)) == modelSHA256,
+               (try? sha256(of: installedTokens)) == tokensSHA256 { return }
             if fileExists(at: installedModel) { try removeItem(at: installedModel) }
             if fileExists(at: installedTokens) { try removeItem(at: installedTokens) }
             try FileManager.default.copyItem(at: model, to: installedModel)
@@ -290,7 +294,9 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
         try fileSystem.createDirectory(at: installation)
         try fileSystem.atomicallyInstallImmutable(model: model, tokens: tokens, in: installation,
                                                    modelFileName: names.model,
-                                                   tokensFileName: names.tokens)
+                                                   tokensFileName: names.tokens,
+                                                   modelSHA256: manifest.modelSHA256,
+                                                   tokensSHA256: manifest.tokensSHA256)
         guard let installed = paths(for: names) else { throw SenseVoiceModelStoreError.missingInstalledFile(file: .model) }
         return installed
     }
