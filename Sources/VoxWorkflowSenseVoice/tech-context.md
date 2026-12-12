@@ -4,6 +4,7 @@ owns: ["Sources/VoxWorkflowSenseVoice/**", "Tests/VoxWorkflowSenseVoiceTests/**"
 depends_on: ['VoxCore', 'VoxSpeech', 'VoxLLM', 'VoxWorkflow', 'VoxSpeechSenseVoice']
 gate:
   build: swift build --target VoxWorkflowSenseVoice
+  test: swift test --filter VoxWorkflowSenseVoiceTests
 ---
 
 # VoxWorkflowSenseVoice
