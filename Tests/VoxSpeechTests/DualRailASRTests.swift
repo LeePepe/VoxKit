@@ -19,6 +19,20 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertEqual(eleven.providerID, .elevenLabsScribe)
     }
 
+    func testGenericProviderACKCarriesSequence() throws {
+        let event = try Qwen3RealtimeASRAdapter().parse(Data(#"{"type":"transcript.completed","text":"ok","seq":7}"#.utf8))
+        XCTAssertEqual(event?.kind, .completed)
+        XCTAssertEqual(event?.sequence, 7)
+    }
+
+    func testNonReplayProvidersAreExplicitlyExcludedFromRotation() {
+        XCTAssertTrue(ASRProviderID.openAIRealtime.supportsReplayAcknowledgements)
+        XCTAssertTrue(ASRProviderID.azureRealtime.supportsReplayAcknowledgements)
+        XCTAssertFalse(ASRProviderID.volcengineSeedASR.supportsReplayAcknowledgements)
+        XCTAssertFalse(ASRProviderID.qwen3RealtimeASR.supportsReplayAcknowledgements)
+        XCTAssertFalse(ASRProviderID.elevenLabsScribe.supportsReplayAcknowledgements)
+    }
+
     func testConverterSupports16KAnd24K() throws {
         let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4800)!

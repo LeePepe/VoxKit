@@ -110,8 +110,8 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                     guard let primary = successful.first else { throw RealtimeTranscriptionError.connectionFailed }
                     let activeID = primary.provider
                     let active = primary.attempt
-                    let backup = successful.dropFirst().first?.attempt
-                    let backupID = successful.dropFirst().first?.provider
+                    var backup = successful.dropFirst().first?.attempt
+                    var backupID = successful.dropFirst().first?.provider
                     try await rotation.attach(language: language.identifier, attempt: active, alreadyStarted: true)
                     let watchdog = Task { [rotation, continuation, fallback] in
                         await rotation.runWatchdog(language: language.identifier, factory: { make(activeID) }) {
@@ -122,10 +122,16 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                     defer { watchdog.cancel() }
                     var activeFailed = false
                     var backupSequences = Set<UInt64>()
+                    var backupHealthy = backup != nil
                     func sendToBackup(_ attempt: any RealtimeASRAttempt, _ pcm: Data, sequence: UInt64) async throws {
                         guard backupSequences.insert(sequence).inserted else { return }
                         do { try await attempt.send(pcm, sequence: sequence) }
                         catch { backupSequences.remove(sequence); throw error }
+                    }
+                    func markBackupFailed() {
+                        backupHealthy = false
+                        backup = nil
+                        backupID = nil
                     }
                     do {
                         for try await snapshot in stream {
@@ -145,7 +151,10 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                                     guard let backup else { throw error }
                                     try await sendToBackup(backup, chunk, sequence: sequence)
                                 }
-                                if let backup { try? await sendToBackup(backup, chunk, sequence: sequence) }
+                                if let backup, backupHealthy {
+                                    do { try await sendToBackup(backup, chunk, sequence: sequence) }
+                                    catch { markBackupFailed() }
+                                }
                             }
                         }
                         let tail = try converter.finish()
@@ -161,7 +170,10 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                                     fallback.call()
                                     if let backup { try await sendToBackup(backup, tail, sequence: sequence) } else { throw error }
                                 }
-                                if let backup { try? await sendToBackup(backup, tail, sequence: sequence) }
+                                if let backup, backupHealthy {
+                                    do { try await sendToBackup(backup, tail, sequence: sequence) }
+                                    catch { markBackupFailed() }
+                                }
                             }
                         }
                         let result: String
