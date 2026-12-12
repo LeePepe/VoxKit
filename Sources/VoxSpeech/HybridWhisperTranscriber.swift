@@ -119,8 +119,8 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
 
 extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving, MultiRecognizerSpeechSource {
 
-    var sessionFinalizationPolicy: SpeechFinalizationPolicy { .directAppleFallback }
-    func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) { recording.setFinalizationPolicy(policy, id: id) }
+    package var sessionFinalizationPolicy: SpeechFinalizationPolicy { .directAppleFallback }
+    package func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) { recording.setFinalizationPolicy(policy, id: id) }
 
     public var isSpeechAvailable: Bool { hasSpeechPermission && speechRecognizerProvider.isAvailable }
     public var providerKind: ASRProviderType { .whisper }
@@ -180,7 +180,7 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
         recognitionRequest = request
         let realtime = makeRealtime(language: language, id: id)
         try recording.attach(realtime.0, id: id, cancelRealtime: realtime.1)
-        try await recorder.startIfAllowed(shouldStart: { [recording] in recording.isStarting(id) }) {
+        try await recorder.startIfAllowed(shouldStart: { [recording] in recording.isStarting(id) }) { buffer in
             request.append(buffer)
             realtime.0?.append(buffer)
         }

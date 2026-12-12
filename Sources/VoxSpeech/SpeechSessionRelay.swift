@@ -50,6 +50,8 @@ package protocol SessionDriving: SpeechSessionSource {
 }
 
 extension SessionDriving {
+    package var sessionFinalizationPolicy: SpeechFinalizationPolicy { .directAppleFallback }
+    package func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) {}
     package var finishesRelayOnStopReturn: Bool { false }
     package func captureDeviceStates() -> AsyncStream<AudioCaptureState> { captureStates() }
     package func interruptCapture() async {

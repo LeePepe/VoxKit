@@ -12,7 +12,7 @@ public enum SpeechFinalizationPolicy: Sendable, Equatable {
     case workflowBatchOwned
 }
 
-public protocol SpeechFinalizationPolicySetting: AnyObject, Sendable {
+package protocol SpeechFinalizationPolicySetting: AnyObject, Sendable {
     func setFinalizationPolicy(_ policy: SpeechFinalizationPolicy)
 }
 
