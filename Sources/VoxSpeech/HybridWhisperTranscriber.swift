@@ -165,6 +165,7 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
         catch {
             if let snapshot = recording.session(id) { try? await discardRecording(snapshot) }
             recording.complete(id)
+            finalizationPolicyMutex.withLock { $0 = .directAppleFallback }
             throw error
         }
     }
@@ -255,11 +256,13 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
         case .cancelStart(let session):
             await session.realtime?.cancel()
             await recording.waitForCleanup(session.id)
+            finalizationPolicyMutex.withLock { $0 = .directAppleFallback }
         case .finish(let session):
             await finishRecording(session)
         case .discard(let session):
             try? await discardRecording(session)
             recording.complete(session.id)
+            finalizationPolicyMutex.withLock { $0 = .directAppleFallback }
         }
     }
 
