@@ -192,9 +192,18 @@ final class HybridRecordingLifecycle: Sendable {
     }
 
     @discardableResult
-    func setFinalizationPolicyIfCurrent(_ policy: SpeechFinalizationPolicy, id: UUID, relayID: UUID? = nil) -> Bool {
+    func setFinalizationPolicyIfCurrent(_ policy: SpeechFinalizationPolicy, id: UUID) -> Bool {
         state.withLock { state in
-            guard state.session?.id == id, relayID == nil || state.session?.relayID == relayID else { return false }
+            guard state.session?.id == id else { return false }
+            state.session?.finalizationPolicy = policy
+            return true
+        }
+    }
+
+    @discardableResult
+    func setFinalizationPolicyForRelay(_ policy: SpeechFinalizationPolicy, relayID: UUID) -> Bool {
+        state.withLock { state in
+            guard state.session?.relayID == relayID else { return false }
             state.session?.finalizationPolicy = policy
             return true
         }
