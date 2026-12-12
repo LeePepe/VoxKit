@@ -215,30 +215,25 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         guard let secondary = await coordinator.successful(excluding: activeID).first,
                               secondary.0 != retiredBackupID else { return }
                         do { try await installBackup(secondary) }
-                        catch {
-                            await health.recordFailure(for: secondary.0)
-                            await coordinator.retire(secondary.0)
-                            await secondary.1.cancel()
-                            backupSequences.removeAll()
-                            retiredBackupID = secondary.0
-                        }
+                        catch { await retireBackup(secondary.0, secondary.1) }
                     }
                     func sendToBackup(_ attempt: any RealtimeASRAttempt, _ pcm: Data, sequence: UInt64) async throws {
                         guard backupSequences.insert(sequence).inserted else { return }
                         do { try await attempt.send(pcm, sequence: sequence) }
                         catch { backupSequences.remove(sequence); throw error }
                     }
+                    func retireBackup(_ provider: ASRProviderID, _ attempt: (any RealtimeASRAttempt)? = nil) async {
+                        await health.recordFailure(for: provider)
+                        await coordinator.retire(provider)
+                        await attempt?.cancel()
+                        retiredBackupID = provider
+                        backupSequences.removeAll()
+                    }
                     func markBackupFailed() async {
-                        if let backupID {
-                            await health.recordFailure(for: backupID)
-                            await coordinator.retire(backupID)
-                            retiredBackupID = backupID
-                        }
-                        await backup?.cancel()
+                        if let backupID { await retireBackup(backupID, backup) }
                         backupHealthy = false
                         backup = nil
                         backupID = nil
-                        backupSequences.removeAll()
                     }
                     do {
                         await refreshBackup()
@@ -259,7 +254,11 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                                     fallback.call()
                                     if backup == nil {
                                         let secondary = try await coordinator.waitForAdditional(excluding: activeID)
-                                        try await installBackup(secondary)
+                                        do { try await installBackup(secondary) }
+                                        catch {
+                                            await retireBackup(secondary.0, secondary.1)
+                                            throw error
+                                        }
                                     }
                                     guard let backup else { throw error }
                                     try await sendToBackup(backup, chunk, sequence: sequence)
@@ -283,7 +282,11 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                                     fallback.call()
                                     if backup == nil {
                                         let secondary = try await coordinator.waitForAdditional(excluding: activeID)
-                                        try await installBackup(secondary)
+                                        do { try await installBackup(secondary) }
+                                        catch {
+                                            await retireBackup(secondary.0, secondary.1)
+                                            throw error
+                                        }
                                     }
                                     if let backup { try await sendToBackup(backup, tail, sequence: sequence) }
                                     else { throw error }
