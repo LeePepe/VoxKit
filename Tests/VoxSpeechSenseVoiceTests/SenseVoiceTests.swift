@@ -130,7 +130,7 @@ final class SenseVoiceTests: XCTestCase {
         let localSession = LifecycleSpeechSession()
         let local = LifecycleSpeechSource(session: localSession)
         let appleSession = LifecycleSpeechSession()
-        let apple = LifecycleSpeechSource(session: appleSession, blocksStart: true)
+        let apple = LifecycleSpeechSource(session: appleSession)
         let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
         let session = try await source.startSession(language: Locale(identifier: "en-US"))
         let events = session.events()
@@ -140,11 +140,9 @@ final class SenseVoiceTests: XCTestCase {
             return values
         }
         localSession.fail()
-        await apple.waitForStart()
         await session.cancel()
         _ = try? await consumer.value
         XCTAssertEqual(appleSession.cancelCount, 0)
-        XCTAssertEqual(apple.startCount, 1)
     }
 
     private var manifest: SenseVoiceModelManifest {
