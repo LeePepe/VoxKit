@@ -53,7 +53,9 @@ private struct TestFailure: Error {}
 
 final class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, QuickRecordingReleaseControlling, @unchecked Sendable {
     let session: LifecycleSpeechSession
-    private(set) var startCount = 0
+    private let counters = Mutex((starts: 0, cancellations: 0))
+    var startCount: Int { counters.withLock { $0.starts } }
+    var startCancellationCount: Int { counters.withLock { $0.cancellations } }
     private(set) var prepareCount = 0
     private(set) var freezeCount = 0
     private(set) var completeCount = 0
@@ -83,14 +85,15 @@ final class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProvidi
     func captureStates() -> AsyncStream<AudioCaptureState> { AsyncStream { $0.finish() } }
     func audioLevels() -> AsyncStream<Float> { AsyncStream { $0.finish() } }
     func startSession(language: Locale) async throws -> any SpeechSession {
-        startCount += 1
-        startSignal.yield(())
+        counters.withLock { $0.starts += 1 }
         if blocksStart {
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
                     gate.withLock { $0 = continuation }
+                    startSignal.yield(())
                 }
             } onCancel: {
+                counters.withLock { $0.cancellations += 1 }
                 guard !ignoresCancellation else { return }
                 let continuation = gate.withLock { value in
                     defer { value = nil }
