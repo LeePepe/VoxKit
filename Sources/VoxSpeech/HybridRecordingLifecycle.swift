@@ -11,6 +11,7 @@ final class HybridRecordingLifecycle: Sendable {
         var cloudText = ""
         var realtime: (any RealtimePipelining)?
         var cancelRealtime: (@Sendable () async -> Void)?
+        var finalizationPolicy: SpeechFinalizationPolicy = .directAppleFallback
         var isQuick = false
         var hasRecognizedSpeech = false
         var release: QuickRecordingReleaseSnapshot?
@@ -179,6 +180,13 @@ final class HybridRecordingLifecycle: Sendable {
         state.withLock {
             $0.session?.id == id && $0.phase != .cancelling &&
                 $0.session?.release?.hasRecognizedSpeech != false
+        }
+    }
+
+    func setFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) {
+        state.withLock { state in
+            guard state.session?.id == id else { return }
+            state.session?.finalizationPolicy = policy
         }
     }
 

@@ -190,7 +190,10 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         } else {
                             result = try await rotation.finish()
                             await health.recordSuccess(for: activeID)
-                            if let backup { _ = try? await backup.finish() }
+                            if let backup {
+                                do { _ = try await backup.finish() }
+                                catch { if let backupID { await health.recordFailure(for: backupID) } }
+                            }
                         }
                         await teardown()
                         return result

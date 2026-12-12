@@ -24,6 +24,7 @@ public protocol RealtimeProtocolAdapter: Sendable {
     func audioFrame(_ pcm16: Data, sequence: UInt64) -> RealtimeWireFrame
     func commitFrames() -> [RealtimeWireFrame]
     func parse(_ frame: Data) throws -> RealtimeProtocolEvent?
+    func acknowledgementSequence(from event: RealtimeProtocolEvent) -> UInt64?
 }
 
 public extension RealtimeProtocolAdapter {
