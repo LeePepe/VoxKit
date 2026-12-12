@@ -35,6 +35,7 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
     package static func transcribe(context: WorkflowNodeContext) async throws -> WorkflowNodeValue {
         let session: any SpeechSession
         if case .speechSession(let supplied) = context.inputs.first {
+            supplied.setFinalizationPolicy(.workflowBatchOwned)
             session = WorkflowOwnedSpeechSession(supplied)
         } else if case .audio(let capture) = context.inputs.first {
             session = WorkflowOwnedSpeechSession(try await capture.session(for: context.node.kind))

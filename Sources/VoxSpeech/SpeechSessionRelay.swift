@@ -38,6 +38,8 @@ package final class SpeechSessionRelay: Sendable {
 
 package protocol SessionDriving: SpeechSessionSource {
     var sessionRelay: SpeechSessionRelay { get }
+    var sessionFinalizationPolicy: SpeechFinalizationPolicy { get }
+    func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID)
     var finishesRelayOnStopReturn: Bool { get }
     func start(language: Locale) async throws
     func stop() async
@@ -70,7 +72,7 @@ extension SessionDriving {
     }
 }
 
-private final class DrivenSpeechSession: SpeechSession {
+private final class DrivenSpeechSession: SpeechSession, SpeechFinalizationPolicySetting {
     private let source: any SessionDriving
     private let id: UUID
     private let stream: AsyncThrowingStream<TranscriptionEvent, Error>
@@ -103,6 +105,8 @@ private final class DrivenSpeechSession: SpeechSession {
         }
     }
     deinit { levels.cancel(); interruptions.cancel() }
+    var finalizationPolicy: SpeechFinalizationPolicy { source.sessionFinalizationPolicy }
+    func setFinalizationPolicy(_ policy: SpeechFinalizationPolicy) { source.setSessionFinalizationPolicy(policy, id: id) }
     func events() -> AsyncThrowingStream<TranscriptionEvent, Error> { stream }
     func pause() async { if source.sessionRelay.isCurrent(id) { await source.pause() } }
     func resume() async { if source.sessionRelay.isCurrent(id) { await source.resume() } }

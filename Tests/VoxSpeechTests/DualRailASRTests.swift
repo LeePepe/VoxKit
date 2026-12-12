@@ -162,6 +162,7 @@ final class DualRailASRTests: XCTestCase {
     private struct FailingAttempt: RealtimeASRAttempt {
         func start(language: String) async throws { throw RealtimeTranscriptionError.connectionFailed }
         func send(_ pcm: Data) async throws {}
+        func send(_ pcm: Data, sequence: UInt64) async throws {}
         func finish() async throws -> String { throw RealtimeTranscriptionError.connectionFailed }
         func cancel() async {}
     }

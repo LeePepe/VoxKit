@@ -12,6 +12,10 @@ public enum SpeechFinalizationPolicy: Sendable, Equatable {
     case workflowBatchOwned
 }
 
+public protocol SpeechFinalizationPolicySetting: AnyObject, Sendable {
+    func setFinalizationPolicy(_ policy: SpeechFinalizationPolicy)
+}
+
 public protocol SpeechSession: Sendable {
     var finalizationPolicy: SpeechFinalizationPolicy { get }
     func events() -> AsyncThrowingStream<TranscriptionEvent, Error>

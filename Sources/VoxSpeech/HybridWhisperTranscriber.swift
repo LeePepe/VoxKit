@@ -119,6 +119,8 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
 
 extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving, MultiRecognizerSpeechSource {
 
+    var sessionFinalizationPolicy: SpeechFinalizationPolicy { .directAppleFallback }
+    func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) { recording.setFinalizationPolicy(policy, id: id) }
 
     public var isSpeechAvailable: Bool { hasSpeechPermission && speechRecognizerProvider.isAvailable }
     public var providerKind: ASRProviderType { .whisper }
@@ -178,7 +180,7 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
         recognitionRequest = request
         let realtime = makeRealtime(language: language, id: id)
         try recording.attach(realtime.0, id: id, cancelRealtime: realtime.1)
-        try await recorder.startIfAllowed(shouldStart: { [recording] in recording.isStarting(id) }) { buffer in
+        try await recorder.startIfAllowed(shouldStart: { [recording] in recording.isStarting(id) }) {
             request.append(buffer)
             realtime.0?.append(buffer)
         }
@@ -296,10 +298,7 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
             if !useMerger { sessionRelay.send(.partial(result)) }
             sessionRelay.send(.final(result))
         } catch {
-            // Workflow-managed batch nodes must receive the failure so their own
-            // batch handler can publish its result. Standalone batch failures may
-            // fall back to the current Apple final, but only after batch throws.
-            if isWorkflowBatchFailure(error) {
+            if snapshot.finalizationPolicy == .workflowBatchOwned {
                 sessionRelay.finish(throwing: error)
             } else {
                 let appleFinal = appleSpeechText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -317,10 +316,6 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
         }
 
         try? await removeAudio(fileURL)
-    }
-
-    private func isWorkflowBatchFailure(_ error: any Error) -> Bool {
-        String(reflecting: error).contains("WorkflowRuntimeError")
     }
 
     private func transcribe(_ snapshot: HybridRecordingLifecycle.Session, fileURL: URL) async throws -> String {
