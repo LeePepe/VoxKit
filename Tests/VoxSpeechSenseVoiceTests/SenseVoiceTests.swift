@@ -33,6 +33,29 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(runtime.loadCount, 1)
     }
 
+    func testConcurrentEnginePrepareFailureCanRetryWithoutStaleCleanup() async throws {
+        let runtime = RetryRuntime()
+        let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: TestDownloader(), fileSystem: TestFileSystem())
+        let engine = SherpaOnnxSenseVoiceEngine(store: store, runtime: runtime)
+        let first = Task { try await engine.prepare() }
+        await runtime.waitForFirstLoad()
+        let second = Task { try await engine.prepare() }
+        await runtime.waitForSecondLoad()
+        runtime.failFirstLoad()
+        do { try await first.value; XCTFail("Expected first prepare failure") }
+        catch is CancellationError { XCTFail("First prepare unexpectedly cancelled") }
+        catch { }
+        do { try await second.value; XCTFail("Expected concurrent prepare failure") }
+        catch is CancellationError { XCTFail("Second prepare unexpectedly cancelled") }
+        catch { }
+        let retry = Task { try await engine.prepare() }
+        await runtime.waitForThirdLoad()
+        runtime.releaseThirdLoad()
+        try await retry.value
+        XCTAssertEqual(runtime.loadCount, 3)
+        XCTAssertEqual(engine.runtimeReadiness.modelLoadingState, .ready)
+    }
+
     func testEngineCancellationAfterRuntimeLoadCommitsCoherentReadiness() async throws {
         let runtime = CancellationRuntime()
         let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: TestDownloader(), fileSystem: TestFileSystem())
@@ -160,6 +183,19 @@ final class SenseVoiceTests: XCTestCase {
         for try await _ in session.events() {}
         XCTAssertEqual(local.startCount, 0)
         XCTAssertEqual(apple.startCount, 1)
+    }
+
+    func testPreparedAppleRailSurvivesStreamFinishingBeforeFreeze() async throws {
+        let local = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let apple = FakeSpeechSource(state: .ready, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        for try await _ in session.events() {}
+        let snapshot = try source.freezeQuickRecordingRelease()
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.quickReleaseCompletions, 0)
+        XCTAssertEqual(apple.quickReleaseCompletions, 1)
     }
 
     func testManifestRejectsPathComponentsAndDuplicates() async throws {
@@ -343,6 +379,52 @@ private final class CountingRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked Sen
     private let count = Mutex(0)
     var loadCount: Int { count.withLock { $0 } }
     func load(modelURL: URL, tokensURL: URL) async throws { count.withLock { $0 += 1 } }
+    func transcribe(pcm16: [Float], sampleRate: Int) async throws -> String { "ok" }
+}
+
+private final class RetryRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked Sendable {
+    private struct Failure: Error {}
+    private let count = Mutex(0)
+    private let signals: [(AsyncStream<Void>.Continuation, AsyncStream<Void>)]
+    private let continuations = Mutex<[CheckedContinuation<Void, Error>?]>([nil, nil, nil])
+
+    init() {
+        signals = (0..<3).map { _ in
+            let pair = AsyncStream<Void>.makeStream()
+            return (pair.continuation, pair.stream)
+        }
+    }
+
+    var loadCount: Int { count.withLock { $0 } }
+
+    func load(modelURL: URL, tokensURL: URL) async throws {
+        let index = count.withLock { value -> Int in defer { value += 1 }; return value }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            continuations.withLock { $0[index] = continuation }
+            signals[index].0.yield(())
+        }
+    }
+
+    func waitForFirstLoad() async { await wait(for: 0) }
+    func waitForSecondLoad() async { await wait(for: 1) }
+    func waitForThirdLoad() async { await wait(for: 2) }
+    func failFirstLoad() { resume(index: 0, error: Failure()) }
+    func releaseThirdLoad() { resume(index: 2) }
+
+    private func wait(for index: Int) async {
+        var iterator = signals[index].1.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    private func resume(index: Int, error: Error? = nil) {
+        let continuation = continuations.withLock { values in
+            defer { values[index] = nil }
+            return values[index]
+        }
+        if let error { continuation?.resume(throwing: error) }
+        else { continuation?.resume() }
+    }
+
     func transcribe(pcm16: [Float], sampleRate: Int) async throws -> String { "ok" }
 }
 

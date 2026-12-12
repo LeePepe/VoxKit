@@ -24,7 +24,8 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     }
 
     private var activeSource: any SpeechSessionSource {
-        rail.value == .local ? local : rail.value == .apple ? apple : preferredSource
+        let selected = rail.value ?? rail.prepared
+        return selected == .local ? local : selected == .apple ? apple : preferredSource
     }
 
     private func localSourceFailed(_ error: Error, selected: Rail) -> Bool {
@@ -42,7 +43,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     public func audioLevels() -> AsyncStream<Float> { activeSource.audioLevels() }
 
     public func startSession(language: Locale) async throws -> any SpeechSession {
-        let selected = rail.value ?? (preferredSource === (local as AnyObject) ? .local : .apple)
+        let selected = rail.value ?? rail.prepared ?? (preferredSource === (local as AnyObject) ? .local : .apple)
         let source: any SpeechSessionSource = selected == .local ? local : apple
         rail.value = selected
         do {
@@ -67,8 +68,15 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     public func prepareQuickRecording() throws {
         let source = preferredSource as? any QuickRecordingReleaseControlling
         let selected: Rail = source === (local as AnyObject) ? .local : .apple
+        do {
+            try source?.prepareQuickRecording()
+        } catch {
+            rail.clearCurrent()
+            rail.clearPrepared()
+            throw error
+        }
+        rail.setPrepared(selected)
         rail.value = selected
-        try source?.prepareQuickRecording()
     }
 
     public func freezeQuickRecordingRelease() throws -> QuickRecordingReleaseSnapshot {
@@ -89,6 +97,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         defer {
             rail.remove(snapshot.sessionID)
             rail.clearCurrent()
+            rail.clearPrepared()
         }
         try await source.completeQuickRecordingRelease(snapshot)
     }
@@ -98,12 +107,19 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
 }
 
 private final class RailState: Sendable {
-    private struct State: Sendable { var current: SenseVoiceAppleFallbackSource.Rail?; var releases: [UUID: SenseVoiceAppleFallbackSource.Rail] = [:] }
-    private let state = Mutex(State(current: nil))
+    private struct State: Sendable {
+        var current: SenseVoiceAppleFallbackSource.Rail?
+        var prepared: SenseVoiceAppleFallbackSource.Rail?
+        var releases: [UUID: SenseVoiceAppleFallbackSource.Rail] = [:]
+    }
+    private let state = Mutex(State(current: nil, prepared: nil))
     var value: SenseVoiceAppleFallbackSource.Rail? {
         get { state.withLock { $0.current } }
         set { state.withLock { $0.current = newValue } }
     }
+    var prepared: SenseVoiceAppleFallbackSource.Rail? { state.withLock { $0.prepared } }
+    func setPrepared(_ rail: SenseVoiceAppleFallbackSource.Rail) { state.withLock { $0.prepared = rail } }
+    func clearPrepared() { state.withLock { $0.prepared = nil } }
     func record(_ id: UUID, rail: SenseVoiceAppleFallbackSource.Rail) { state.withLock { $0.releases[id] = rail } }
     func recorded(_ id: UUID) -> SenseVoiceAppleFallbackSource.Rail? { state.withLock { $0.releases[id] } }
     func remove(_ id: UUID) { _ = state.withLock { $0.releases.removeValue(forKey: id) } }
