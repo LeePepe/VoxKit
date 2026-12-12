@@ -17,13 +17,3 @@ struct SenseVoiceBatchAdapter: BatchTranscribing, Sendable {
         }
     }
 }
-
-struct SenseVoiceFallbackMerger: TranscriptionMerger {
-    let merger: (any TranscriptionMerger)?
-
-    func merge(appleSpeech: String, whisper: String) async throws -> String {
-        guard !whisper.isEmpty else { return appleSpeech }
-        guard let merger else { return whisper }
-        return try await merger.merge(appleSpeech: appleSpeech, whisper: whisper)
-    }
-}

@@ -27,6 +27,10 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         rail.value == .local ? local : rail.value == .apple ? apple : preferredSource
     }
 
+    private func localSourceFailed(_ error: Error, selected: Rail) -> Bool {
+        selected == .local && !(error is CancellationError)
+    }
+
     public var providerKind: ASRProviderType { activeSource.providerKind }
     public var supportedLanguages: [Locale] { activeSource.supportedLanguages }
     public var isActive: Bool { activeSource.isActive }
@@ -45,7 +49,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             let session = try await source.startSession(language: language)
             return FallbackSpeechSession(primary: session, language: language, apple: apple, rail: rail)
         } catch {
-            guard selected == .local, !(error is CancellationError) else { throw error }
+            guard localSourceFailed(error, selected: selected) else { throw error }
             rail.value = .apple
             let session = try await apple.startSession(language: language)
             return FallbackSpeechSession(primary: session, language: language, apple: apple, rail: rail)
@@ -100,8 +104,34 @@ private final class IdleModelLoadingState: ModelLoadingStateProviding, Sendable 
 }
 
 private final class ActiveSpeechSession: Sendable {
-    let value: Mutex<(any SpeechSession)?>
-    init(_ session: any SpeechSession) { value = Mutex(session) }
+    private struct State: Sendable {
+        var session: (any SpeechSession)?
+        var tearingDown = false
+    }
+    private let state: Mutex<State>
+
+    init(_ session: any SpeechSession) { state = Mutex(State(session: session)) }
+
+    func current() -> (any SpeechSession)? { state.withLock { $0.session } }
+
+    func install(_ session: any SpeechSession) async -> Bool {
+        let accepted = state.withLock { state in
+            guard !state.tearingDown else { return false }
+            state.session = session
+            return true
+        }
+        if !accepted { await session.cancel() }
+        return accepted
+    }
+
+    func beginTeardown() -> (any SpeechSession)? {
+        state.withLock { state in
+            state.tearingDown = true
+            return state.session
+        }
+    }
+
+    func clear() { state.withLock { $0.session = nil } }
 }
 
 private final class FallbackSpeechSession: SpeechSession, Sendable {
@@ -128,14 +158,19 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
             } catch {
                 await primary.stop()
                 do {
-                    // The preview has already been forwarded as a partial event. Always
-                    // start Apple after a local failure so it can recover missing final audio.
-                    _ = latestPreview
                     let fallback = try await apple.startSession(language: language)
+                    guard await active.install(fallback) else {
+                        pair.continuation.finish()
+                        return
+                    }
                     rail.value = .apple
-                    active.value.withLock { $0 = fallback }
+                    if let latestPreview, !latestPreview.text.isEmpty {
+                        pair.continuation.yield(.partial(latestPreview))
+                    }
                     for try await event in fallback.events() { pair.continuation.yield(event) }
                     pair.continuation.finish()
+                } catch is CancellationError {
+                    pair.continuation.finish(throwing: CancellationError())
                 } catch { pair.continuation.finish(throwing: error) }
             }
         }
@@ -143,18 +178,19 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
 
     deinit { task.cancel() }
     func events() -> AsyncThrowingStream<TranscriptionEvent, Error> { stream }
-    func pause() async { await active.value.withLock { $0 }?.pause() }
-    func resume() async { await active.value.withLock { $0 }?.resume() }
+    func pause() async { await active.current()?.pause() }
+    func resume() async { await active.current()?.resume() }
     func stop() async {
-        task.cancel()
-        let session = active.value.withLock { $0 }
+        let session = active.beginTeardown()
         await session?.stop()
-        active.value.withLock { $0 = nil }
+        await task.value
+        active.clear()
     }
     func cancel() async {
-        task.cancel()
-        let session = active.value.withLock { $0 }
+        let session = active.beginTeardown()
         await session?.cancel()
-        active.value.withLock { $0 = nil }
+        task.cancel()
+        await task.value
+        active.clear()
     }
 }

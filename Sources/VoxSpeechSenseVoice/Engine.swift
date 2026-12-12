@@ -1,10 +1,28 @@
 import AVFoundation
 import Foundation
+import Synchronization
 import VoxCore
 
 public protocol SenseVoiceEngine: Sendable {
     func prepare() async throws
     func transcribe(pcm16: [Float], sampleRate: Double) async throws -> String
+}
+
+public protocol SenseVoiceRuntimeReadinessProviding: Sendable {
+    var runtimeReadiness: any ModelLoadingStateProviding { get }
+}
+
+public final class SenseVoiceRuntimeReadiness: ModelLoadingStateProviding, Sendable {
+    private let state = Mutex<ModelLoadingState>(.idle)
+    public init() {}
+    public var modelLoadingState: ModelLoadingState { state.withLock { $0 } }
+    public func modelLoadingStates() -> AsyncStream<ModelLoadingState> {
+        AsyncStream { continuation in
+            continuation.yield(modelLoadingState)
+            continuation.finish()
+        }
+    }
+    func update(_ value: ModelLoadingState) { state.withLock { $0 = value } }
 }
 
 public struct SenseVoicePCM16: Sendable, Equatable {
@@ -35,26 +53,43 @@ public protocol SherpaOnnxSenseVoiceRuntime: Sendable {
     func transcribe(pcm16: [Float], sampleRate: Int) async throws -> String
 }
 
-public actor SherpaOnnxSenseVoiceEngine: SenseVoiceEngine {
+public actor SherpaOnnxSenseVoiceEngine: SenseVoiceEngine, SenseVoiceRuntimeReadinessProviding {
     private let store: SenseVoiceModelStore
     private let runtime: (any SherpaOnnxSenseVoiceRuntime)?
-    private var prepared = false
+    private let readiness: SenseVoiceRuntimeReadiness
+    private var runtimeReady = false
+
+    public nonisolated let runtimeReadiness: any ModelLoadingStateProviding
 
     public init(store: SenseVoiceModelStore, runtime: (any SherpaOnnxSenseVoiceRuntime)? = nil) {
         self.store = store
         self.runtime = runtime
+        let readiness = SenseVoiceRuntimeReadiness()
+        self.readiness = readiness
+        self.runtimeReadiness = readiness
     }
 
     public func prepare() async throws {
         guard let runtime else { throw SenseVoiceEngineError.unavailable }
-        let paths = try await store.prepare()
-        try await runtime.load(modelURL: paths.modelURL, tokensURL: paths.tokensURL)
-        prepared = true
+        runtimeReady = false
+        readiness.update(.loading)
+        do {
+            let paths = try await store.prepare()
+            try await runtime.load(modelURL: paths.modelURL, tokensURL: paths.tokensURL)
+            runtimeReady = true
+            readiness.update(.ready)
+        } catch is CancellationError {
+            readiness.update(.idle)
+            throw CancellationError()
+        } catch {
+            readiness.update(.failed("runtime_load"))
+            throw error
+        }
     }
 
     public func transcribe(pcm16: [Float], sampleRate: Double) async throws -> String {
         guard let runtime else { throw SenseVoiceEngineError.unavailable }
-        guard prepared else { throw SenseVoiceEngineError.modelNotReady }
+        guard runtimeReady else { throw SenseVoiceEngineError.modelNotReady }
         let audio = try SenseVoicePCM16(samples: pcm16, sampleRate: sampleRate)
         return try await runtime.transcribe(pcm16: audio.samples, sampleRate: 16_000)
     }
@@ -68,10 +103,17 @@ public struct LinearSenseVoiceAudioConverter: SenseVoiceAudioConverting, Sendabl
     public init() {}
 
     public func convert(monoSamples: [Float], sampleRate: Double) throws -> [Float] {
-        guard sampleRate > 0, monoSamples.allSatisfy({ $0.isFinite }) else { throw SenseVoiceEngineError.invalidAudio }
+        guard sampleRate.isFinite, sampleRate > 0, monoSamples.allSatisfy({ $0.isFinite }) else {
+            throw SenseVoiceEngineError.invalidAudio
+        }
         guard !monoSamples.isEmpty else { return [] }
         if sampleRate == 16_000 { return monoSamples }
-        let outputCount = max(1, Int((Double(monoSamples.count) * 16_000 / sampleRate).rounded()))
+        let outputCountDouble = (Double(monoSamples.count) * 16_000 / sampleRate).rounded()
+        guard outputCountDouble.isFinite, outputCountDouble >= 1,
+              outputCountDouble <= Double(Int.max), outputCountDouble <= 10_000_000 else {
+            throw SenseVoiceEngineError.invalidAudio
+        }
+        let outputCount = Int(outputCountDouble)
         return (0..<outputCount).map { index in
             let sourcePosition = Double(index) * sampleRate / 16_000
             let lower = min(monoSamples.count - 1, Int(sourcePosition))
@@ -94,8 +136,11 @@ public struct SenseVoiceBatchTranscriber: Sendable {
     public func transcribe(audioFile: URL) async throws -> String {
         let file = try AVAudioFile(forReading: audioFile)
         let format = file.processingFormat
-        let frameCount = AVAudioFrameCount(file.length)
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
+        let fileLength = file.length
+        let maximumFrameCount: Int64 = 10_000_000
+        guard fileLength >= 0, fileLength <= Int64(maximumFrameCount),
+              let frameCount = AVAudioFrameCount(exactly: fileLength),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
               let channels = buffer.floatChannelData, format.channelCount > 0 else {
             throw SenseVoiceEngineError.invalidAudio
         }
