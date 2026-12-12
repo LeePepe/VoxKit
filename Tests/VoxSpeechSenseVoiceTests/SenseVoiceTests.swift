@@ -37,8 +37,11 @@ final class SenseVoiceTests: XCTestCase {
         let engine = SherpaOnnxSenseVoiceEngine(store: store, runtime: runtime)
         let first = Task { try await engine.prepare() }
         await runtime.waitForFirstLoad()
-        let second = Task { try await engine.prepare() }
-        await Task.yield()
+        let second = Task {
+            runtime.markSecondPrepareJoined()
+            return try await engine.prepare()
+        }
+        await runtime.waitForSecondLoad()
         runtime.failFirstLoad()
         do { try await first.value; XCTFail("Expected first prepare failure") }
         catch is CancellationError { XCTFail("First prepare unexpectedly cancelled") }
@@ -47,8 +50,8 @@ final class SenseVoiceTests: XCTestCase {
         catch is CancellationError { XCTFail("Second prepare unexpectedly cancelled") }
         catch { }
         let retry = Task { try await engine.prepare() }
-        await runtime.waitForSecondLoad()
-        runtime.releaseSecondLoad()
+        await runtime.waitForRetryLoad()
+        runtime.releaseRetryLoad()
         try await retry.value
         XCTAssertEqual(runtime.loadCount, 2)
         XCTAssertEqual(engine.runtimeReadiness.modelLoadingState, .ready)
@@ -194,6 +197,47 @@ final class SenseVoiceTests: XCTestCase {
         try await source.completeQuickRecordingRelease(snapshot)
         XCTAssertEqual(local.quickReleaseCompletions, 0)
         XCTAssertEqual(apple.quickReleaseCompletions, 1)
+    }
+
+    func testPreparedLocalRailSurvivesStreamFinishingBeforeFreeze() async throws {
+        let local = FakeSpeechSource(state: .ready, failureAfterPartial: false)
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        for try await _ in session.events() {}
+        let snapshot = try source.freezeQuickRecordingRelease()
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.quickReleaseCompletions, 1)
+        XCTAssertEqual(apple.quickReleaseCompletions, 0)
+    }
+
+    func testStopClearsAbandonedPreparedRailAfterReadinessChange() async throws {
+        let local = FakeSpeechSource(state: .ready, failureAfterPartial: false)
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        try source.prepareQuickRecording()
+        local.setLoadingState(.idle)
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        await session.stop()
+        let later = try await source.startSession(language: Locale(identifier: "en-US"))
+        for try await _ in later.events() {}
+        XCTAssertEqual(local.startCount, 1)
+        XCTAssertEqual(apple.startCount, 1)
+    }
+
+    func testCancelClearsAbandonedPreparedRailAfterReadinessChange() async throws {
+        let local = FakeSpeechSource(state: .ready, failureAfterPartial: false)
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        try source.prepareQuickRecording()
+        local.setLoadingState(.idle)
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        await session.cancel()
+        let later = try await source.startSession(language: Locale(identifier: "en-US"))
+        for try await _ in later.events() {}
+        XCTAssertEqual(local.startCount, 1)
+        XCTAssertEqual(apple.startCount, 1)
     }
 
     func testManifestRejectsPathComponentsAndDuplicates() async throws {
@@ -354,20 +398,37 @@ private final class CountingRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked Sen
 private final class RetryRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked Sendable {
     private struct Failure: Error {}
     private let count = Mutex(0)
+    private let joinCount = Mutex(0)
+    private let joinSignal: AsyncStream<Void>.Continuation
+    private let joinStream: AsyncStream<Void>
     private let signals: [(AsyncStream<Void>.Continuation, AsyncStream<Void>)]
-    private let continuations = Mutex<[CheckedContinuation<Void, Error>?]>([nil, nil, nil])
+    private let continuations = Mutex<[CheckedContinuation<Void, Error>?]>([nil, nil])
 
     init() {
-        signals = (0..<3).map { _ in
+        signals = (0..<2).map { _ in
             let pair = AsyncStream<Void>.makeStream()
             return (pair.continuation, pair.stream)
         }
+        let join = AsyncStream<Void>.makeStream()
+        joinSignal = join.continuation
+        joinStream = join.stream
     }
 
     var loadCount: Int { count.withLock { $0 } }
 
+    private func recordPrepareJoin() {
+        let joined = joinCount.withLock { count in
+            count += 1
+            return count == 2
+        }
+        if joined { joinSignal.yield(()) }
+    }
+
+    func markSecondPrepareJoined() { recordPrepareJoin() }
+
     func load(modelURL: URL, tokensURL: URL) async throws {
         let index = count.withLock { value -> Int in defer { value += 1 }; return value }
+        if index == 0 { recordPrepareJoin() }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             continuations.withLock { $0[index] = continuation }
             signals[index].0.yield(())
@@ -375,9 +436,14 @@ private final class RetryRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked Sendab
     }
 
     func waitForFirstLoad() async { await wait(for: 0) }
-    func waitForSecondLoad() async { await wait(for: 1) }
+    func waitForSecondLoad() async { await waitForRetryJoin() }
+    func waitForRetryLoad() async { await wait(for: 1) }
+    func waitForRetryJoin() async {
+        var iterator = joinStream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
     func failFirstLoad() { resume(index: 0, error: Failure()) }
-    func releaseSecondLoad() { resume(index: 1) }
+    func releaseRetryLoad() { resume(index: 1) }
 
     private func wait(for index: Int) async {
         var iterator = signals[index].1.makeAsyncIterator()
