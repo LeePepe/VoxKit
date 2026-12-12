@@ -217,7 +217,10 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         do { try await installBackup(secondary) }
                         catch {
                             await health.recordFailure(for: secondary.0)
+                            await coordinator.retire(secondary.0)
                             await secondary.1.cancel()
+                            backupSequences.removeAll()
+                            retiredBackupID = secondary.0
                         }
                     }
                     func sendToBackup(_ attempt: any RealtimeASRAttempt, _ pcm: Data, sequence: UInt64) async throws {
