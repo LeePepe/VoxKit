@@ -7,11 +7,15 @@ import VoxSpeech
 final class FakeSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, QuickRecordingReleaseControlling, @unchecked Sendable {
     private let loadingState: Mutex<ModelLoadingState>
     let failureAfterPartial: Bool
+    let emitPreviewBeforeFailure: Bool
+    let startError: Error?
     var quickReleaseCompletions = 0
     var startCount = 0
-    init(state: ModelLoadingState, failureAfterPartial: Bool) {
+    init(state: ModelLoadingState, failureAfterPartial: Bool, emitPreviewBeforeFailure: Bool = true, startError: Error? = nil) {
         loadingState = Mutex(state)
         self.failureAfterPartial = failureAfterPartial
+        self.emitPreviewBeforeFailure = emitPreviewBeforeFailure
+        self.startError = startError
     }
     func setLoadingState(_ state: ModelLoadingState) { loadingState.withLock { $0 = state } }
     var providerKind: ASRProviderType { .custom }
@@ -25,7 +29,8 @@ final class FakeSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, Q
     func audioLevels() -> AsyncStream<Float> { AsyncStream { $0.finish() } }
     func startSession(language: Locale) async throws -> any SpeechSession {
         startCount += 1
-        return FakeSpeechSession(failureAfterPartial: failureAfterPartial)
+        if let startError { throw startError }
+        return FakeSpeechSession(failureAfterPartial: failureAfterPartial, emitPreviewBeforeFailure: emitPreviewBeforeFailure)
     }
     var modelLoadingState: ModelLoadingState { loadingState.withLock { $0 } }
     func modelLoadingStates() -> AsyncStream<ModelLoadingState> {
@@ -39,10 +44,16 @@ final class FakeSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, Q
 
 private final class FakeSpeechSession: SpeechSession, @unchecked Sendable {
     let failureAfterPartial: Bool
-    init(failureAfterPartial: Bool) { self.failureAfterPartial = failureAfterPartial }
+    let emitPreviewBeforeFailure: Bool
+    init(failureAfterPartial: Bool, emitPreviewBeforeFailure: Bool = true) {
+        self.failureAfterPartial = failureAfterPartial
+        self.emitPreviewBeforeFailure = emitPreviewBeforeFailure
+    }
     func events() -> AsyncThrowingStream<TranscriptionEvent, Error> {
         AsyncThrowingStream { continuation in
-            continuation.yield(.partial(.init(text: failureAfterPartial ? "live preview" : "apple preview", type: .partial)))
+            if !failureAfterPartial || emitPreviewBeforeFailure {
+                continuation.yield(.partial(.init(text: failureAfterPartial ? "live preview" : "apple preview", type: .partial)))
+            }
             if failureAfterPartial { continuation.finish(throwing: TestFailure()) }
             else {
                 continuation.yield(.final(.init(text: "apple final", type: .final)))

@@ -135,6 +135,10 @@
         "VoxSpeechSenseVoice/Fallback.swift",
         "VoxSpeechSenseVoice/HybridTranscriber.swift",
         "VoxSpeechSenseVoice/ModelStore.swift"
+      ],
+      "test_files": [
+        "Tests/VoxSpeechSenseVoiceTests/FallbackTestSupport.swift",
+        "Tests/VoxSpeechSenseVoiceTests/SenseVoiceTests.swift"
       ]
     },
     "VoxWorkflowSenseVoice": {

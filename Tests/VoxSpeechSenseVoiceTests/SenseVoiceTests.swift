@@ -73,6 +73,27 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(runtime.loadCount, 1)
     }
 
+    func testCancelledSecondaryPrepareWaiterDoesNotReturnReadySuccessfully() async throws {
+        let runtime = CancellationRuntime()
+        let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: TestDownloader(), fileSystem: TestFileSystem())
+        let engine = SherpaOnnxSenseVoiceEngine(store: store, runtime: runtime)
+        let first = Task { try await engine.prepare() }
+        await runtime.waitForLoad()
+        let second = Task {
+            try await engine.prepareForTesting(existingLoadObserved: { runtime.recordSecondaryJoin() })
+        }
+        await runtime.waitForSecondaryJoin()
+        second.cancel()
+        runtime.releaseLoad()
+        try await first.value
+        do {
+            try await second.value
+            XCTFail("Expected secondary cancellation")
+        } catch is CancellationError {}
+        XCTAssertEqual(engine.runtimeReadiness.modelLoadingState, .ready)
+        XCTAssertEqual(runtime.loadCount, 1)
+    }
+
     func testStoreUsesRealTemporaryDirectoryAndReusesVerifiedActivation() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("sensevoice-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -248,6 +269,49 @@ final class SenseVoiceTests: XCTestCase {
         }
     }
 
+    func testURLSessionDownloadFailureDoesNotLeakSignedQuery() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SignedQueryFailingURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let source = URL(string: "https://example.invalid/model?sig=private-signed-query")!
+        do {
+            try await URLSessionSenseVoiceModelDownloader(session: session).download(
+                from: source,
+                to: URL(fileURLWithPath: "/sensevoice-destination"),
+                progress: { _, _ in }
+            )
+            XCTFail("Expected download failure")
+        } catch let error as SenseVoiceModelStoreError {
+            XCTAssertEqual(error, .downloadFailed)
+            XCTAssertFalse(String(describing: error).contains("private-signed-query"))
+        }
+    }
+
+    func testURLSessionDownloadPreservesCancelledURLError() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CancelledURLProtocol.self]
+        do {
+            try await URLSessionSenseVoiceModelDownloader(session: URLSession(configuration: configuration)).download(
+                from: URL(string: "https://example.invalid/model")!,
+                to: URL(fileURLWithPath: "/sensevoice-destination"),
+                progress: { _, _ in }
+            )
+            XCTFail("Expected cancellation")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .cancelled)
+        }
+    }
+
+    func testURLSessionDownloadPreservesCancellationError() async throws {
+        let downloader = ThrowingDownloader(error: CancellationError())
+        do {
+            try await downloader.download(from: URL(string: "https://example.invalid/model")!,
+                                           to: URL(fileURLWithPath: "/sensevoice-destination"),
+                                           progress: { _, _ in })
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+    }
+
     func testBadChecksumDoesNotBecomeReady() async throws {
         let fileSystem = TestFileSystem(modelHash: String(repeating: "c", count: 64))
         let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: TestDownloader(), fileSystem: fileSystem)
@@ -297,7 +361,7 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(local.startCount, 1)
     }
 
-    func testMidRecordingFreezeKeepsAppleRailThroughLocalRecovery() async throws {
+    func testPreparedLocalRailRemainsLocalWhenRecoveryPublishesLatestPreview() async throws {
         let local = FakeSpeechSource(state: .ready, failureAfterPartial: true)
         let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
         let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
@@ -310,6 +374,35 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(local.quickReleaseCompletions, 1)
         XCTAssertEqual(apple.quickReleaseCompletions, 0)
         XCTAssertEqual(apple.startCount, 0)
+    }
+
+    func testStreamRecoveryTransfersPreparedRailToAppleBeforeFinishedStreamFreeze() async throws {
+        let local = FakeSpeechSource(state: .ready, failureAfterPartial: true, emitPreviewBeforeFailure: false)
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        for try await _ in session.events() {}
+        let snapshot = try source.freezeQuickRecordingRelease()
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.quickReleaseCompletions, 0)
+        XCTAssertEqual(apple.quickReleaseCompletions, 1)
+        XCTAssertEqual(apple.startCount, 1)
+    }
+
+    func testStartupFallbackTransfersPreparedRailToAppleBeforeFinishedStreamFreeze() async throws {
+        let local = FakeSpeechSource(state: .ready, failureAfterPartial: false, startError: NSError(domain: "startup", code: 1))
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        for try await _ in session.events() {}
+        let snapshot = try source.freezeQuickRecordingRelease()
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.quickReleaseCompletions, 0)
+        XCTAssertEqual(apple.quickReleaseCompletions, 1)
+        XCTAssertEqual(local.startCount, 1)
+        XCTAssertEqual(apple.startCount, 1)
     }
 
     func testFallbackStopDrainsFinalBeforeReturning() async throws {
@@ -461,12 +554,17 @@ private final class CancellationRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked
     private let count = Mutex(0)
     private let loadSignal: AsyncStream<Void>.Continuation
     private let loadStream: AsyncStream<Void>
+    private let secondarySignal: AsyncStream<Void>.Continuation
+    private let secondaryStream: AsyncStream<Void>
     private let release: Mutex<CheckedContinuation<Void, Never>?>
 
     init() {
         let pair = AsyncStream<Void>.makeStream()
         loadSignal = pair.continuation
         loadStream = pair.stream
+        let secondary = AsyncStream<Void>.makeStream()
+        secondarySignal = secondary.continuation
+        secondaryStream = secondary.stream
         release = Mutex(nil)
     }
 
@@ -482,6 +580,13 @@ private final class CancellationRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked
 
     func waitForLoad() async {
         var iterator = loadStream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    func recordSecondaryJoin() { secondarySignal.yield(()) }
+
+    func waitForSecondaryJoin() async {
+        var iterator = secondaryStream.makeAsyncIterator()
         _ = await iterator.next()
     }
 
@@ -507,6 +612,31 @@ private final class ManifestDownloader: SenseVoiceModelDownloading, @unchecked S
         guard let data = files[source.absoluteString] else { throw SenseVoiceModelStoreError.unavailable }
         try data.write(to: destination, options: .atomic)
         progress(Int64(data.count), Int64(data.count))
+    }
+}
+
+private final class SignedQueryFailingURLProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let error = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotConnectToHost,
+                            userInfo: ["failingURL": request.url as Any])
+        client?.urlProtocol(self, didFailWithError: error)
+    }
+    override func stopLoading() {}
+}
+
+private final class CancelledURLProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { client?.urlProtocol(self, didFailWithError: URLError(.cancelled)) }
+    override func stopLoading() {}
+}
+
+private struct ThrowingDownloader: SenseVoiceModelDownloading {
+    let error: Error
+    func download(from source: URL, to destination: URL, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
+        throw error
     }
 }
 

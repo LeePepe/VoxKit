@@ -55,6 +55,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                 rail.clearPrepared()
                 throw error
             }
+            rail.transferPrepared(from: .local, to: .apple)
             rail.value = .apple
             do {
                 let session = try await apple.startSession(language: language)
@@ -122,6 +123,12 @@ private final class RailState: Sendable {
     var prepared: SenseVoiceAppleFallbackSource.Rail? { state.withLock { $0.prepared } }
     func setPrepared(_ rail: SenseVoiceAppleFallbackSource.Rail) { state.withLock { $0.prepared = rail } }
     func clearPrepared() { state.withLock { $0.prepared = nil } }
+    func transferPrepared(from source: SenseVoiceAppleFallbackSource.Rail, to target: SenseVoiceAppleFallbackSource.Rail) {
+        state.withLock { state in
+            guard state.prepared == source else { return }
+            state.prepared = target
+        }
+    }
     func record(_ id: UUID, rail: SenseVoiceAppleFallbackSource.Rail) { state.withLock { $0.releases[id] = rail } }
     func recorded(_ id: UUID) -> SenseVoiceAppleFallbackSource.Rail? { state.withLock { $0.releases[id] } }
     func remove(_ id: UUID) { _ = state.withLock { $0.releases.removeValue(forKey: id) } }
@@ -233,6 +240,7 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
                     pair.continuation.finish()
                     return
                 }
+                rail.transferPrepared(from: .local, to: .apple)
                 do {
                     let recovery = Task { () throws -> any SpeechSession in
                         try await apple.startSession(language: language)

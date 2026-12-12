@@ -76,7 +76,10 @@ public actor SherpaOnnxSenseVoiceEngine: SenseVoiceEngine, SenseVoiceRuntimeRead
 
     private func prepare(existingLoadObserved: (@Sendable () -> Void)?) async throws {
         guard let runtime else { throw SenseVoiceEngineError.unavailable }
-        if runtimeReady { return }
+        if runtimeReady {
+            try Task.checkCancellation()
+            return
+        }
 
         let generation: UInt64
         let task: Task<Void, Error>
@@ -114,7 +117,10 @@ public actor SherpaOnnxSenseVoiceEngine: SenseVoiceEngine, SenseVoiceRuntimeRead
             throw error
         }
         guard loadTask?.generation == generation else {
-            if runtimeReady { return }
+            if runtimeReady {
+                try Task.checkCancellation()
+                return
+            }
             throw SenseVoiceEngineError.modelNotReady
         }
         runtimeReady = true
