@@ -26,6 +26,145 @@ import VoxSpeech
     #expect(chunks == ["re", "fined"])
 }
 
+@Test func testQuickDictationAndFallbackChainRoundTrip() throws {
+    let quick = Preset.quickDictation
+    #expect(quick.refine.nodes.filter { $0.kind.rawValue.hasPrefix("analyze.") }.isEmpty)
+    #expect(!quick.refine.nodes.contains { $0.kind == .mergeLLM })
+    #expect(quick.speech.nodes.contains { if case .fallbackChain(let ids) = $0.onFailure { ids == ["azureBatch", "apple"] } else { false } })
+    let policy = FailurePolicy.fallbackChain(["first", "second"])
+    let data = try JSONEncoder().encode(policy)
+    #expect(try JSONDecoder().decode(FailurePolicy.self, from: data) == policy)
+}
+
+@Test func testQuickDictationUsesContextAndRawFallbackAfterStructuredValidation() async throws {
+    let calls = WorkflowCalls()
+    let runtime = WorkflowRuntime(configuration: workflowConfiguration(calls: calls, completionResult: "{\"text\":\"this output is far too divergent and should fall back to raw\"}"))
+    let request = RefinementRequest(text: "raw input", context: RefinementContext(secondaryTranscript: "left rail"))
+    let response = try await runtime.refine(request, preset: .quickDictation)
+    #expect(response.refinedText == request.text)
+    #expect(calls.values.contains { $0.contains("secondaryTranscript") && $0.contains("left rail") })
+}
+
+@Test func testFallbackChainCancellationDoesNotInvokeNextRecovery() async throws {
+    let calls = WorkflowCalls()
+    let registry = NodeRegistry()
+    registry.register(NodeSignature(kind: "test.cancel.chain", allowedEntries: [.speech], outputType: .text), handler: CancellationHandler(calls: calls))
+    registry.register(NodeSignature(kind: "test.record.chain", allowedEntries: [.speech], outputType: .text), handler: RecordingHandler(calls: calls))
+    let definition = WorkflowDefinition(entry: .speech, nodes: [
+        NodeSpec(id: "primary", kind: "test.cancel.chain", onFailure: .fallbackChain(["first", "second"])),
+        NodeSpec(id: "first", kind: "test.cancel.chain"),
+        NodeSpec(id: "second", kind: "test.record.chain", params: ["value": .string("unexpected")]),
+        NodeSpec(id: "output", kind: .outputText, inputs: [PortRef(nodeID: "primary", port: "text")])
+    ])
+    do {
+        _ = try await WorkflowRuntime(registry: registry).execute(definition)
+        Issue.record("expected cancellation")
+    } catch { #expect(error is CancellationError) }
+    #expect(calls.values == ["primary"])
+}
+
+@Test func testFallbackChainExecutesNextRecoveryNode() async throws {
+    let registry = NodeRegistry()
+    registry.register(NodeSignature(kind: "test.failure.chain", allowedEntries: [.speech], outputType: .text), handler: FailingHandler())
+    registry.register(NodeSignature(kind: "test.recovery.chain", allowedEntries: [.speech], outputType: .text), handler: EchoHandler())
+    let definition = WorkflowDefinition(entry: .speech, nodes: [
+        NodeSpec(id: "first", kind: "test.failure.chain", onFailure: .fallbackChain(["second", "third"])),
+        NodeSpec(id: "second", kind: "test.failure.chain"),
+        NodeSpec(id: "third", kind: "test.recovery.chain", params: ["value": .string("recovered")]),
+        NodeSpec(id: "output", kind: .outputText, inputs: [PortRef(nodeID: "first", port: "text")])
+    ])
+    let events = try await WorkflowRuntime(registry: registry).execute(definition)
+    #expect(events.contains { if case .completed = $0 { true } else { false } })
+}
+
+@Test func testFallbackChainStopsWhenRecoveryIsCancelled() async throws {
+    let calls = WorkflowCalls()
+    let registry = NodeRegistry()
+    registry.register(NodeSignature(kind: "test.failure.primary", allowedEntries: [.speech], outputType: .text), handler: FailingHandler())
+    registry.register(NodeSignature(kind: "test.cancel.recovery", allowedEntries: [.speech], outputType: .text), handler: CancellationHandler(calls: calls))
+    registry.register(NodeSignature(kind: "test.record.recovery", allowedEntries: [.speech], outputType: .text), handler: RecordingHandler(calls: calls))
+    let definition = WorkflowDefinition(entry: .speech, nodes: [
+        NodeSpec(id: "primary", kind: "test.failure.primary", onFailure: .fallbackChain(["first", "second"])),
+        NodeSpec(id: "first", kind: "test.cancel.recovery"),
+        NodeSpec(id: "second", kind: "test.record.recovery", params: ["value": .string("unexpected")]),
+        NodeSpec(id: "output", kind: .outputText, inputs: [PortRef(nodeID: "primary", port: "text")])
+    ])
+    do {
+        _ = try await WorkflowRuntime(registry: registry).execute(definition)
+        Issue.record("expected cancellation")
+    } catch { #expect(error is CancellationError) }
+    #expect(calls.values == ["first"])
+}
+
+@Test func testQuickDictationSpeechHandsBothRailsToSingleRefineContext() async throws {
+    let calls = WorkflowCalls()
+    let runtime = WorkflowRuntime(configuration: workflowConfiguration(calls: calls, completionResult: "{\"text\":\"refined\"}"))
+    let response = try await runtime.quickDictation()
+    #expect(response.refinedText == "refined")
+    #expect(calls.values.contains("speech.apple"))
+    #expect(calls.values.contains("speech.azure.realtime"))
+    #expect(calls.values.contains { $0.contains("secondaryTranscript") && $0.contains("speech.apple") })
+}
+
+@Test func testQuickDictationUsesCloudPrimaryWhenAppleFails() async throws {
+    let calls = WorkflowCalls()
+    let runtime = WorkflowRuntime(configuration: workflowConfiguration(calls: calls, appleFails: true, completionResult: "{\"text\":\"cloud refined\"}"))
+    let response = try await runtime.quickDictation()
+    #expect(response.refinedText == "cloud refined")
+    #expect(calls.values.contains("speech.apple"))
+    #expect(calls.values.contains("speech.azure.realtime"))
+}
+
+@Test func testQuickDictationUsesApplePrimaryWhenCloudRailsFail() async throws {
+    let calls = WorkflowCalls()
+    let runtime = WorkflowRuntime(configuration: workflowConfiguration(calls: calls, realtimeFails: true, batchFails: true, completionResult: "{\"text\":\"apple refined\"}"))
+    let response = try await runtime.quickDictation()
+    #expect(response.refinedText == "apple refined")
+    #expect(calls.values.contains("speech.azure.realtime"))
+    #expect(calls.values.contains("speech.azure.batch"))
+    #expect(calls.values.contains("speech.apple"))
+    #expect(calls.values.firstIndex(of: "speech.azure.realtime") != nil)
+    #expect(calls.values.firstIndex(of: "speech.apple") != nil)
+    #expect(calls.values.contains { $0.contains("azure.realtime") == false && $0.contains("azure.batch") == false && $0.contains("secondaryTranscript") } == false)
+}
+
+@Test func testContextFreeQuickDictationUsesJSONPromptAndValidation() async throws {
+    let calls = WorkflowCalls()
+    let runtime = WorkflowRuntime(configuration: workflowConfiguration(calls: calls, completionResult: "{\"text\":\"refined\"}"))
+    let response = try await runtime.refine(RefinementRequest(text: "raw"), preset: .quickDictation)
+    #expect(response.refinedText == "refined")
+    #expect(calls.values.contains { $0.contains("输出严格 JSON") && $0.contains("{\"text\":\"raw\"}") })
+}
+
+@Test func testContextFreeCustomQuickPromptKeepsPlainFormatForBatchAndStreaming() async throws {
+    let calls = WorkflowCalls()
+    let runtime = WorkflowRuntime(configuration: workflowConfiguration(calls: calls, completionResult: "plain corrected"))
+    let request = RefinementRequest(text: "raw", customPrompt: "Keep the output plain")
+
+    let response = try await runtime.refine(request, preset: .quickDictation)
+    #expect(response.refinedText == "plain corrected")
+
+    let chunks = try await Array(runtime.refineStreaming(request, preset: .quickDictation))
+    #expect(chunks == ["re", "fined"])
+    #expect(calls.values.contains { $0.contains("Keep the output plain") && !$0.contains("输出严格 JSON") })
+}
+
+@Test func testContextfulCustomQuickPromptKeepsStructuredFormatForBatchAndStreaming() async throws {
+    let calls = WorkflowCalls()
+    let runtime = WorkflowRuntime(configuration: workflowConfiguration(calls: calls, completionResult: "{\"text\":\"structured corrected\"}"))
+    let request = RefinementRequest(text: "raw", customPrompt: "Keep the meaning", context: RefinementContext(secondaryTranscript: "left rail"))
+
+    let response = try await runtime.refine(request, preset: .quickDictation)
+    #expect(response.refinedText == "structured corrected")
+    let batchPrompt = calls.values.first { $0.contains("Keep the meaning") }
+    #expect(batchPrompt?.contains("输出严格 JSON") == true)
+
+    let chunks = try await Array(runtime.refineStreaming(request, preset: .quickDictation))
+    #expect(chunks == ["raw"])
+    let streamPrompt = calls.values.first { $0.contains("Keep the meaning") && $0.contains(":stream:") }
+    #expect(streamPrompt?.contains("输出严格 JSON") == true)
+}
+
 @Test func testDSLJSONAndPresetDefinitionsAreEqualAndRoundTripLosslessly() throws {
     let dsl = WorkflowDefinition(entry: .speech) {
         NodeSpec(id: "capture", kind: .captureMicrophone)
@@ -258,6 +397,13 @@ private struct RecordingHandler: WorkflowNodeHandler {
 }
 private struct FailingHandler: WorkflowNodeHandler {
     func execute(context: WorkflowNodeContext) async throws -> WorkflowNodeValue { throw WorkflowProbeError.failed }
+}
+private struct CancellationHandler: WorkflowNodeHandler {
+    let calls: WorkflowCalls
+    func execute(context: WorkflowNodeContext) async throws -> WorkflowNodeValue {
+        calls.append(context.node.id)
+        throw CancellationError()
+    }
 }
 
 @Test func testAllBuiltinPresetsAndProviderCombinations() throws {

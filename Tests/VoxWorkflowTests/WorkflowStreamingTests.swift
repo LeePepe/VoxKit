@@ -3,18 +3,41 @@ import Testing
 import VoxCore
 import VoxLLM
 import VoxRefine
-import VoxWorkflow
+@testable import VoxWorkflow
 
 private actor WorkflowChunkGate {
+    let firstChunk: String?
+    let trailingChunk: String?
     var continuation: AsyncThrowingStream<String, Error>.Continuation?
     var finished = false
+    private var started = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(firstChunk: String? = "first", trailingChunk: String? = "second") {
+        self.firstChunk = firstChunk
+        self.trailingChunk = trailingChunk
+    }
+
     func stream() -> AsyncThrowingStream<String, Error> {
         let pair = AsyncThrowingStream<String, Error>.makeStream()
         continuation = pair.continuation
-        pair.continuation.yield("first")
+        started = true
+        startWaiters.forEach { $0.resume() }
+        startWaiters.removeAll()
+        if let firstChunk { pair.continuation.yield(firstChunk) }
         return pair.stream
     }
-    func finish() { finished = true; continuation?.yield("second"); continuation?.finish() }
+
+    func waitUntilStarted() async {
+        if started { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+    }
+
+    func finish() {
+        finished = true
+        if let trailingChunk { continuation?.yield(trailingChunk) }
+        continuation?.finish()
+    }
 }
 
 private final class WorkflowStreamingProvider: LLMProvider, Sendable {
@@ -43,4 +66,21 @@ private final class WorkflowStreamingProvider: LLMProvider, Sendable {
     }
     #expect(chunks == ["first", "second"])
     #expect(await gate.finished)
+}
+
+@Test(.timeLimit(.minutes(1))) func testCancellationAfterNormalProviderEndDoesNotEmitStructuredChunk() async throws {
+    let gate = WorkflowChunkGate(firstChunk: nil, trailingChunk: nil)
+    let runtime = WorkflowRuntime(configuration: WorkflowExecutionConfiguration(providers: [.appleIntelligence: WorkflowStreamingProvider(gate: gate)]))
+    let stream = try await runtime.refineStreaming(RefinementRequest(text: "raw", context: RefinementContext()), preset: .appleSpeech)
+    await gate.waitUntilStarted()
+    runtime.cancel()
+    await gate.finish()
+
+    var chunks: [String] = []
+    do {
+        for try await chunk in stream { chunks.append(chunk) }
+    } catch is CancellationError {
+        // The workflow is expected to finish with cancellation after the provider stream ends.
+    }
+    #expect(chunks.isEmpty)
 }

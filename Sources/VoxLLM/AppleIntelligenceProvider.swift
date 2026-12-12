@@ -140,6 +140,8 @@ public actor AppleIntelligenceProvider: LLMProvider {
 
     // MARK: - LLMProvider
 
+    public nonisolated var streamingChunksAreCumulative: Bool { true }
+
     public nonisolated var isAvailable: Bool {
         if let availabilityOverride {
             return availabilityOverride()
@@ -491,14 +493,12 @@ public actor AppleIntelligenceProvider: LLMProvider {
         logger.log(.info, "并行分析 (意图 + 语气)", fields: [.int("text_length", request.text.count), .durationMs("duration_ms", Date().timeIntervalSince(perfAnalysisStart) * 1000)])
 
         // 阶段 2: 构建简化 prompt
-        let prompt = RefinementPromptBuilder.build(
-            text: request.text,
-            customPrompt: request.customPrompt
-        )
+        let prompt = RefinementPromptBuilder.build(request: request)
         logger.log(.debug, "使用简化 prompt 进行优化", fields: [])
 
         // 执行优化
-        let refinedText = try await complete(prompt: prompt)
+        let output = try await complete(prompt: prompt)
+        let refinedText = request.context == nil ? output : RefinementOutputValidator().validated(output, raw: request.text)
 
         logger.log(.info, "文本优化完成", fields: [.int("original_length", request.text.count), .int("refined_length", refinedText.count)])
 
@@ -583,7 +583,7 @@ public actor AppleIntelligenceProvider: LLMProvider {
                             instructions: "Based on the user's voice text, provide the actual needed text. Output only the processed text without any explanation."
                         )
                         let responses = session.streamResponse(to: prompt, options: .init())
-                        // response.content 是累积的完整文本，直接返回完整内容
+                        // Foundation Models emits cumulative snapshots, including revisions.
                         for try await response in responses {
                             guard !Task.isCancelled else {
                                 throw CancellationError()
@@ -641,11 +641,22 @@ public actor AppleIntelligenceProvider: LLMProvider {
             request.text,
             locale: request.transcriptionMetadata?.locale
         )
-        let prompt = RefinementPromptBuilder.build(
-            text: request.text,
-            customPrompt: request.customPrompt
-        )
-        return try await completeStreaming(prompt: prompt)
+        let prompt = RefinementPromptBuilder.build(request: request)
+        let stream = try await completeStreaming(prompt: prompt)
+        guard request.context != nil else { return stream }
+        return AsyncThrowingStream { continuation in
+            let task = Task { @Sendable in
+                do {
+                    var accumulator = RefinementStreamAccumulator(mode: streamingChunksAreCumulative ? .cumulative : .delta)
+                    for try await chunk in stream { accumulator.append(chunk) }
+                    continuation.yield(RefinementOutputValidator().validated(accumulator.text, raw: request.text))
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
 
     // MARK: - Content Analysis

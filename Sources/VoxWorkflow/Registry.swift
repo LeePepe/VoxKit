@@ -116,6 +116,7 @@ public final class NodeRegistry: Sendable {
             .init(kind: .analyzeTags, allowedEntries: refine, inputTypes: [.text], outputType: .analysis),
             .init(kind: .analyzeParams, allowedEntries: refine, inputTypes: [.text], outputType: .analysis),
             .init(kind: .refinePrompt, allowedEntries: refine, inputTypes: [.text, .analysis, .analysis, .analysis, .analysis, .analysis], outputType: .prompt),
+            .init(kind: .fastRefinePrompt, allowedEntries: refine, inputTypes: [.text], outputType: .prompt),
             .init(kind: .llmApple, allowedEntries: refine, inputTypes: [.prompt], outputType: .text),
             .init(kind: .llmAzure, allowedEntries: refine, inputTypes: [.prompt], outputType: .text),
             .init(kind: .outputText, allowedEntries: both, inputTypes: [.text], outputType: .text),
@@ -141,6 +142,7 @@ public final class NodeRegistry: Sendable {
         case .analyzeParams: return .node("analyze.params")
         case .refineInput: return .node("refine.input")
         case .refinePrompt: return .node("refine.prompt")
+        case .fastRefinePrompt: return .node("refine.prompt.fast")
         case .llmApple: return .node("llm.apple")
         case .llmAzure: return .node("llm.azure")
         case .outputText: return .node("output.text")
@@ -182,7 +184,12 @@ public extension WorkflowDefinition {
                     throw WorkflowValidationError(code: .portTypeMismatch, nodeID: node.id)
                 }
             }
-            if case .fallback(let fallbackID) = node.onFailure {
+            let fallbackIDs: [String] = switch node.onFailure {
+            case .fallback(let id): [id]
+            case .fallbackChain(let ids): ids
+            default: []
+            }
+            for fallbackID in fallbackIDs {
                 guard let fallback = byID[fallbackID], let fallbackSignature = registry.signature(for: fallback.kind) else {
                     throw WorkflowValidationError(code: .danglingReference, nodeID: node.id)
                 }
@@ -196,7 +203,11 @@ public extension WorkflowDefinition {
         var edges = Dictionary(nodes.map { ($0.id, [String]()) }, uniquingKeysWith: { _, latest in latest })
         for node in nodes {
             var dependencies = node.inputs.map(\.nodeID)
-            if case .fallback(let fallbackID) = node.onFailure { dependencies.append(fallbackID) }
+            switch node.onFailure {
+            case .fallback(let id): dependencies.append(id)
+            case .fallbackChain(let ids): dependencies.append(contentsOf: ids)
+            default: break
+            }
             for dependency in Set(dependencies) {
                 edges[dependency, default: []].append(node.id)
                 indegree[node.id, default: 0] += 1

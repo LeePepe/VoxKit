@@ -18,6 +18,29 @@ public extension Preset {
 
     static let `default` = hybridAzure
 
+    /// Low-latency dictation: one fast refinement call and no analysis/merge nodes.
+    static let quickDictation = Preset(
+        id: "quick.dictation",
+        speech: WorkflowDefinition(entry: .speech) {
+            NodeSpec(id: "capture", kind: .captureMicrophone, params: ["quick.dictation": .bool(true)])
+            NodeSpec(id: "apple", kind: .speechApple, inputs: [PortRef(nodeID: "capture", port: "audio")],
+                     params: ["quick.dictation": .bool(true)], onFailure: .defaultValue(.string("")))
+            NodeSpec(id: "azureRealtime", kind: .speechAzureRealtime, inputs: [PortRef(nodeID: "capture", port: "audio")], params: ["quick.dictation": .bool(true)],
+                     onFailure: .fallbackChain(["azureBatch", "apple"]))
+            NodeSpec(id: "azureBatch", kind: .speechAzureBatch, inputs: [PortRef(nodeID: "capture", port: "audio")],
+                     params: ["quick.dictation": .bool(true)], onFailure: .fallback(nodeID: "apple"))
+            NodeSpec(id: "select", kind: .selectText,
+                     inputs: [PortRef(nodeID: "apple", port: "text"), PortRef(nodeID: "azureRealtime", port: "text")])
+            NodeSpec(id: "output", kind: .outputText, inputs: [PortRef(nodeID: "select", port: "text")])
+        },
+        refine: WorkflowDefinition(entry: .refine) {
+            NodeSpec(id: "input", kind: .refineInput, params: ["analysis.skip": .string("true")])
+            NodeSpec(id: "prompt", kind: .fastRefinePrompt, inputs: [PortRef(nodeID: "input", port: "text")])
+            NodeSpec(id: "llm", kind: .llmAzure, inputs: [PortRef(nodeID: "prompt", port: "prompt")], params: ["refine.provider": .string("azureFoundry"), "structured.output": .bool(true)])
+            NodeSpec(id: "output", kind: .outputText, inputs: [PortRef(nodeID: "llm", port: "text")])
+        }
+    )
+
     static let appleSpeech = Preset(
         id: "apple.speech",
         speech: WorkflowDefinition(entry: .speech) {

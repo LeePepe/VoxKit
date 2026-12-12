@@ -70,6 +70,28 @@ public final class WorkflowRuntime: Sendable {
         return (stream, task)
     }
 
+    /// Executes the quick-dictation speech rail and hands both rail results into one refine call.
+    public func quickDictation(input: WorkflowNodeValue = .none) async throws -> RefinementResponse {
+        let events = try await execute(Preset.quickDictation.speech, input: input)
+        var primary: String?
+        var secondary: String?
+        for event in events {
+            guard case .refinementReady(let text, let context) = event else { continue }
+            if let value = context.secondaryTranscript {
+                secondary = value
+                if primary == nil, !text.isEmpty { primary = text }
+            } else if !text.isEmpty {
+                primary = text
+            }
+        }
+        guard let primary else { throw WorkflowRuntimeError.nodeFailed }
+        let context = secondary == primary ? RefinementContext() : RefinementContext(secondaryTranscript: secondary)
+        return try await refine(
+            RefinementRequest(text: primary, context: context),
+            preset: .quickDictation
+        )
+    }
+
     public func refine(_ request: RefinementRequest, preset: Preset = .default) async throws -> RefinementResponse {
         configuration.logger.info("开始文本优化", fields: [.int("text_length", request.text.count)])
         let events = try await execute(preset.refine, input: .refinementRequest(request))
@@ -153,8 +175,12 @@ private actor WorkflowExecution {
             guard primaryReachableIDs.insert(id).inserted, let node = nodesByID[id] else { continue }
             ancestors.append(contentsOf: node.inputs.map(\.nodeID))
         }
-        let fallbackTargetIDs = Set(definition.nodes.compactMap { node -> String? in
-            if case .fallback(let id) = node.onFailure { return id }; return nil
+        let fallbackTargetIDs = Set(definition.nodes.flatMap { node -> [String] in
+            switch node.onFailure {
+            case .fallback(let id): return [id]
+            case .fallbackChain(let ids): return ids
+            default: return []
+            }
         })
         let fallbackOnlyIDs = fallbackTargetIDs.subtracting(primaryReachableIDs)
         var pending = definition.nodes.filter { primaryReachableIDs.contains($0.id) && !fallbackOnlyIDs.contains($0.id) }
@@ -218,14 +244,33 @@ private actor WorkflowExecution {
             continuation.yield(.nodeFinished(label: label))
             configuration.telemetry.record(VoxTelemetryEvent(name: "workflow.node.completed", fields: [.label("node", label)]))
             return value
+        } catch is CancellationError {
+            await limiter.release(key: key, limit: limit)
+            throw CancellationError()
         } catch {
             await limiter.release(key: key, limit: limit)
-            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            if Task.isCancelled { throw CancellationError() }
             continuation.yield(.nodeFailed(label: label, reason: .reason("node_failure")))
             let recovered: WorkflowNodeValue
             switch node.onFailure {
             case .fail: throw WorkflowRuntimeError.nodeFailed
             case .fallback(let id): recovered = try await resolve(id)
+            case .fallbackChain(let ids):
+                var result: WorkflowNodeValue?
+                for id in ids {
+                    try Task.checkCancellation()
+                    do {
+                        result = try await resolve(id)
+                        break
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        if Task.isCancelled { throw CancellationError() }
+                        continue
+                    }
+                }
+                guard let result else { throw WorkflowRuntimeError.nodeFailed }
+                recovered = result
             case .defaultValue(let value): recovered = .json(value)
             }
             continuation.yield(.nodeFinished(label: label))
@@ -235,11 +280,26 @@ private actor WorkflowExecution {
 
     private func invoke(_ node: NodeSpec, inputs: [WorkflowNodeValue], label: VoxLabel) async throws -> WorkflowNodeValue {
         guard let handler = registry.handler(for: node.kind) else { throw WorkflowRuntimeError.nodeFailed }
-        let fallbacks = Set(definition.nodes.compactMap { node -> String? in
-            if case .fallback(let id) = node.onFailure { return id }; return nil
+        let fallbackTargetIDs = Set(definition.nodes.flatMap { node -> [String] in
+            switch node.onFailure {
+            case .fallback(let id): return [id]
+            case .fallbackChain(let ids): return ids
+            default: return []
+            }
         })
+        let terminal = definition.nodes.last { $0.kind == .outputText } ?? definition.nodes.last
+        let nodesByID = Dictionary(uniqueKeysWithValues: definition.nodes.map { ($0.id, $0) })
+        var primaryReachableIDs = Set<String>()
+        var ancestors = terminal.map { [$0.id] } ?? []
+        while let ancestorID = ancestors.popLast() {
+            guard primaryReachableIDs.insert(ancestorID).inserted, let ancestor = nodesByID[ancestorID] else { continue }
+            ancestors.append(contentsOf: ancestor.inputs.map(\.nodeID))
+        }
+        let fallbackOnlyIDs = fallbackTargetIDs.subtracting(primaryReachableIDs)
         let speechKinds = definition.nodes.filter { spec in
-            spec.inputs.contains { $0.nodeID == node.id } && !fallbacks.contains(spec.id) && spec.kind.rawValue.hasPrefix("speech.")
+            primaryReachableIDs.contains(spec.id) &&
+            spec.inputs.contains { $0.nodeID == node.id } &&
+            spec.kind.rawValue.hasPrefix("speech.")
         }.map(\.kind)
         let emitsFinal = definition.nodes.contains { $0.kind == .outputText && $0.inputs.contains { $0.nodeID == node.id } }
         var context = WorkflowNodeContext(node: node, inputs: inputs, workflowInput: input,

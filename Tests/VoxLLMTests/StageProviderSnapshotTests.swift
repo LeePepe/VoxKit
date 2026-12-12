@@ -49,6 +49,56 @@ final class StageProviderSnapshotTests: XCTestCase {
         XCTAssertEqual(next.refinedText, "azureFoundry")
     }
 
+    func testStreamAccumulatorModesPreserveDeltaChunksAndNormalizeCumulativeSnapshots() {
+        var cumulative = RefinementStreamAccumulator(mode: .cumulative)
+        for chunk in ["{\"text\":\"", "{\"text\":\"corrected", "{\"text\":\"corrected\"}"] { cumulative.append(chunk) }
+        XCTAssertEqual(cumulative.text, "{\"text\":\"corrected\"}")
+        cumulative.append("{\"text\":\"revised\"}")
+        cumulative.append("{\"text\":\"rev\"}")
+        XCTAssertEqual(cumulative.text, "{\"text\":\"rev\"}")
+        XCTAssertEqual(RefinementOutputValidator().validated(cumulative.text, raw: "raw"), "rev")
+        cumulative = RefinementStreamAccumulator(mode: .cumulative)
+        cumulative.append("{\"text\":\"corrected\"}")
+        cumulative.append("")
+        XCTAssertEqual(cumulative.text, "")
+        XCTAssertEqual(RefinementOutputValidator().validated(cumulative.text, raw: "raw"), "raw")
+        cumulative.append("{\"text\":\"corrected\"}")
+        XCTAssertEqual(RefinementOutputValidator().validated(cumulative.text, raw: "raw"), "corrected")
+
+        var deltas = RefinementStreamAccumulator(mode: .delta)
+        for chunk in ["ha", "ha", "ha"] { deltas.append(chunk) }
+        XCTAssertEqual(deltas.text, "hahaha")
+        for chunk in ["{\"text\":\"", "corrected", "\"}"] { deltas.append(chunk) }
+        XCTAssertEqual(deltas.text, "hahaha{\"text\":\"corrected\"}")
+    }
+
+    func testValidatorHandlesExtremeMultiplierWithoutOverflow() {
+        let candidate = String(repeating: "x", count: 48)
+        let output = "{\"text\":\"\(candidate)\"}"
+        XCTAssertEqual(RefinementOutputValidator(maximumDivergenceMultiplier: Int.max).validated(output, raw: "raw"), candidate)
+        XCTAssertEqual(RefinementOutputValidator(maximumDivergenceMultiplier: -1).maximumDivergenceMultiplier, 0)
+    }
+
+    func testContextRefinementUsesJSONValidationForBatchAndStreaming() async throws {
+        let provider = FakeStageProvider(type: .appleIntelligence, completionResult: "{\"text\":\"corrected\"}")
+        let service = DefaultLLMService(providers: [.appleIntelligence: provider])
+        let request = RefinementRequest(text: "raw", context: RefinementContext(secondaryTranscript: "left"))
+        let response = try await service.refine(request)
+        XCTAssertEqual(response.refinedText, "corrected")
+        let chunks = try await Array(service.refineStreaming(request))
+        XCTAssertEqual(chunks, ["corrected"])
+    }
+
+    func testContextFreeRefinementKeepsProviderTextForBatchAndStreaming() async throws {
+        let provider = FakeStageProvider(type: .appleIntelligence, completionResult: "plain corrected")
+        let service = DefaultLLMService(providers: [.appleIntelligence: provider])
+        let request = RefinementRequest(text: "raw")
+        let response = try await service.refine(request)
+        let chunks = try await Array(service.refineStreaming(request))
+        XCTAssertEqual(response.refinedText, "plain corrected")
+        XCTAssertEqual(chunks, ["plain corrected"])
+    }
+
     func testIntentAndToneUseIndependentlySelectedProviders() async throws {
         let apple = FakeStageProvider(type: .appleIntelligence)
         let azure = FakeStageProvider(type: .azureFoundry)
@@ -71,13 +121,15 @@ private final class FakeStageProvider: LLMProvider, Sendable {
     var providerType: LLMProviderType { config.providerType }
     var isAvailable: Bool { true }
     var steps: Set<AnalysisStep> { captured.withLock { $0 } }
-    init(type: LLMProviderType, gate: FakeAnalysisGate? = nil) {
+    private let completionResult: String
+    init(type: LLMProviderType, gate: FakeAnalysisGate? = nil, completionResult: String? = nil) {
         config = .init(providerType: type, modelIdentifier: "fixture")
         self.gate = gate
+        self.completionResult = completionResult ?? type.rawValue
     }
-    func complete(prompt: String) async throws -> String { providerType.rawValue }
+    func complete(prompt: String) async throws -> String { completionResult }
     func completeStreaming(prompt: String) async throws -> AsyncThrowingStream<String, Error> {
-        AsyncThrowingStream { $0.yield(providerType.rawValue); $0.finish() }
+        AsyncThrowingStream { $0.yield(completionResult); $0.finish() }
     }
     func analyze(_ request: AnalysisRequest, steps: Set<AnalysisStep>) async throws -> PartialAnalysis {
         captured.withLock { $0.formUnion(steps) }

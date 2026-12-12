@@ -24,6 +24,7 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
         case .analyzeIntent, .analyzeTone, .analyzeEntities, .analyzeTags, .analyzeParams:
             return try await analyze(context: context)
         case .refinePrompt: return .prompt(try prompt(context: context))
+        case .fastRefinePrompt: return .prompt(try fastPrompt(context: context))
         case .llmApple, .llmAzure: return try await complete(context: context)
         case .outputText:
             guard let value = context.inputs.first else { throw WorkflowRuntimeError.nodeFailed }
@@ -85,6 +86,11 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
         guard let final else { throw WorkflowRuntimeError.nodeFailed }
         await session.stop()
         if lastState != .idle { context.emit(.state(.idle)) }
+        if context.node.params["quick.dictation"] == .bool(true) {
+            let isAppleSecondary = context.node.kind == .speechApple
+            let contextValue = RefinementContext(secondaryTranscript: isAppleSecondary ? final.text : nil)
+            context.emit(.refinementReady(text: final.text, context: contextValue))
+        }
         return WorkflowNodeValue.transcriptionResult(final)
     }
 
@@ -139,9 +145,18 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
         if context.node.params["analysis.skip"] != .string("true") {
             context.configuration.logger.info("内容分析完成", fields: [.int("entities_count", partial.entities?.count ?? 0), .int("tags_count", partial.tags?.count ?? 0)])
         }
+        let outputFormat: RefinementPromptBuilder.OutputFormat = request.context == nil ? .plainText : .json
         return WorkflowPrompt(request: request,
-            text: RefinementPromptBuilder.build(text: request.text, customPrompt: request.customPrompt),
-            analysis: partial, missingSteps: missing)
+            text: RefinementPromptBuilder.build(request: request, outputFormat: outputFormat),
+            outputFormat: outputFormat, analysis: partial, missingSteps: missing)
+    }
+
+    private func fastPrompt(context: WorkflowNodeContext) throws -> WorkflowPrompt {
+        let request = try request(from: context)
+        let outputFormat: RefinementPromptBuilder.OutputFormat = request.context == nil && request.customPrompt != nil ? .plainText : .json
+        return WorkflowPrompt(request: request,
+            text: RefinementPromptBuilder.build(request: request, outputFormat: outputFormat),
+            outputFormat: outputFormat, analysis: PartialAnalysis(), missingSteps: Set(AnalysisStep.allCases))
     }
 
     private func complete(context: WorkflowNodeContext) async throws -> WorkflowNodeValue {
@@ -149,20 +164,29 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
         let type: LLMProviderType = context.node.kind == .llmAzure ? .azureFoundry : .appleIntelligence
         guard let provider = context.configuration.providers[type] else { throw WorkflowRuntimeError.nodeFailed }
         let text: String
+        let shouldValidateStructuredOutput = prompt.outputFormat == .json
         if context.node.params["streaming"] == .bool(true) {
-            var chunks = ""
+            var accumulator = RefinementStreamAccumulator(mode: provider.streamingChunksAreCumulative ? .cumulative : .delta)
             for try await chunk in try await provider.completeStreaming(prompt: prompt.text) {
                 try Task.checkCancellation()
-                context.emit(.refinedChunk(chunk))
-                chunks += chunk
+                accumulator.append(chunk)
+                if !shouldValidateStructuredOutput { context.emit(.refinedChunk(chunk)) }
             }
-            text = chunks
+            try Task.checkCancellation()
+            text = accumulator.text
+            if shouldValidateStructuredOutput {
+                let validated = RefinementOutputValidator().validated(accumulator.text, raw: prompt.request.text)
+                context.emit(.refinedChunk(validated))
+            }
         } else { text = try await provider.complete(prompt: prompt.text) }
         try Task.checkCancellation()
+        let validatedText = shouldValidateStructuredOutput
+            ? RefinementOutputValidator().validated(text, raw: prompt.request.text)
+            : text
         let intent = prompt.analysis.intent ?? IntentAnalysis()
         let combined = IntentAnalysis(intent: intent.intent, confidence: intent.confidence,
             params: prompt.analysis.params ?? IntentParams(), entities: prompt.analysis.entities ?? [], tags: prompt.analysis.tags ?? [])
-        return .response(RefinementResponse(originalText: prompt.request.text, refinedText: text,
+        return .response(RefinementResponse(originalText: prompt.request.text, refinedText: validatedText,
             intentAnalysis: combined, toneAnalysis: prompt.analysis.tone ?? ToneAnalysis(), missingAnalysisSteps: prompt.missingSteps))
     }
 
