@@ -271,7 +271,8 @@ package final class DefaultLLMService: LLMService, Sendable {
             ? (intent: IntentAnalysis(), tone: ToneAnalysis(), missingSteps: Set(AnalysisStep.allCases))
             : await analyzeContent(request, configuration: configuration)
         let prompt = RefinementPromptBuilder.build(request: request)
-        let refinedText = try await provider.complete(prompt: prompt)
+        let output = try await provider.complete(prompt: prompt)
+        let refinedText = request.context == nil ? output : RefinementOutputValidator().validated(output, raw: request.text)
         logger.log(.info, "文本优化完成", fields: [.int("original_length", request.text.count), .int("refined_length", refinedText.count)])
         return RefinementResponse(
             originalText: request.text,
@@ -296,11 +297,16 @@ package final class DefaultLLMService: LLMService, Sendable {
 
         let prompt = RefinementPromptBuilder.build(request: request)
         let stream = try await provider.completeStreaming(prompt: prompt)
+        let shouldValidate = request.context != nil
         return AsyncThrowingStream { continuation in
-            Task { @Sendable in
+            let task = Task { @Sendable in
                 do {
-                    for try await chunk in stream {
-                        continuation.yield(chunk)
+                    if shouldValidate {
+                        var accumulator = RefinementStreamAccumulator()
+                        for try await chunk in stream { accumulator.append(chunk) }
+                        continuation.yield(RefinementOutputValidator().validated(accumulator.text, raw: request.text))
+                    } else {
+                        for try await chunk in stream { continuation.yield(chunk) }
                     }
                     logger.log(.info, "流式文本优化完成", fields: [])
                     continuation.finish()
@@ -309,6 +315,7 @@ package final class DefaultLLMService: LLMService, Sendable {
                     continuation.finish(throwing: error)
                 }
             }
+            continuation.onTermination = { _ in task.cancel() }
         }
     }
 

@@ -15,6 +15,9 @@ final class ContextRefinementTests: XCTestCase {
         let contextBuffer = IncrementalRefinementBuffer(previous: "一。二。三。四。", current: "一。二。三。四。五", maxPreceding: 240)
         XCTAssertEqual(contextBuffer.precedingContext, "三。四。")
         XCTAssertEqual(IncrementalRefinementBuffer.join("hello", "lo world"), "hello world")
+        XCTAssertEqual(IncrementalRefinementBuffer.join("Hello.", "Hello. World"), "Hello. World")
+        XCTAssertEqual(IncrementalRefinementBuffer.join("I am", "moving"), "I am moving")
+        XCTAssertEqual(IncrementalRefinementBuffer.join("你好。", "世界"), "你好。世界")
 
         let validator = RefinementOutputValidator()
         XCTAssertEqual(validator.validated("{\"text\":\"fixed\"}", raw: "raw"), "fixed")
@@ -27,6 +30,39 @@ final class ContextRefinementTests: XCTestCase {
         let prompt = RefinementPromptBuilder.build(request: RefinementRequest(text: "swfit", context: context))
         XCTAssertTrue(prompt.contains("secondaryTranscript"))
         XCTAssertTrue(prompt.contains("\"matchedHotwords\":[\"Swift\"]"))
+    }
+
+    func testPromptFormatMatchesValidationContract() {
+        let plainRequest = RefinementRequest(text: "raw", customPrompt: "Keep it plain")
+        let plainPrompt = RefinementPromptBuilder.build(request: plainRequest)
+        XCTAssertFalse(plainPrompt.contains("输出严格 JSON"))
+        XCTAssertEqual(RefinementOutputValidator().validated("corrected", raw: "raw"), "raw")
+
+        let contextRequest = RefinementRequest(text: "raw", context: RefinementContext(secondaryTranscript: "left"))
+        let jsonPrompt = RefinementPromptBuilder.build(request: contextRequest)
+        XCTAssertTrue(jsonPrompt.contains("输出严格 JSON"))
+        XCTAssertEqual(RefinementOutputValidator().validated("{\"text\":\"corrected\"}", raw: "raw"), "corrected")
+    }
+
+    func testIncrementalBufferUsesFullStablePrefixPreservesDeltaAndClampsLimits() {
+        let first = String(repeating: "a", count: 500) + "。"
+        let second = first + String(repeating: "b", count: 1_100)
+        let buffer = IncrementalRefinementBuffer(previous: first, current: second, maxDelta: 100, maxPreceding: 0)
+        XCTAssertEqual(buffer.frozenPrefix, first)
+        XCTAssertEqual(buffer.precedingContext, "")
+        XCTAssertEqual(buffer.delta.count, 100)
+        XCTAssertEqual(buffer.remainingDelta.count, 1_000)
+        XCTAssertEqual(buffer.unprocessedDelta, buffer.remainingDelta)
+
+        let zero = IncrementalRefinementBuffer(previous: "a。", current: "a。b", maxDelta: 0, maxPreceding: 0)
+        XCTAssertEqual(zero.delta, "")
+        XCTAssertEqual(zero.remainingDelta, "b")
+        XCTAssertNoThrow(_ = IncrementalRefinementBuffer(previous: "a。", current: "a。b", maxDelta: -1, maxPreceding: -1))
+    }
+
+    func testFuzzyMatcherRejectsUnrelatedTextAtThreshold() {
+        let matcher = DictionaryFuzzyMatcher(entries: [HotwordEntry("Swift")])
+        XCTAssertTrue(matcher.matches(for: "completely unrelated", maximumScore: 0.45).isEmpty)
     }
 
     func testEditLearner() {

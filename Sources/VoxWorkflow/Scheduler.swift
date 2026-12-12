@@ -244,9 +244,12 @@ private actor WorkflowExecution {
             continuation.yield(.nodeFinished(label: label))
             configuration.telemetry.record(VoxTelemetryEvent(name: "workflow.node.completed", fields: [.label("node", label)]))
             return value
+        } catch is CancellationError {
+            await limiter.release(key: key, limit: limit)
+            throw CancellationError()
         } catch {
             await limiter.release(key: key, limit: limit)
-            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            if Task.isCancelled { throw CancellationError() }
             continuation.yield(.nodeFailed(label: label, reason: .reason("node_failure")))
             let recovered: WorkflowNodeValue
             switch node.onFailure {
@@ -255,7 +258,16 @@ private actor WorkflowExecution {
             case .fallbackChain(let ids):
                 var result: WorkflowNodeValue?
                 for id in ids {
-                    do { result = try await resolve(id); break } catch { continue }
+                    try Task.checkCancellation()
+                    do {
+                        result = try await resolve(id)
+                        break
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        if Task.isCancelled { throw CancellationError() }
+                        continue
+                    }
                 }
                 guard let result else { throw WorkflowRuntimeError.nodeFailed }
                 recovered = result

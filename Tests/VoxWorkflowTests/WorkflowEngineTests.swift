@@ -45,6 +45,24 @@ import VoxSpeech
     #expect(calls.values.contains { $0.contains("secondaryTranscript") && $0.contains("left rail") })
 }
 
+@Test func testFallbackChainCancellationDoesNotInvokeNextRecovery() async throws {
+    let calls = WorkflowCalls()
+    let registry = NodeRegistry()
+    registry.register(NodeSignature(kind: "test.cancel.chain", allowedEntries: [.speech], outputType: .text), handler: CancellationHandler(calls: calls))
+    registry.register(NodeSignature(kind: "test.record.chain", allowedEntries: [.speech], outputType: .text), handler: RecordingHandler(calls: calls))
+    let definition = WorkflowDefinition(entry: .speech, nodes: [
+        NodeSpec(id: "primary", kind: "test.cancel.chain", onFailure: .fallbackChain(["first", "second"])),
+        NodeSpec(id: "first", kind: "test.cancel.chain"),
+        NodeSpec(id: "second", kind: "test.record.chain", params: ["value": .string("unexpected")]),
+        NodeSpec(id: "output", kind: .outputText, inputs: [PortRef(nodeID: "primary", port: "text")])
+    ])
+    do {
+        _ = try await WorkflowRuntime(registry: registry).execute(definition)
+        Issue.record("expected cancellation")
+    } catch { #expect(error is CancellationError) }
+    #expect(calls.values == ["primary"])
+}
+
 @Test func testFallbackChainExecutesNextRecoveryNode() async throws {
     let registry = NodeRegistry()
     registry.register(NodeSignature(kind: "test.failure.chain", allowedEntries: [.speech], outputType: .text), handler: FailingHandler())
@@ -331,6 +349,13 @@ private struct RecordingHandler: WorkflowNodeHandler {
 }
 private struct FailingHandler: WorkflowNodeHandler {
     func execute(context: WorkflowNodeContext) async throws -> WorkflowNodeValue { throw WorkflowProbeError.failed }
+}
+private struct CancellationHandler: WorkflowNodeHandler {
+    let calls: WorkflowCalls
+    func execute(context: WorkflowNodeContext) async throws -> WorkflowNodeValue {
+        calls.append(context.node.id)
+        throw CancellationError()
+    }
 }
 
 @Test func testAllBuiltinPresetsAndProviderCombinations() throws {

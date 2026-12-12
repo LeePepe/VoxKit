@@ -152,7 +152,7 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
 
     private func fastPrompt(context: WorkflowNodeContext) throws -> WorkflowPrompt {
         let request = try request(from: context)
-        return WorkflowPrompt(request: request, text: RefinementPromptBuilder.build(request: request),
+        return WorkflowPrompt(request: request, text: RefinementPromptBuilder.build(request: request, outputFormat: .json),
             analysis: PartialAnalysis(), missingSteps: Set(AnalysisStep.allCases))
     }
 
@@ -161,18 +161,22 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
         let type: LLMProviderType = context.node.kind == .llmAzure ? .azureFoundry : .appleIntelligence
         guard let provider = context.configuration.providers[type] else { throw WorkflowRuntimeError.nodeFailed }
         let text: String
-        if context.node.params["streaming"] == .bool(true) {
-            var chunks = ""
-            for try await chunk in try await provider.completeStreaming(prompt: prompt.text) {
-                try Task.checkCancellation()
-                context.emit(.refinedChunk(chunk))
-                chunks += chunk
-            }
-            text = chunks
-        } else { text = try await provider.complete(prompt: prompt.text) }
-        try Task.checkCancellation()
         let shouldValidateStructuredOutput = context.node.params["structured.output"] == .bool(true)
             || prompt.request.context != nil
+        if context.node.params["streaming"] == .bool(true) {
+            var accumulator = RefinementStreamAccumulator()
+            for try await chunk in try await provider.completeStreaming(prompt: prompt.text) {
+                try Task.checkCancellation()
+                accumulator.append(chunk)
+                if !shouldValidateStructuredOutput { context.emit(.refinedChunk(chunk)) }
+            }
+            text = accumulator.text
+            if shouldValidateStructuredOutput {
+                let validated = RefinementOutputValidator().validated(accumulator.text, raw: prompt.request.text)
+                context.emit(.refinedChunk(validated))
+            }
+        } else { text = try await provider.complete(prompt: prompt.text) }
+        try Task.checkCancellation()
         let validatedText = shouldValidateStructuredOutput
             ? RefinementOutputValidator().validated(text, raw: prompt.request.text)
             : text

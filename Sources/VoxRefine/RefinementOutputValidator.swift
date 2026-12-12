@@ -1,5 +1,25 @@
 import Foundation
 
+/// Normalizes providers that emit cumulative snapshots with providers that emit deltas.
+public struct RefinementStreamAccumulator: Sendable, Equatable {
+    public private(set) var text: String
+
+    public init() { text = "" }
+
+    public mutating func append(_ chunk: String) {
+        guard !chunk.isEmpty else { return }
+        if text.isEmpty {
+            text = chunk
+        } else if chunk.hasPrefix(text) {
+            text = chunk
+        } else if text.hasPrefix(chunk) {
+            return
+        } else {
+            text += chunk
+        }
+    }
+}
+
 public struct RefinementOutputValidator: Sendable {
     public let maximumDivergenceMultiplier: Int
     public init(maximumDivergenceMultiplier: Int = 3) { self.maximumDivergenceMultiplier = maximumDivergenceMultiplier }

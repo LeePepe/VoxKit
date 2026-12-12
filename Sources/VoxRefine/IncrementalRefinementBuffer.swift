@@ -5,28 +5,47 @@ public struct IncrementalRefinementBuffer: Sendable, Equatable {
     public let frozenPrefix: String
     public let precedingContext: String
     public let delta: String
+    public let remainingDelta: String
 
     public init(previous: String = "", current: String, maxDelta: Int = 600, maxPreceding: Int = 240) {
         let normalizedPrevious = Self.normalize(previous)
         let normalizedCurrent = Self.normalize(current)
+        let deltaLimit = max(0, maxDelta)
+        let precedingLimit = max(0, maxPreceding)
         let common = Self.commonPrefix(normalizedPrevious, normalizedCurrent)
-        let freezeAt = Self.lastBoundary(in: String(common.prefix(min(common.count, maxPreceding))))
+        let freezeAt = Self.lastBoundary(in: common)
         let prefix = String(common.prefix(freezeAt))
         let suffix = String(normalizedCurrent.dropFirst(prefix.count))
         self.frozenPrefix = prefix
-        self.precedingContext = Self.lastSentences(in: prefix, maximumCharacters: maxPreceding)
-        self.delta = String(suffix.prefix(max(0, maxDelta)))
+        self.precedingContext = Self.lastSentences(in: prefix, maximumCharacters: precedingLimit)
+        self.delta = String(suffix.prefix(deltaLimit))
+        self.remainingDelta = String(suffix.dropFirst(deltaLimit))
     }
 
-    public var joinedText: String { Self.join(frozenPrefix, delta) }
+    public var unprocessedDelta: String { remainingDelta }
+    public var joinedText: String { Self.join(frozenPrefix, delta + remainingDelta) }
 
     public static func join(_ prefix: String, _ suffix: String) -> String {
         let left = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
         let right = suffix.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !left.isEmpty else { return right }
         guard !right.isEmpty else { return left }
-        let overlap = (1...min(left.count, right.count)).reversed().first { n in left.suffix(n).caseInsensitiveCompare(right.prefix(n)) == .orderedSame }
-        return left + (overlap.map { String(right.dropFirst($0)) } ?? (left.last?.isPunctuation == true ? right : " " + right))
+        let overlap: Int? = min(left.count, right.count) >= 2
+            ? (2...min(left.count, right.count)).reversed().first { n in left.suffix(n).caseInsensitiveCompare(right.prefix(n)) == .orderedSame }
+            : nil
+        if let overlap {
+            return left + String(right.dropFirst(overlap))
+        }
+        let needsSpace = left.last.map { !Self.isCJK($0) } == true && right.first.map { !Self.isCJK($0) } == true
+        return left + (needsSpace ? " " : "") + right
+    }
+
+    private static func isCJK(_ character: Character) -> Bool {
+        character.unicodeScalars.contains { scalar in
+            (0x2E80...0x9FFF).contains(scalar.value) ||
+            (0xF900...0xFAFF).contains(scalar.value) ||
+            (0x20000...0x2FA1F).contains(scalar.value)
+        }
     }
 
     private static func normalize(_ value: String) -> String { value.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines) }

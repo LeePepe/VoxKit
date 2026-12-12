@@ -14,13 +14,15 @@ public struct DictionaryFuzzyMatcher: Sendable {
     private let entries: [HotwordEntry]
     public init(entries: [HotwordEntry]) { self.entries = entries }
 
-    public func matches(for text: String, limit: Int = 12) -> [Match] {
+    public func matches(for text: String, limit: Int = 12, maximumScore: Double = 0.45) -> [Match] {
         let queryForms = Self.forms(for: text)
         guard !queryForms.isEmpty else { return [] }
+        let scoreLimit = min(1, max(0, maximumScore))
         var candidates: [Match] = []
         for entry in entries {
             for entryForm in entry.allForms.flatMap(Self.forms) {
-                candidates.append(Self.match(entry: entry, form: entryForm, queries: queryForms))
+                let match = Self.match(entry: entry, form: entryForm, queries: queryForms)
+                if match.score <= scoreLimit { candidates.append(match) }
             }
         }
         return candidates.sorted { lhs, rhs in lhs.score == rhs.score ? lhs.entry.phrase < rhs.entry.phrase : lhs.score < rhs.score }
