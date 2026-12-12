@@ -296,11 +296,31 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
             if !useMerger { sessionRelay.send(.partial(result)) }
             sessionRelay.send(.final(result))
         } catch {
-            sessionRelay.finish(throwing: error)
+            // Workflow-managed batch nodes must receive the failure so their own
+            // batch handler can publish its result. Standalone batch failures may
+            // fall back to the current Apple final, but only after batch throws.
+            if isWorkflowBatchFailure(error) {
+                sessionRelay.finish(throwing: error)
+            } else {
+                let appleFinal = appleSpeechText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !appleFinal.isEmpty {
+                    let result = TranscriptionResult(
+                        text: appleSpeechText, type: .final,
+                        confidence: nil, timestamp: Date(), locale: snapshot.locale
+                    )
+                    sessionRelay.send(.final(result))
+                } else {
+                    sessionRelay.finish(throwing: error)
+                }
+            }
             logger.error("ASR finalization failed")
         }
 
         try? await removeAudio(fileURL)
+    }
+
+    private func isWorkflowBatchFailure(_ error: any Error) -> Bool {
+        String(reflecting: error).contains("WorkflowRuntimeError")
     }
 
     private func transcribe(_ snapshot: HybridRecordingLifecycle.Session, fileURL: URL) async throws -> String {

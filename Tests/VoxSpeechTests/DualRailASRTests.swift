@@ -105,6 +105,38 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 2)
     }
 
+    func testHedgeCancellationTeardownCancelsBothAttempts() async throws {
+        let attempts = AttemptRegistry()
+        let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime, .azureRealtime], hedgeDelay: .zero,
+                                             clock: .init(now: Date.init, sleep: { _ in })) { provider in
+            RecordingAttempt(provider: provider, registry: attempts, result: provider == .openAIRealtime ? "one" : "two")
+        }
+        _ = try? await runner.runResult(language: "en", audio: [Data([1])])
+        XCTAssertEqual(attempts.cancelCount(for: .openAIRealtime), 1)
+        XCTAssertEqual(attempts.cancelCount(for: .azureRealtime), 1)
+    }
+
+    func testPromotionDeduplicatesExactSequenceDelivery() async throws {
+        let attempts = AttemptRegistry()
+        let replay = RingAudioReplayBuffer()
+        let rotation = RotatingRealtimeSession(replay: replay)
+        let primary = RecordingAttempt(provider: .openAIRealtime, registry: attempts, result: "primary")
+        await rotation.begin(language: "en")
+        try await rotation.attach(language: "en", attempt: primary)
+        let sequence = await rotation.append(Data([7, 8]))
+        try await rotation.send(Data([7, 8]), sequence: sequence)
+        let promoted = RecordingAttempt(provider: .azureRealtime, registry: attempts, result: "backup")
+        try await rotation.reconnect(language: "en") { promoted }
+        XCTAssertEqual(attempts.sequenceCount(for: .azureRealtime, sequence: sequence), 1)
+    }
+
+    func testFallbackPublicationIsOnceOnly() async {
+        let calls = AttemptRegistry()
+        let fallback = OnceFallback { calls.fallbacked() }
+        fallback.call(); fallback.call(); fallback.call()
+        XCTAssertEqual(calls.fallbackCount, 1)
+    }
+
     private struct FailingAttempt: RealtimeASRAttempt {
         func start(language: String) async throws { throw RealtimeTranscriptionError.connectionFailed }
         func send(_ pcm: Data) async throws {}
@@ -127,10 +159,26 @@ private final class AttemptRegistry: @unchecked Sendable {
     private let lock = NSLock()
     private var sends: [ASRProviderID: Int] = [:]
     private var starts: [ASRProviderID: Int] = [:]
+    private var cancels: [ASRProviderID: Int] = [:]
+    private var sequences: [ASRProviderID: [UInt64: Int]] = [:]
+    private(set) var fallbackCount = 0
     func sent(_ provider: ASRProviderID) { lock.lock(); sends[provider, default: 0] += 1; lock.unlock() }
     func started(_ provider: ASRProviderID) { lock.lock(); starts[provider, default: 0] += 1; lock.unlock() }
+    func cancelled(_ provider: ASRProviderID) { lock.lock(); cancels[provider, default: 0] += 1; lock.unlock() }
+    func sequenced(_ provider: ASRProviderID, _ sequence: UInt64) { lock.lock(); sequences[provider, default: [:]][sequence, default: 0] += 1; lock.unlock() }
+    func fallbacked() { lock.lock(); fallbackCount += 1; lock.unlock() }
     func sendCount(for provider: ASRProviderID) -> Int { lock.lock(); defer { lock.unlock() }; return sends[provider, default: 0] }
     func startCount(for provider: ASRProviderID) -> Int { lock.lock(); defer { lock.unlock() }; return starts[provider, default: 0] }
+    func cancelCount(for provider: ASRProviderID) -> Int { lock.lock(); defer { lock.unlock() }; return cancels[provider, default: 0] }
+    func sequenceCount(for provider: ASRProviderID, sequence: UInt64) -> Int { lock.lock(); defer { lock.unlock() }; return sequences[provider, default: [:]][sequence, default: 0] }
+}
+
+private final class OnceFallback: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    private let action: () -> Void
+    init(_ action: @escaping () -> Void) { self.action = action }
+    func call() { lock.lock(); defer { lock.unlock() }; guard !fired else { return }; fired = true; action() }
 }
 
 private struct RecordingAttempt: RealtimeASRAttempt {
@@ -139,8 +187,9 @@ private struct RecordingAttempt: RealtimeASRAttempt {
     let result: String
     func start(language: String) async throws { registry.started(provider) }
     func send(_ pcm: Data) async throws { registry.sent(provider) }
+    func send(_ pcm: Data, sequence: UInt64) async throws { registry.sequenced(provider, sequence); registry.sent(provider) }
     func finish() async throws -> String { result }
-    func cancel() async {}
+    func cancel() async { registry.cancelled(provider) }
 }
 
 private extension RealtimeWireFrame {
