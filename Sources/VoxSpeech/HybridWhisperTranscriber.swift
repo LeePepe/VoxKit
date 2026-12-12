@@ -126,7 +126,7 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
     package func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) {
         guard sessionRelay.isCurrent(id) else { return }
         finalizationPolicyMutex.withLock { $0 = policy }
-        _ = recording.setFinalizationPolicyIfCurrent(policy, id: id)
+        recording.setCurrentFinalizationPolicy(policy)
     }
     package func setCurrentFinalizationPolicy(_ policy: SpeechFinalizationPolicy) { recording.setCurrentFinalizationPolicy(policy) }
 
