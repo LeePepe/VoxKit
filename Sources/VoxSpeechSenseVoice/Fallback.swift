@@ -86,7 +86,10 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             ? (local as? any QuickRecordingReleaseControlling)
             : (apple as? any QuickRecordingReleaseControlling)
         guard let source else { throw QuickRecordingReleaseError.unsupported }
-        defer { rail.remove(snapshot.sessionID) }
+        defer {
+            rail.remove(snapshot.sessionID)
+            rail.clearCurrent()
+        }
         try await source.completeQuickRecordingRelease(snapshot)
     }
 

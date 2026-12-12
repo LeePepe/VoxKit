@@ -87,6 +87,22 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: paths.1.tokensURL), secondTokens)
     }
 
+    func testCompletingQuickReleaseClearsPreparedRailBeforeNextSession() async throws {
+        let local = FakeSpeechSource(state: .ready, failureAfterPartial: false)
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+
+        try source.prepareQuickRecording()
+        let snapshot = try source.freezeQuickRecordingRelease()
+        try await source.completeQuickRecordingRelease(snapshot)
+        local.setLoadingState(.idle)
+
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        for try await _ in session.events() {}
+        XCTAssertEqual(local.startCount, 0)
+        XCTAssertEqual(apple.startCount, 1)
+    }
+
     func testManifestRejectsPathComponentsAndDuplicates() async throws {
         for names in [("../model.onnx", "tokens.txt"), ("model.onnx", "nested/tokens.txt"), ("same", "same")] {
             let invalid = SenseVoiceModelManifest(modelFileName: names.0, tokensFileName: names.1, modelURL: manifest.modelURL, tokensURL: manifest.tokensURL, modelSHA256: manifest.modelSHA256, tokensSHA256: manifest.tokensSHA256)
