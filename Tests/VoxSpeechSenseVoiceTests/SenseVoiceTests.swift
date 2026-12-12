@@ -1,4 +1,6 @@
 import CryptoKit
+import Foundation
+import Synchronization
 import XCTest
 @testable import VoxSpeechSenseVoice
 import VoxCore
@@ -19,14 +21,35 @@ final class SenseVoiceTests: XCTestCase {
         }
     }
 
-    func testStoreVerifiesBothFilesBeforeReady() async throws {
-        let fileSystem = TestFileSystem()
-        let downloader = TestDownloader(fileSystem: fileSystem)
-        let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: downloader, fileSystem: fileSystem)
-        let paths = try await store.prepare()
-        XCTAssertEqual(store.modelLoadingState, .ready)
-        XCTAssertEqual(paths.modelURL.lastPathComponent, "sensevoice-small-int8.onnx")
-        XCTAssertEqual(downloader.downloaded, ["model", "tokens"])
+    func testStoreUsesRealTemporaryDirectoryAndReusesVerifiedActivation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sensevoice-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let modelBytes = Data("model-bytes".utf8)
+        let tokensBytes = Data("tokens-bytes".utf8)
+        let modelHash = SHA256.hash(data: modelBytes).map { String(format: "%02x", $0) }.joined()
+        let tokensHash = SHA256.hash(data: tokensBytes).map { String(format: "%02x", $0) }.joined()
+        let manifest = SenseVoiceModelManifest(modelURL: URL(string: "https://example.invalid/model")!, tokensURL: URL(string: "https://example.invalid/tokens")!, modelSHA256: modelHash, tokensSHA256: tokensHash)
+        let downloader = RealTemporaryDownloader(modelBytes: modelBytes, tokensBytes: tokensBytes)
+        let fileSystem = SystemSenseVoiceFileSystem()
+        let first = SenseVoiceModelStore(manifest: manifest, cacheDirectory: root, downloader: downloader, fileSystem: fileSystem)
+        let paths = try await first.prepare()
+        XCTAssertEqual(try Data(contentsOf: paths.modelURL), modelBytes)
+        XCTAssertEqual(try Data(contentsOf: paths.tokensURL), tokensBytes)
+        XCTAssertEqual(first.modelLoadingState, .ready)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("active").path))
+
+        let second = SenseVoiceModelStore(manifest: manifest, cacheDirectory: root, downloader: downloader, fileSystem: fileSystem)
+        _ = try await second.prepare()
+        XCTAssertEqual(downloader.downloadCount, 2)
+    }
+
+    func testManifestRejectsPathComponentsAndDuplicates() async throws {
+        for names in [("../model.onnx", "tokens.txt"), ("model.onnx", "nested/tokens.txt"), ("same", "same")] {
+            let invalid = SenseVoiceModelManifest(modelFileName: names.0, tokensFileName: names.1, modelURL: manifest.modelURL, tokensURL: manifest.tokensURL, modelSHA256: manifest.modelSHA256, tokensSHA256: manifest.tokensSHA256)
+            let store = SenseVoiceModelStore(manifest: invalid, cacheDirectory: URL(fileURLWithPath: "/sensevoice-invalid"), downloader: TestDownloader(), fileSystem: TestFileSystem())
+            do { _ = try await store.prepare(); XCTFail("Expected invalid manifest") }
+            catch let error as SenseVoiceModelStoreError { XCTAssertEqual(error, .invalidManifest) }
+        }
     }
 
     func testWorkflowPresetRegistersSenseVoiceKind() {
@@ -52,6 +75,16 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(converted?.count, 1)
     }
 
+    func testAppleFailureDoesNotStartAppleRecovery() async throws {
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: true)
+        let source = SenseVoiceAppleFallbackSource(local: FakeSpeechSource(state: .idle, failureAfterPartial: false), apple: apple)
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        var events: [TranscriptionEvent] = []
+        do { for try await event in session.events() { events.append(event) } }
+        catch { XCTAssertTrue(events.contains { if case .partial = $0 { return true }; return false }) }
+        XCTAssertEqual(apple.startCount, 1)
+    }
+
     func testLocalFailureFallsBackToAppleAfterLivePreviewAndKeepsQuickRelease() async throws {
         let local = FakeSpeechSource(state: .ready, failureAfterPartial: true)
         let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
@@ -75,6 +108,45 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(apple.startCount, 1)
     }
 
+    func testFallbackStopDrainsFinalBeforeReturning() async throws {
+        let localSession = LifecycleSpeechSession(finalOnStop: true)
+        let local = LifecycleSpeechSource(session: localSession)
+        let apple = LifecycleSpeechSource(session: LifecycleSpeechSession())
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let events = session.events()
+        let consumer = Task { () -> [TranscriptionEvent] in
+            var values: [TranscriptionEvent] = []
+            for try await event in events { values.append(event) }
+            return values
+        }
+        await session.stop()
+        let values = (try? await consumer.value) ?? []
+        XCTAssertTrue(values.contains { if case .final(let result) = $0 { return result.text == "stop final" }; return false })
+        XCTAssertEqual(localSession.stopCount, 1)
+    }
+
+    func testFallbackCancelDuringRecoveryCancelsAppleSession() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = LifecycleSpeechSource(session: localSession)
+        let appleSession = LifecycleSpeechSession()
+        let apple = LifecycleSpeechSource(session: appleSession, blocksStart: true)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let events = session.events()
+        let consumer = Task { () -> [TranscriptionEvent] in
+            var values: [TranscriptionEvent] = []
+            for try await event in events { values.append(event) }
+            return values
+        }
+        localSession.fail()
+        while apple.startCount == 0 { await Task.yield() }
+        apple.releaseBlockedStart()
+        await session.cancel()
+        _ = try? await consumer.value
+        XCTAssertEqual(appleSession.cancelCount, 1)
+    }
+
     private var manifest: SenseVoiceModelManifest {
         SenseVoiceModelManifest(modelURL: URL(string: "https://example.invalid/model")!, tokensURL: URL(string: "https://example.invalid/tokens")!, modelSHA256: TestFileSystem.modelHash, tokensSHA256: TestFileSystem.tokensHash)
     }
@@ -94,6 +166,19 @@ private final class TestDownloader: SenseVoiceModelDownloading, @unchecked Senda
         downloaded.append(kind)
         fileSystem?.write(kind == "model" ? Data("model-bytes".utf8) : Data("tokens-bytes".utf8), to: destination)
         progress(1, 1)
+    }
+}
+
+private final class RealTemporaryDownloader: SenseVoiceModelDownloading, @unchecked Sendable {
+    private let modelBytes: Data
+    private let tokensBytes: Data
+    private(set) var downloadCount = 0
+    init(modelBytes: Data, tokensBytes: Data) { self.modelBytes = modelBytes; self.tokensBytes = tokensBytes }
+    func download(from source: URL, to destination: URL, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
+        let bytes = source.absoluteString.contains("model") ? modelBytes : tokensBytes
+        try bytes.write(to: destination, options: .atomic)
+        downloadCount += 1
+        progress(Int64(bytes.count), Int64(bytes.count))
     }
 }
 

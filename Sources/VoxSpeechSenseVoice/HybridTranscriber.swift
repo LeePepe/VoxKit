@@ -64,7 +64,9 @@ public final class HybridLocalSenseVoiceTranscriber: SpeechAvailabilityProviding
     }
 
     public func startModelPreloadIfNeeded() {
-        guard store.modelLoadingState == .idle else { return }
+        let state = (engine as? any SenseVoiceRuntimeReadinessProviding)?.runtimeReadiness.modelLoadingState
+            ?? store.modelLoadingState
+        guard state != .ready, !state.isInProgress else { return }
         Task { [engine] in
             do { try await engine.prepare() }
             catch { }

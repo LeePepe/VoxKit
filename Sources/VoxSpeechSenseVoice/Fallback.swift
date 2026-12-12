@@ -47,12 +47,12 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         rail.value = selected
         do {
             let session = try await source.startSession(language: language)
-            return FallbackSpeechSession(primary: session, language: language, apple: apple, rail: rail)
+            return FallbackSpeechSession(primary: session, primaryRail: selected, language: language, apple: apple, rail: rail)
         } catch {
             guard localSourceFailed(error, selected: selected) else { throw error }
             rail.value = .apple
             let session = try await apple.startSession(language: language)
-            return FallbackSpeechSession(primary: session, language: language, apple: apple, rail: rail)
+            return FallbackSpeechSession(primary: session, primaryRail: .apple, language: language, apple: apple, rail: rail)
         }
     }
 
@@ -139,7 +139,7 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
     private let active: ActiveSpeechSession
     private let task: Task<Void, Never>
 
-    init(primary: any SpeechSession, language: Locale,
+    init(primary: any SpeechSession, primaryRail: SenseVoiceAppleFallbackSource.Rail, language: Locale,
          apple: any SpeechSessionSource, rail: RailState) {
         let pair = AsyncThrowingStream<TranscriptionEvent, Error>.makeStream()
         let active = ActiveSpeechSession(primary)
@@ -156,9 +156,18 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
             } catch is CancellationError {
                 pair.continuation.finish(throwing: CancellationError())
             } catch {
+                guard primaryRail == .local else {
+                    pair.continuation.finish(throwing: error)
+                    return
+                }
                 await primary.stop()
                 do {
-                    let fallback = try await apple.startSession(language: language)
+                    let recovery = Task { try await apple.startSession(language: language) }
+                    let fallback = try await withTaskCancellationHandler {
+                        try await recovery.value
+                    } onCancel: {
+                        recovery.cancel()
+                    }
                     guard await active.install(fallback) else {
                         pair.continuation.finish()
                         return
