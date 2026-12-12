@@ -72,16 +72,24 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(secondPaths, paths)
         XCTAssertEqual(downloader.downloadCount, 2)
 
-        try Data("corrupt-model".utf8).write(to: paths.modelURL, options: .atomic)
+        let corruptModel = Data("corrupt-model".utf8)
+        try corruptModel.write(to: paths.modelURL, options: .atomic)
         let repaired = SenseVoiceModelStore(manifest: manifest, cacheDirectory: root, downloader: downloader, fileSystem: fileSystem)
         let repairedPaths = try await repaired.prepare()
+        XCTAssertNotEqual(repairedPaths.modelURL, paths.modelURL)
+        XCTAssertNotEqual(repairedPaths.tokensURL, paths.tokensURL)
+        XCTAssertEqual(try Data(contentsOf: paths.modelURL), corruptModel)
         XCTAssertEqual(try Data(contentsOf: repairedPaths.modelURL), modelBytes)
         XCTAssertEqual(try Data(contentsOf: repairedPaths.tokensURL), tokensBytes)
         XCTAssertEqual(downloader.downloadCount, 4)
 
-        try Data("corrupt-tokens".utf8).write(to: repairedPaths.tokensURL, options: .atomic)
+        let corruptTokens = Data("corrupt-tokens".utf8)
+        try corruptTokens.write(to: repairedPaths.tokensURL, options: .atomic)
         let repairedTokens = SenseVoiceModelStore(manifest: manifest, cacheDirectory: root, downloader: downloader, fileSystem: fileSystem)
         let repairedTokenPaths = try await repairedTokens.prepare()
+        XCTAssertNotEqual(repairedTokenPaths.modelURL, repairedPaths.modelURL)
+        XCTAssertNotEqual(repairedTokenPaths.tokensURL, repairedPaths.tokensURL)
+        XCTAssertEqual(try Data(contentsOf: repairedPaths.tokensURL), corruptTokens)
         XCTAssertEqual(try Data(contentsOf: repairedTokenPaths.modelURL), modelBytes)
         XCTAssertEqual(try Data(contentsOf: repairedTokenPaths.tokensURL), tokensBytes)
         XCTAssertEqual(downloader.downloadCount, 6)
@@ -463,12 +471,22 @@ private final class TestFileSystem: SenseVoiceFileSystem, @unchecked Sendable {
     static let tokensHash = String(repeating: "b", count: 64)
     private let expectedModelHash: String
     private var installed = false
-    init(modelHash: String = String(repeating: "a", count: 64)) { expectedModelHash = modelHash }
+    private var installedDirectory: URL?
+    init(modelHash: String = String(repeating: "a", count: 64)) {
+        expectedModelHash = modelHash
+        installedDirectory = nil
+    }
     func fileExists(at url: URL) -> Bool { installed }
     func createDirectory(at url: URL) throws {}
     func removeItem(at url: URL) throws { installed = false }
+    func subdirectories(at url: URL) -> [URL] { installedDirectory.map { [$0] } ?? [] }
     func atomicallyInstallImmutable(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String,
-                                     modelSHA256: String, tokensSHA256: String) throws { installed = true }
+                                     modelSHA256: String, tokensSHA256: String) throws -> URL {
+        let generation = directory.appendingPathComponent("generation-test")
+        installedDirectory = generation
+        installed = true
+        return generation
+    }
     func write(_ data: Data, to url: URL) { }
     func sha256(of url: URL) throws -> String {
         url.pathExtension == "onnx" ? expectedModelHash : Self.tokensHash
