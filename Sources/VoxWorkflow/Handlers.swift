@@ -172,6 +172,7 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
                 accumulator.append(chunk)
                 if !shouldValidateStructuredOutput { context.emit(.refinedChunk(chunk)) }
             }
+            try Task.checkCancellation()
             text = accumulator.text
             if shouldValidateStructuredOutput {
                 let validated = RefinementOutputValidator().validated(accumulator.text, raw: prompt.request.text)

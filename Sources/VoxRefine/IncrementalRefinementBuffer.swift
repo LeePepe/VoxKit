@@ -48,14 +48,13 @@ public struct IncrementalRefinementBuffer: Sendable, Equatable {
         let rightBoundary = rightAfter == nil || rightAfter?.isWhitespace == true || rightAfter?.isPunctuation == true
         guard rightBoundary else { return false }
 
-        // A multi-character word fragment embedded in the left token is too
-        // ambiguous to treat as retransmission: "end" is a valid suffix of
-        // "send", not evidence that "end date" repeats text. Keep the
-        // two-character fragment case for common chunk boundaries such as
-        // "hello" + "lo world".
+        // A word fragment embedded in the left token is too ambiguous to
+        // treat as retransmission: "in" is a valid suffix of "train", not
+        // evidence that "in Boston" repeats text. Only token-boundary
+        // matches are reliable overlap evidence.
         let leftBefore = left.dropLast(length).last
         let leftBoundary = leftBefore == nil || leftBefore?.isWhitespace == true || leftBefore?.isPunctuation == true
-        return leftBoundary || length <= 2
+        return leftBoundary
     }
 
     private static func isCJK(_ character: Character) -> Bool {
