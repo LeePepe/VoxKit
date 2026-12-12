@@ -10,6 +10,7 @@ actor DefaultRealtimeTranscriptionSession {
     private let transport: any RealtimeTranscriptionTransport
     private let onPartial: @Sendable (String) -> Void
     private let timeout: Duration
+    private let onAcknowledgement: @Sendable (UInt64) async -> Void
     private var phase: Phase = .idle
     private var failure: RealtimeTranscriptionError?
     private var receiver: Task<Void, Never>?
@@ -23,12 +24,15 @@ actor DefaultRealtimeTranscriptionSession {
     init(config: AzureRealtimeTranscriptionConfig,
          transport: any RealtimeTranscriptionTransport = DefaultRealtimeTranscriptionTransport(),
          adapter: (any RealtimeProtocolAdapter)? = nil,
-         timeout: Duration = .seconds(8), onPartial: @escaping @Sendable (String) -> Void) {
+         timeout: Duration = .seconds(8),
+         onPartial: @escaping @Sendable (String) -> Void,
+         onAcknowledgement: @escaping @Sendable (UInt64) async -> Void = { _ in }) {
         self.config = config
         self.adapter = adapter ?? OpenAIRealtimeAdapter(configuration: config)
         self.transport = transport
         self.timeout = timeout
         self.onPartial = onPartial
+        self.onAcknowledgement = onAcknowledgement
     }
 
     func open(language: String) async throws {
@@ -50,12 +54,19 @@ actor DefaultRealtimeTranscriptionSession {
     }
 
     func append(_ pcm: Data) async throws {
+        try await append(pcm, sequence: nil)
+    }
+
+    func append(_ pcm: Data, sequence: UInt64?) async throws {
         guard phase == .streaming else { throw failure ?? RealtimeTranscriptionError.protocolRejected }
         guard !pcm.isEmpty, pcm.count.isMultiple(of: 2), pcm.count <= 65_536 else {
             throw RealtimeTranscriptionError.unsupportedAudio
         }
         audioBytes += pcm.count
-        do { try await send(adapter.audioFrame(pcm)) }
+        do {
+            let frame = sequence.map { adapter.audioFrame(pcm, sequence: $0) } ?? adapter.audioFrame(pcm)
+            try await send(frame)
+        }
         catch { await fail(.connectionFailed); throw failure ?? RealtimeTranscriptionError.connectionFailed }
     }
 
@@ -111,6 +122,7 @@ actor DefaultRealtimeTranscriptionSession {
             throw RealtimeTranscriptionError.protocolRejected
         case .completed:
             guard phase == .finishing, let id = event.itemID else { throw RealtimeTranscriptionError.invalidEvent }
+            if let sequence = event.sequence { await onAcknowledgement(sequence) }
             try transcript.commit(itemID: id)
             if let text = event.text {
                 try transcript.complete(itemID: id, text: text)
@@ -122,6 +134,7 @@ actor DefaultRealtimeTranscriptionSession {
             onPartial(transcript.partialText)
         case .final:
             guard let id = event.itemID, let text = event.text else { throw RealtimeTranscriptionError.invalidEvent }
+            if let sequence = event.sequence { await onAcknowledgement(sequence) }
             try transcript.complete(itemID: id, text: text)
             onPartial(transcript.partialText)
         }

@@ -21,8 +21,13 @@ public protocol RealtimeProtocolAdapter: Sendable {
     var targetSampleRate: Int { get }
     func openFrames(language: String, hints: RealtimeProviderHints) throws -> [RealtimeWireFrame]
     func audioFrame(_ pcm16: Data) -> RealtimeWireFrame
+    func audioFrame(_ pcm16: Data, sequence: UInt64) -> RealtimeWireFrame
     func commitFrames() -> [RealtimeWireFrame]
     func parse(_ frame: Data) throws -> RealtimeProtocolEvent?
+}
+
+public extension RealtimeProtocolAdapter {
+    func audioFrame(_ pcm16: Data, sequence: UInt64) -> RealtimeWireFrame { audioFrame(pcm16) }
 }
 
 public struct RealtimeProtocolEvent: Sendable, Equatable {
@@ -30,9 +35,10 @@ public struct RealtimeProtocolEvent: Sendable, Equatable {
     public let kind: Kind
     public let text: String?
     public let itemID: String?
+    public let sequence: UInt64?
 
-    public init(kind: Kind, text: String? = nil, itemID: String? = nil) {
-        self.kind = kind; self.text = text; self.itemID = itemID
+    public init(kind: Kind, text: String? = nil, itemID: String? = nil, sequence: UInt64? = nil) {
+        self.kind = kind; self.text = text; self.itemID = itemID; self.sequence = sequence
     }
 }
 
@@ -51,17 +57,23 @@ private func stableItemID(_ object: [String: Any]) -> String {
     (object["item_id"] as? String) ?? (object["utterance_id"] as? String) ?? (object["id"] as? String) ?? "default"
 }
 
+private func sequence(_ object: [String: Any]) -> UInt64? {
+    (object["sequence"] as? NSNumber)?.uint64Value
+        ?? (object["audio_sequence"] as? NSNumber)?.uint64Value
+        ?? (object["chunk_sequence"] as? NSNumber)?.uint64Value
+}
+
 private func parseOpenAI(_ data: Data) throws -> RealtimeProtocolEvent? {
     guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
           let type = object["type"] as? String else { throw RealtimeAdapterError.invalidFrame }
     let itemID = stableItemID(object)
     switch type {
-    case "session.updated": return .init(kind: .ready, itemID: itemID)
+    case "session.updated": return .init(kind: .ready, itemID: itemID, sequence: sequence(object))
     case "conversation.item.input_audio_transcription.delta":
-        return .init(kind: .partial, text: object["delta"] as? String, itemID: itemID)
+        return .init(kind: .partial, text: object["delta"] as? String, itemID: itemID, sequence: sequence(object))
     case "conversation.item.input_audio_transcription.completed":
-        return .init(kind: .final, text: object["transcript"] as? String, itemID: itemID)
-    case "input_audio_buffer.committed": return .init(kind: .completed, itemID: itemID)
+        return .init(kind: .final, text: object["transcript"] as? String, itemID: itemID, sequence: sequence(object))
+    case "input_audio_buffer.committed": return .init(kind: .completed, itemID: itemID, sequence: sequence(object))
     case "error", "conversation.item.input_audio_transcription.failed": return .init(kind: .failure, itemID: itemID)
     default: return nil
     }
@@ -83,7 +95,11 @@ public struct OpenAIRealtimeAdapter: RealtimeProtocolAdapter {
     }
 
     public func audioFrame(_ pcm16: Data) -> RealtimeWireFrame {
-        .text((try? jsonData(["type": "input_audio_buffer.append", "audio": pcm16.base64EncodedString()])) ?? Data())
+        audioFrame(pcm16, sequence: 0)
+    }
+
+    public func audioFrame(_ pcm16: Data, sequence: UInt64) -> RealtimeWireFrame {
+        .text((try? jsonData(["type": "input_audio_buffer.append", "audio": pcm16.base64EncodedString(), "sequence": sequence])) ?? Data())
     }
 
     public func commitFrames() -> [RealtimeWireFrame] {

@@ -16,6 +16,7 @@ public struct AzureRealtimeAdapter: RealtimeProtocolAdapter {
     }
 
     public func audioFrame(_ pcm16: Data) -> RealtimeWireFrame { base.audioFrame(pcm16) }
+    public func audioFrame(_ pcm16: Data, sequence: UInt64) -> RealtimeWireFrame { base.audioFrame(pcm16, sequence: sequence) }
     public func commitFrames() -> [RealtimeWireFrame] { base.commitFrames() }
     public func parse(_ frame: Data) throws -> RealtimeProtocolEvent? { try base.parse(frame) }
 }

@@ -296,7 +296,16 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
             if !useMerger { sessionRelay.send(.partial(result)) }
             sessionRelay.send(.final(result))
         } catch {
-            sessionRelay.finish(throwing: error)
+            let appleFinal = appleSpeechText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !appleFinal.isEmpty {
+                let result = TranscriptionResult(
+                    text: appleSpeechText, type: .final,
+                    confidence: nil, timestamp: Date(), locale: snapshot.locale
+                )
+                sessionRelay.send(.final(result))
+            } else {
+                sessionRelay.finish(throwing: error)
+            }
             logger.error("ASR finalization failed")
         }
 
