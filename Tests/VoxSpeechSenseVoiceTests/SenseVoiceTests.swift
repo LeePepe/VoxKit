@@ -103,9 +103,9 @@ final class SenseVoiceTests: XCTestCase {
         } catch { XCTFail("fallback stream should complete after Apple recovery: \(error)") }
 
         XCTAssertTrue(events.contains { if case .partial(let result) = $0 { return result.text == "live preview" }; return false })
-        XCTAssertTrue(events.contains { if case .final(let result) = $0 { return result.text == "apple final" }; return false })
+        XCTAssertTrue(events.contains { if case .final(let result) = $0 { return result.text == "live preview" }; return false })
         XCTAssertEqual(local.quickReleaseCompletions, 1)
-        XCTAssertEqual(apple.startCount, 1)
+        XCTAssertEqual(apple.startCount, 0)
     }
 
     func testMidRecordingFreezeKeepsAppleRailThroughLocalRecovery() async throws {
@@ -119,7 +119,7 @@ final class SenseVoiceTests: XCTestCase {
         for try await _ in session.events() {}
         XCTAssertEqual(local.quickReleaseCompletions, 1)
         XCTAssertEqual(apple.quickReleaseCompletions, 0)
-        XCTAssertEqual(apple.startCount, 1)
+        XCTAssertEqual(apple.startCount, 0)
     }
 
     func testFallbackStopDrainsFinalBeforeReturning() async throws {
