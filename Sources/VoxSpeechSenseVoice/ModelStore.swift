@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Darwin
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -106,8 +107,26 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
     }
 
     public func sha256(of url: URL) throws -> String {
-        let data = try Data(contentsOf: url)
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let descriptor = open(url.path, O_RDONLY)
+        guard descriptor >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { close(descriptor) }
+
+        var hasher = SHA256()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { bytes in
+                read(descriptor, bytes.baseAddress, bytes.count)
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if count == 0 { break }
+            hasher.update(data: Data(bytes: buffer, count: count))
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -126,7 +145,7 @@ public struct URLSessionSenseVoiceModelDownloader: SenseVoiceModelDownloading, S
     }
 }
 
-public final class SenseVoiceModelStore: ModelLoadingStateProviding, @unchecked Sendable {
+public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
     private struct State: Sendable {
         var loading: ModelLoadingState = .idle
         var task: Task<SenseVoiceModelPaths, Error>?
@@ -165,7 +184,7 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, @unchecked 
     @discardableResult
     public func prepare() async throws -> SenseVoiceModelPaths {
         if let installed = installedPaths() {
-            setState(.ready)
+            publishState(.ready)
             return installed
         }
         let (task, owner) = state.withLock { state -> (Task<SenseVoiceModelPaths, Error>, Bool) in
@@ -179,13 +198,13 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, @unchecked 
         }
         do {
             let result = try await task.value
-            if owner { setState(.ready) }
+            if owner { publishState(.ready) }
             return result
         } catch is CancellationError {
-            if owner { setState(.idle) }
+            if owner { publishState(.idle) }
             throw CancellationError()
         } catch {
-            if owner { setState(.failed("model_preparation")) }
+            if owner { publishState(.failed("model_preparation")) }
             throw error
         }
     }
@@ -210,7 +229,7 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, @unchecked 
         try? fileSystem.removeItem(at: model)
         try? fileSystem.removeItem(at: tokens)
 
-        setState(.downloading(progress: 0))
+        publishState(.downloading(progress: 0))
         defer {
             try? fileSystem.removeItem(at: model)
             try? fileSystem.removeItem(at: tokens)
@@ -219,7 +238,7 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, @unchecked 
             try await downloader.download(from: manifest.modelURL, to: model) { [weak self] completed, total in
             guard let self else { return }
             let fraction = total > 0 ? Double(completed) / Double(total) : 0
-            self.setState(.downloading(progress: min(0.5, max(0, fraction * 0.5))))
+            self.publishState(.downloading(progress: min(0.5, max(0, fraction * 0.5))))
             }
         } onCancel: { [fileSystem, model] in
             try? fileSystem.removeItem(at: model)
@@ -234,7 +253,7 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, @unchecked 
             try await downloader.download(from: manifest.tokensURL, to: tokens) { [weak self] completed, total in
             guard let self else { return }
             let fraction = total > 0 ? Double(completed) / Double(total) : 0
-            self.setState(.downloading(progress: 0.5 + min(0.5, max(0, fraction * 0.5))))
+            self.publishState(.downloading(progress: 0.5 + min(0.5, max(0, fraction * 0.5))))
             }
         } onCancel: { [fileSystem, tokens] in
             try? fileSystem.removeItem(at: tokens)
@@ -246,7 +265,7 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, @unchecked 
             throw SenseVoiceModelStoreError.invalidChecksum(file: .tokens)
         }
 
-        setState(.loading)
+        publishState(.loading)
         try Task.checkCancellation()
         try fileSystem.atomicallyActivate(model: model, tokens: tokens, in: cacheDirectory,
                                           modelFileName: manifest.modelFileName,
@@ -254,7 +273,7 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, @unchecked 
         return paths
     }
 
-    private func setState(_ value: ModelLoadingState) {
+    private func publishState(_ value: ModelLoadingState) {
         state.withLock { $0.loading = value }
         loadingRelay.send(value)
     }
