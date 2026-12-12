@@ -9,6 +9,7 @@ private actor StartupCoordinator {
     private var successes: [(ASRProviderID, any RealtimeASRAttempt)] = []
     private var firstWaiter: CheckedContinuation<(ASRProviderID, any RealtimeASRAttempt), Error>?
     private var additionalWaiter: CheckedContinuation<(ASRProviderID, any RealtimeASRAttempt), Error>?
+    private var retired: Set<ASRProviderID> = []
     private var failureWaiter: CheckedContinuation<Void, Never>?
 
     init(expected: Int) { self.expected = expected }
@@ -16,6 +17,7 @@ private actor StartupCoordinator {
     func report(provider: ASRProviderID, attempt: any RealtimeASRAttempt, succeeded: Bool) {
         completed += 1
         if succeeded {
+            guard !retired.contains(provider) else { return }
             successes.append((provider, attempt))
             if let firstWaiter, successes.count == 1 {
                 self.firstWaiter = nil
@@ -43,11 +45,16 @@ private actor StartupCoordinator {
     }
 
     func successful(excluding provider: ASRProviderID) -> [(ASRProviderID, any RealtimeASRAttempt)] {
-        successes.filter { $0.0 != provider }
+        successes.filter { $0.0 != provider && !retired.contains($0.0) }
+    }
+
+    func retire(_ provider: ASRProviderID) {
+        retired.insert(provider)
+        successes.removeAll { $0.0 == provider }
     }
 
     func waitForAdditional(excluding provider: ASRProviderID) async throws -> (ASRProviderID, any RealtimeASRAttempt) {
-        if let result = successes.first(where: { $0.0 != provider }) { return result }
+        if let result = successes.first(where: { $0.0 != provider && !retired.contains($0.0) }) { return result }
         if completed == expected { throw RealtimeTranscriptionError.connectionFailed }
         return try await withCheckedThrowingContinuation { additionalWaiter = $0 }
     }
@@ -176,6 +183,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                     try await rotation.attach(language: language.identifier, attempt: active, alreadyStarted: true)
                     var backup: (any RealtimeASRAttempt)?
                     var backupID: ASRProviderID?
+                    var retiredBackupID: ASRProviderID?
                     let watchdog = Task { [rotation, continuation, fallback] in
                         await rotation.runWatchdog(language: language.identifier, factory: { make(activeID) }) {
                             fallback.call()
@@ -204,7 +212,8 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                     }
                     func refreshBackup() async {
                         guard backup == nil else { return }
-                        guard let secondary = await coordinator.successful(excluding: activeID).first else { return }
+                        guard let secondary = await coordinator.successful(excluding: activeID).first,
+                              secondary.0 != retiredBackupID else { return }
                         do { try await installBackup(secondary) }
                         catch {
                             await health.recordFailure(for: secondary.0)
@@ -217,10 +226,16 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         catch { backupSequences.remove(sequence); throw error }
                     }
                     func markBackupFailed() async {
-                        if let backupID { await health.recordFailure(for: backupID) }
+                        if let backupID {
+                            await health.recordFailure(for: backupID)
+                            await coordinator.retire(backupID)
+                            retiredBackupID = backupID
+                        }
+                        await backup?.cancel()
                         backupHealthy = false
                         backup = nil
                         backupID = nil
+                        backupSequences.removeAll()
                     }
                     do {
                         await refreshBackup()
