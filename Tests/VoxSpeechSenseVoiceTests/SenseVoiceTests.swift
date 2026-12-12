@@ -110,6 +110,6 @@ private final class TestFileSystem: SenseVoiceFileSystem, @unchecked Sendable {
     func atomicallyActivate(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws { installed = true }
     func write(_ data: Data, to url: URL) { }
     func sha256(of url: URL) throws -> String {
-        url.lastPathComponent.contains("model") ? expectedModelHash : Self.tokensHash
+        url.pathExtension == "onnx" ? expectedModelHash : Self.tokensHash
     }
 }

@@ -45,6 +45,7 @@ public struct SenseVoiceModelPaths: Sendable, Equatable {
 public enum SenseVoiceModelStoreError: Error, Sendable, Equatable {
     case invalidChecksum(file: SenseVoiceModelFile)
     case missingInstalledFile(file: SenseVoiceModelFile)
+    case invalidManifest
     case unavailable
 }
 
@@ -71,6 +72,7 @@ public protocol SenseVoiceFileSystem: Sendable {
 }
 
 public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
+    private static let activationLock = Mutex<Void>(())
     public init() {}
 
     public func fileExists(at url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
@@ -93,6 +95,12 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
     }
 
     public func atomicallyActivate(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws {
+        try Self.activationLock.withLock { _ in
+            try activate(model: model, tokens: tokens, in: directory, modelFileName: modelFileName, tokensFileName: tokensFileName)
+        }
+    }
+
+    private func activate(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String) throws {
         let activation = directory.appendingPathComponent(".sensevoice-activation-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: activation) }
         try createDirectory(at: activation)
@@ -174,8 +182,8 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
     public func modelLoadingStates() -> AsyncStream<ModelLoadingState> { loadingRelay.stream() }
 
     public func installedPaths() -> SenseVoiceModelPaths? {
-        let paths = paths
-        guard fileSystem.fileExists(at: paths.modelURL), fileSystem.fileExists(at: paths.tokensURL),
+        guard let names = try? validatedFileNames(), let paths = paths(for: names),
+              fileSystem.fileExists(at: paths.modelURL), fileSystem.fileExists(at: paths.tokensURL),
               (try? fileSystem.sha256(of: paths.modelURL)) == manifest.modelSHA256,
               (try? fileSystem.sha256(of: paths.tokensURL)) == manifest.tokensSHA256 else { return nil }
         return paths
@@ -213,27 +221,48 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
         state.withLock { $0.task?.cancel() }
     }
 
-    private var paths: SenseVoiceModelPaths {
+    private func validatedFileNames() throws -> (model: String, tokens: String) {
+        func valid(_ name: String) -> Bool {
+            !name.isEmpty && name != "." && name != ".." &&
+            !name.contains(where: { $0 == "/" || $0 == "\\" || $0.isNewline }) &&
+            !name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f })
+        }
+        guard valid(manifest.modelFileName), valid(manifest.tokensFileName),
+              manifest.modelFileName != manifest.tokensFileName else { throw SenseVoiceModelStoreError.invalidManifest }
+        return (manifest.modelFileName, manifest.tokensFileName)
+    }
+
+    private func contained(_ child: URL, in directory: URL) -> URL? {
+        let root = directory.standardizedFileURL.resolvingSymlinksInPath()
+        let candidate = child.standardizedFileURL.resolvingSymlinksInPath()
+        let rootPath = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        return candidate.path.hasPrefix(rootPath) ? candidate : nil
+    }
+
+    private func paths(for names: (model: String, tokens: String)) -> SenseVoiceModelPaths? {
         let active = cacheDirectory.appendingPathComponent("active", isDirectory: true)
-        return SenseVoiceModelPaths(
-            modelURL: active.appendingPathComponent(manifest.modelFileName),
-            tokensURL: active.appendingPathComponent(manifest.tokensFileName)
-        )
+        guard let model = contained(active.appendingPathComponent(names.model), in: active),
+              let tokens = contained(active.appendingPathComponent(names.tokens), in: active) else { return nil }
+        return SenseVoiceModelPaths(modelURL: model, tokensURL: tokens)
+    }
+
+    private var paths: SenseVoiceModelPaths {
+        let names = (try? validatedFileNames()) ?? (manifest.modelFileName, manifest.tokensFileName)
+        return paths(for: names) ?? SenseVoiceModelPaths(modelURL: cacheDirectory, tokensURL: cacheDirectory)
     }
 
     private func install() async throws -> SenseVoiceModelPaths {
         try Task.checkCancellation()
+        let names = try validatedFileNames()
+        guard paths(for: names) != nil else { throw SenseVoiceModelStoreError.invalidManifest }
         try fileSystem.createDirectory(at: cacheDirectory)
-        let model = cacheDirectory.appendingPathComponent(".sensevoice-model.part")
-        let tokens = cacheDirectory.appendingPathComponent(".sensevoice-tokens.part")
-        try? fileSystem.removeItem(at: model)
-        try? fileSystem.removeItem(at: tokens)
+        let staging = cacheDirectory.appendingPathComponent(".sensevoice-staging-\(UUID().uuidString)", isDirectory: true)
+        try fileSystem.createDirectory(at: staging)
+        let model = staging.appendingPathComponent(names.model)
+        let tokens = staging.appendingPathComponent(names.tokens)
 
         publishState(.downloading(progress: 0))
-        defer {
-            try? fileSystem.removeItem(at: model)
-            try? fileSystem.removeItem(at: tokens)
-        }
+        defer { try? fileSystem.removeItem(at: staging) }
         try await withTaskCancellationHandler {
             try await downloader.download(from: manifest.modelURL, to: model) { [weak self] completed, total in
             guard let self else { return }
@@ -268,8 +297,8 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
         publishState(.loading)
         try Task.checkCancellation()
         try fileSystem.atomicallyActivate(model: model, tokens: tokens, in: cacheDirectory,
-                                          modelFileName: manifest.modelFileName,
-                                          tokensFileName: manifest.tokensFileName)
+                                          modelFileName: names.model,
+                                          tokensFileName: names.tokens)
         return paths
     }
 

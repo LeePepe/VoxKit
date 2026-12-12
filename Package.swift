@@ -55,7 +55,7 @@ let package = Package(
             dependencies: ["VoxWorkflow", "VoxSpeechWhisperKit", "VoxSpeech", "VoxCore"]
         ),
         .target(name: "VoxSpeechSenseVoice", dependencies: ["VoxSpeech", "VoxCore"]),
-        .target(name: "VoxWorkflowSenseVoice", dependencies: ["VoxWorkflow", "VoxSpeechSenseVoice", "VoxSpeech", "VoxCore"]),
+        .target(name: "VoxWorkflowSenseVoice", dependencies: ["VoxWorkflow", "VoxSpeechSenseVoice", "VoxSpeech", "VoxCore", "VoxLLM"]),
         .testTarget(name: "VoxCoreTests", dependencies: ["VoxCore"]),
         .testTarget(name: "VoxSpeechTests", dependencies: ["VoxSpeech", "VoxCore"]),
         .testTarget(name: "VoxSpeechWhisperKitTests", dependencies: ["VoxSpeechWhisperKit", "VoxSpeech", "VoxCore"]),

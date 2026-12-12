@@ -34,7 +34,7 @@ public final class HybridLocalSenseVoiceTranscriber: SpeechAvailabilityProviding
             local: core,
             apple: AppleSpeechTranscriber(locale: Locale(identifier: "zh-Hans"), logger: logger,
                                           storageLocations: storageLocations),
-            localLoading: modelStore
+            localLoading: (engine as? any SenseVoiceRuntimeReadinessProviding)?.runtimeReadiness ?? modelStore
         )
     }
 

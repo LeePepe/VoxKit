@@ -138,7 +138,7 @@
       ]
     },
     "VoxWorkflowSenseVoice": {
-      "depends_on": ["VoxCore", "VoxSpeech", "VoxWorkflow", "VoxSpeechSenseVoice"],
+      "depends_on": ["VoxCore", "VoxSpeech", "VoxLLM", "VoxWorkflow", "VoxSpeechSenseVoice"],
       "files": ["VoxWorkflowSenseVoice/Registration.swift"]
     }
   },
