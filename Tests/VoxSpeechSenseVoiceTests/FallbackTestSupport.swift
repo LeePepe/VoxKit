@@ -137,8 +137,15 @@ final class LifecycleSpeechSession: SpeechSession, @unchecked Sendable {
         var streaming = false
     }
     private let state: Mutex<State>
+    private let eventsSignal: AsyncStream<Void>.Continuation
+    private let eventsStream: AsyncStream<Void>
 
-    init(finalOnStop: Bool = false) { state = Mutex(State(finalOnStop: finalOnStop)) }
+    init(finalOnStop: Bool = false) {
+        state = Mutex(State(finalOnStop: finalOnStop))
+        let pair = AsyncStream<Void>.makeStream()
+        eventsSignal = pair.continuation
+        eventsStream = pair.stream
+    }
 
     func events() -> AsyncThrowingStream<TranscriptionEvent, Error> {
         let pair = AsyncThrowingStream<TranscriptionEvent, Error>.makeStream()
@@ -148,7 +155,13 @@ final class LifecycleSpeechSession: SpeechSession, @unchecked Sendable {
             return state.stopped || state.cancelled
         }
         if finish { pair.continuation.finish() }
+        eventsSignal.yield(())
         return pair.stream
+    }
+
+    func waitForEvents() async {
+        var iterator = eventsStream.makeAsyncIterator()
+        _ = await iterator.next()
     }
 
     func send(_ event: TranscriptionEvent) {
