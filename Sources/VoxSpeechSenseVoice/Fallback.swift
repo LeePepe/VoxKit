@@ -78,19 +78,17 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                 group.addTask {
                     for await value in local() {
                         guard !Task.isCancelled else { return }
-                        if rail.activeRail(preferred: preferred()) == .local {
-                            continuation.yield(value)
-                        }
+                        if rail.activeRail(preferred: preferred()) == .local { continuation.yield(value) }
                     }
                 }
                 group.addTask {
                     for await value in apple() {
                         guard !Task.isCancelled else { return }
-                        if rail.activeRail(preferred: preferred()) == .apple {
-                            continuation.yield(value)
-                        }
+                        if rail.activeRail(preferred: preferred()) == .apple { continuation.yield(value) }
                     }
                 }
+                _ = await group.next()
+                group.cancelAll()
             }
             rail.clearForwardingIfCurrent(forwardingOwner)
             continuation.finish()
