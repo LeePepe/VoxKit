@@ -24,6 +24,7 @@ final class DualRailASRTests: XCTestCase {
         let fallback = CountingFallback()
         let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime], factory: { _ in attempt })
         let transcriber = HybridRealtimeTranscriber(runner: runner, fallback: fallback)
+        await transcriber.receiveApple(.init(text: "hello", type: .partial))
         let transcribing = Task { await transcriber.transcribe(language: .current, audio: [Data([1])]) }
         try await attempt.entered.wait()
         await transcriber.cancelRightRail()
@@ -341,6 +342,62 @@ final class DualRailASRTests: XCTestCase {
             XCTAssertEqual(attempts.finishCount(for: provider), 0)
         }
         XCTAssertEqual(attempts.fallbackCount, 0)
+    }
+
+    func testHybridTranscriberRejectsSuccessfulCloudAndBatchWithoutAppleEvidence() async throws {
+        let attempts = AttemptRegistry()
+        let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime], health: ProviderHealthTracker(),
+                                             hedgeDelay: .seconds(5)) { provider in
+            RecordingAttempt(provider: provider, registry: attempts, result: "cloud transcript")
+        }
+        let fallback = CountingFallback()
+        let transcriber = HybridRealtimeTranscriber(runner: runner, fallback: fallback)
+
+        let noApple = await transcriber.transcribe(language: .current, audio: [Data(repeating: 1, count: 640)])
+        XCTAssertNil(noApple)
+        XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 0)
+        XCTAssertEqual(fallback.calls, 0)
+
+        await transcriber.receiveApple(.init(text: "   \n\t ", type: .partial))
+        let whitespaceApple = await transcriber.transcribe(language: .current, audio: [Data(repeating: 1, count: 640)])
+        XCTAssertNil(whitespaceApple)
+        XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 0)
+        XCTAssertEqual(fallback.calls, 0)
+
+        let failingRunner = HedgedRealtimeASRRunner(chain: [.openAIRealtime], health: ProviderHealthTracker(),
+                                                    hedgeDelay: .seconds(5)) { _ in FailingAttempt() }
+        let batchOnlyTranscriber = HybridRealtimeTranscriber(runner: failingRunner, fallback: fallback)
+        let batchWithoutApple = await batchOnlyTranscriber.transcribe(language: .current, audio: [Data(repeating: 1, count: 640)])
+        XCTAssertNil(batchWithoutApple)
+        XCTAssertEqual(fallback.calls, 0)
+    }
+
+    func testConcurrentAttachRejectsSecondCallerWithoutLeakingTransport() async throws {
+        let attempts = AttemptRegistry(), entered = RailBarrier(), gate = RailBarrier()
+        let first = RecordingAttempt(provider: .openAIRealtime, registry: attempts, result: "first",
+                                     startGate: gate, entered: entered)
+        let second = RecordingAttempt(provider: .azureRealtime, registry: attempts, result: "second")
+        let session = RotatingRealtimeSession(maximumReconnects: 0)
+
+        let attachFirst = Task { try await session.attach(language: "zh", attempt: first) }
+        try await entered.wait()
+
+        do {
+            try await session.attach(language: "zh", attempt: second)
+            XCTFail("Expected protocolRejected for concurrent attach")
+        } catch {
+            XCTAssertEqual(error as? RealtimeTranscriptionError, .protocolRejected)
+        }
+        XCTAssertEqual(attempts.startCount(for: .azureRealtime), 0)
+        XCTAssertEqual(attempts.cancelCount(for: .azureRealtime), 0)
+
+        await gate.open()
+        try await attachFirst.value
+        XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 1)
+
+        await session.cancel()
+        XCTAssertEqual(attempts.cancelCount(for: .openAIRealtime), 1)
+        XCTAssertEqual(attempts.cancelCount(for: .azureRealtime), 0)
     }
 
 private struct CancellationAwareAttempt: RealtimeASRAttempt {

@@ -134,6 +134,7 @@ public actor RotatingRealtimeSession {
     private var beganAt: Date?
     private var attempts: [UUID: Attempt] = [:]
     private var active: UUID?
+    private var attaching = false
     private var backup: UUID?
     private var starting: Set<UUID> = []
     private var startupWaiter: CheckedContinuation<Void, Never>?
@@ -362,13 +363,22 @@ public actor RotatingRealtimeSession {
     public func attach(language: String, attempt: any RealtimeASRAttempt, alreadyStarted: Bool = false,
                        consumer: String = "default") async throws {
         try checkLive()
-        guard active == nil else { throw RealtimeTranscriptionError.protocolRejected }
+        guard active == nil, !attaching, !finishing else { throw RealtimeTranscriptionError.protocolRejected }
+        attaching = true
+        defer { attaching = false }
         let id = UUID()
         register(id, ASRProviderID(consumer), attempt, budget: maximumReconnects)
-        if !alreadyStarted { try await attempt.start(language: language) }
-        try checkLive()
-        attempts[id]?.liveHealthy = true
-        active = id
+        do {
+            if !alreadyStarted { try await attempt.start(language: language) }
+            try checkLive()
+            guard active == nil, !finishing else { throw RealtimeTranscriptionError.protocolRejected }
+            attempts[id]?.liveHealthy = true
+            active = id
+        } catch {
+            // Once teardown starts, it owns cancellation of all registered attempts.
+            if teardown == nil, attempts.removeValue(forKey: id) != nil { await attempt.cancel() }
+            throw error
+        }
     }
 
     private var current: Attempt? { active.flatMap { attempts[$0] } }
@@ -566,6 +576,8 @@ public actor HybridRealtimeTranscriber {
     private let runner: HedgedRealtimeASRRunner
     private let fallback: (any HybridBatchFallback)?
     private var appleText = ""
+    // Only receiveApple stores text, and it never stores whitespace-only results.
+    private var hasRecognizedSpeech: Bool { !appleText.isEmpty }
     private var cloudText = ""
     private var rightRailCancelled = false
     private var inFlight: Task<HybridRealtimeTranscriptionResult?, Never>?
@@ -586,7 +598,7 @@ public actor HybridRealtimeTranscriber {
         inFlight = nil
     }
     public func transcribe(language: Locale, audio: [Data]) async -> HybridRealtimeTranscriptionResult? {
-        guard !rightRailCancelled, !Task.isCancelled, inFlight == nil else { return nil }
+        guard hasRecognizedSpeech, !rightRailCancelled, !Task.isCancelled, inFlight == nil else { return nil }
         let task = Task { [runner, fallback, appleText] () -> HybridRealtimeTranscriptionResult? in
             do {
                 let result = try await runner.runResult(language: language.identifier, audio: audio)
@@ -601,7 +613,7 @@ public actor HybridRealtimeTranscriber {
                         return .init(text: text, source: .batchFallback)
                     } catch { if isASRCancellation(error) { return nil } }
                 }
-                guard !Task.isCancelled, !appleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                guard !Task.isCancelled else { return nil }
                 return .init(text: appleText, source: .appleFinal)
             }
         }

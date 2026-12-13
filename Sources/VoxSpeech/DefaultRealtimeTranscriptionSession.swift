@@ -122,8 +122,9 @@ actor DefaultRealtimeTranscriptionSession {
         }
     }
 
-    private func receive(_ data: Data) async throws {
-        guard phase != .completed, phase != .failed, data.count <= 1_048_576 else { return }
+    func receive(_ data: Data) async throws {
+        guard phase != .completed, phase != .failed else { return }
+        guard data.count <= 1_048_576 else { throw RealtimeTranscriptionError.invalidEvent }
         guard let event = try adapter.parse(data) else { return }
         switch event.kind {
         case .ready:

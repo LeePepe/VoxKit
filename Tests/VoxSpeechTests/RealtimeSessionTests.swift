@@ -209,4 +209,20 @@ final class RealtimeSessionTests: XCTestCase {
         do { _ = try await session.finish(); XCTFail("Expected timeout") }
         catch { XCTAssertEqual(error as? RealtimeTranscriptionError, .timeout) }
     }
+
+    func testOversizedFrameThrowsInvalidEventWhileActiveAndTerminalPhaseIgnoresFrame() async throws {
+        let socket = FakeRealtimeTransport()
+        let session = DefaultRealtimeTranscriptionSession(config: try config(), transport: socket, onPartial: { _ in })
+        try await session.open(language: "zh")
+        let oversized = Data(repeating: 0x41, count: 1_048_577)
+        do {
+            try await session.receive(oversized)
+            XCTFail("Expected invalidEvent for oversized frame")
+        } catch {
+            XCTAssertEqual(error as? RealtimeTranscriptionError, .invalidEvent)
+        }
+
+        await session.cancel()
+        try await session.receive(oversized)
+    }
 }
