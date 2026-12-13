@@ -275,7 +275,7 @@ private final class RailState: Sendable {
 
     func matchesRelease(owner: UUID?, generation: UInt64) -> Bool {
         state.withLock { state in
-            state.generation == generation && state.preparedOwner == owner
+            state.generation == generation && (state.preparedOwner == owner || state.currentOwner == owner)
         }
     }
 

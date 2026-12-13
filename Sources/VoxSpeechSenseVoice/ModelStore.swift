@@ -189,6 +189,9 @@ public struct URLSessionSenseVoiceModelDownloader: SenseVoiceModelDownloading, S
             throw error
         } catch let error as URLError where error.code == .cancelled {
             throw CancellationError()
+        } catch let error as NSError {
+            _ = error.domain
+            throw SenseVoiceModelStoreError.downloadFailed
         } catch {
             throw SenseVoiceModelStoreError.downloadFailed
         }
