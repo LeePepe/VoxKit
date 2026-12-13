@@ -243,11 +243,14 @@ private final class RailState: Sendable {
         }
     }
 
-    func finishRecovery(_ rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID? = nil) {
+    func finishRecovery(_ rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID, generation: UInt64) -> Bool {
         state.withLock { state in
+            guard state.generation == generation,
+                  state.currentOwner == owner || state.preparedOwner == owner else { return false }
             if state.recovering == rail { state.recovering = nil }
             state.current = rail
             state.currentOwner = owner
+            return true
         }
     }
 
@@ -497,8 +500,12 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
                         pair.continuation.finish()
                         return
                     }
+                    guard rail.finishRecovery(.apple, owner: owner, generation: generation) else {
+                        await fallback.cancel()
+                        pair.continuation.finish(throwing: CancellationError())
+                        return
+                    }
                     recoverySucceeded = true
-                    rail.finishRecovery(.apple, owner: owner)
                     if let latestPreview, !latestPreview.text.isEmpty {
                         pair.continuation.yield(.partial(latestPreview))
                     }

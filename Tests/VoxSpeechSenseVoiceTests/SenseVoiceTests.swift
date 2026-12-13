@@ -394,6 +394,8 @@ final class SenseVoiceTests: XCTestCase {
         let appleLevel = await levelIterator.next()
         XCTAssertEqual(appleCapture, .paused)
         XCTAssertEqual(appleLevel, 0.75)
+        local.finishStreams()
+        apple.finishStreams()
         await session.cancel()
         _ = try? await consumer.value
     }
