@@ -329,10 +329,11 @@ import VoxSpeech
     #expect(base.updateCount == 1)
     owned.updateFinalizationPolicy(.workflowBatchOwned)
     #expect(base.updateCount == 1)
-    let events = try? await BuiltInWorkflowNodeHandler.consume(session: owned, context: WorkflowNodeContext(
-        node: NodeSpec(id: "speech", kind: .speechAzureRealtime),
-        inputs: [], configuration: workflowConfiguration(calls: calls)))
-    #expect(events == nil)
+    await #expect(throws: WorkflowRuntimeError.nodeFailed) {
+        try await BuiltInWorkflowNodeHandler.consume(session: owned, context: WorkflowNodeContext(
+            node: NodeSpec(id: "speech", kind: .speechAzureRealtime),
+            inputs: [], configuration: workflowConfiguration(calls: calls)))
+    }
 }
 
 @Test func testFailurePoliciesFailFallbackAndDefaultReproduceEB2EB3EB8() async throws {

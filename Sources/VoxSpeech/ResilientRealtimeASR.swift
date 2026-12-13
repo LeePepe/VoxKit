@@ -21,7 +21,16 @@ public final class RingAudioReplayBuffer: Sendable {
     private let maximumBytes: Int
 
     public init(seconds: TimeInterval = 60, sampleRate: Int = 24_000, channels: Int = 1) {
-        maximumBytes = max(1, Int(seconds * Double(sampleRate * channels * 2)))
+        // Invalid dimensions retain the minimum window rather than trapping or allocating an unbounded ring.
+        let (samples, samplesOverflow) = sampleRate.multipliedReportingOverflow(by: channels)
+        let (bytesPerSecond, bytesOverflow) = samples.multipliedReportingOverflow(by: 2)
+        guard seconds.isFinite, seconds > 0, sampleRate > 0, channels > 0,
+              !samplesOverflow, !bytesOverflow,
+              let capacity = Int(exactly: (seconds * Double(bytesPerSecond)).rounded(.down)) else {
+            maximumBytes = 1
+            return
+        }
+        maximumBytes = max(1, capacity)
     }
 
     @discardableResult

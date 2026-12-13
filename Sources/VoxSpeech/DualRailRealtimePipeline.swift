@@ -103,7 +103,12 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
     }
 
     package func append(_ buffer: AVAudioPCMBuffer) {
-        guard let snapshot = try? RealtimeAudioSnapshot(buffer) else { return }
+        let snapshot: RealtimeAudioSnapshot
+        do { snapshot = try RealtimeAudioSnapshot(buffer) }
+        catch {
+            continuation.finish(throwing: error)
+            return
+        }
         worker.withLock { state in
             guard !state.cancelled else { return }
             let increment = Double(snapshot.frames) * 48_000 / snapshot.sampleRate

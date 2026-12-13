@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Synchronization
 import XCTest
@@ -42,6 +43,62 @@ actor RailBarrier {
 }
 
 final class DualRailReliabilityTests: XCTestCase {
+    private func config() throws -> AzureRealtimeTranscriptionConfig {
+        try AzureRealtimeTranscriptionConfig(endpoint: URL(string: "https://example.invalid")!,
+            apiKey: Credential(rawValue: "fixture"), deployment: "live")
+    }
+
+    func testProductionSessionPreservesTransportCancellationWithoutTaskCancellation() async throws {
+        for stage in CancellingTransport.Stage.allCases {
+            let transport = CancellingTransport(stage)
+            let session = DefaultRealtimeTranscriptionSession(config: try config(), transport: transport, onPartial: { _ in })
+            do {
+                try await session.open(language: "en")
+                try await session.append(Data(repeating: 0, count: DefaultRealtimeTranscriptionSession.minimumAudioBytes))
+                _ = try await session.finish()
+                XCTFail("Expected cancellation at \(stage)")
+            } catch is CancellationError {
+                XCTAssertFalse(Task.isCancelled)
+                let closed = await transport.closed
+                XCTAssertTrue(closed)
+            }
+        }
+    }
+
+    func testInvalidSnapshotFailsInsteadOfFinalizingTruncatedAudio() async throws {
+        let fallbacks = Mutex(0)
+        let pipeline = DualRailRealtimePipeline(config: try config(), onPartial: { _ in },
+            onFallback: { fallbacks.withLock { $0 += 1 } }, attemptFactory: { _ in TestAttempt() })
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4800))
+        await pipeline.start(language: .current)
+        buffer.frameLength = 4800
+        pipeline.append(buffer)
+        buffer.frameLength = 0
+        pipeline.append(buffer)
+        do {
+            _ = try await pipeline.finish()
+            XCTFail("Rejected audio must fail the realtime stream")
+        } catch {
+            XCTAssertEqual(error as? RealtimeTranscriptionError, .unsupportedAudio)
+        }
+        XCTAssertEqual(fallbacks.withLock { $0 }, 1)
+    }
+
+    func testInvalidReplayDimensionsUseMinimumCapacity() {
+        let dimensions: [(TimeInterval, Int, Int)] = [
+            (.nan, 1, 1), (.infinity, 1, 1), (.greatestFiniteMagnitude, 1, 1),
+            (Double(Int.max), 1, 1), (1, .max, 1), (1, 2, .max), (1, .max, .max),
+            (0, 1, 1), (-1, 1, 1), (1, 0, 1), (1, 1, -1)
+        ]
+        for (seconds, rate, channels) in dimensions {
+            let replay = RingAudioReplayBuffer(seconds: seconds, sampleRate: rate, channels: channels)
+            replay.append(Data([1])); replay.append(Data([2]))
+            XCTAssertEqual(replay.bufferedBytes, 1)
+            XCTAssertEqual(replay.replay(from: 1).map(\.pcm), [Data([2])])
+        }
+    }
+
     func testIndependentAttemptCursorsDoNotAdvanceTogether() throws {
         let replay = RingAudioReplayBuffer(seconds: 1, sampleRate: 1)
         replay.append(Data([1, 2]))
@@ -58,15 +115,34 @@ final class DualRailReliabilityTests: XCTestCase {
     func testFinishOnlyStreamOutlives165SecondHistoryWithoutStallOrReconnect() async throws {
         let time = Mutex(Date(timeIntervalSince1970: 0))
         let replay = RingAudioReplayBuffer(seconds: 165)
+        let sleeping = RailBarrier(), wake = RailBarrier(), rearmed = RailBarrier(), parked = RailBarrier()
+        let sleeps = Mutex(0), starts = Mutex(0)
         let rotation = RotatingRealtimeSession(replay: replay, clock: .init(now: { time.withLock { $0 } },
-            sleep: { try await Task.sleep(for: $0) }))
+            sleep: { duration in
+                XCTAssertEqual(duration, .seconds(165))
+                let first = sleeps.withLock { $0 += 1; return $0 == 1 }
+                if first {
+                    await sleeping.open()
+                    try await wake.wait()
+                } else {
+                    await rearmed.open()
+                    try await parked.wait()
+                }
+            }))
         let live = TestAttempt()
-        await rotation.begin(language: "en", stallDetectionEnabled: false)
-        try await rotation.attach(language: "en", attempt: live)
+        try await rotation.start(language: "en", providers: [.openAIRealtime], health: .init(),
+            onPartial: { _ in }, onFallback: { XCTFail("Healthy stream should not fall back") }) { _, _ in
+                starts.withLock { $0 += 1 }
+                return live
+            }
+        try await sleeping.wait()
         for _ in 0..<170 {
             try await rotation.send(Data(repeating: 0, count: 48_000))
             time.withLock { $0.addTimeInterval(1) }
         }
+        await wake.open()
+        try await rearmed.wait()
+        XCTAssertEqual(starts.withLock { $0 }, 1)
         let stalled = await rotation.isStalled()
         let eligible = await rotation.canReconnect()
         XCTAssertFalse(stalled)
@@ -134,6 +210,34 @@ final class DualRailReliabilityTests: XCTestCase {
         let result = await transcriber.transcribe(language: .current, audio: [Data([1, 2])])
         XCTAssertNil(result)
         XCTAssertEqual(fallback.calls.withLock { $0 }, 0)
+    }
+
+    private actor CancellingTransport: RealtimeTranscriptionTransport {
+        enum Stage: CaseIterable { case open, append, commit }
+        let stage: Stage
+        private var ready = false
+        private(set) var closed = false
+        private let blocked = RailBarrier()
+        init(_ stage: Stage) { self.stage = stage }
+        func connect(request: URLRequest) async throws {
+            if stage == .open { throw CancellationError() }
+        }
+        func send(_ data: Data) async throws {
+            let payload = String(decoding: data, as: UTF8.self)
+            if (stage == .append && payload.contains("input_audio_buffer.append")) ||
+               (stage == .commit && payload.contains("input_audio_buffer.commit")) {
+                throw CancellationError()
+            }
+        }
+        func receive() async throws -> Data {
+            if !ready {
+                ready = true
+                return Data(#"{"type":"session.updated"}"#.utf8)
+            }
+            try await blocked.wait()
+            throw CancellationError()
+        }
+        func close() async { closed = true; await blocked.close() }
     }
 
     private final class BatchSpy: HybridBatchFallback {

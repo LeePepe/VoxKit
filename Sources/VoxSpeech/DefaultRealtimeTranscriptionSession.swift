@@ -50,6 +50,9 @@ actor DefaultRealtimeTranscriptionSession {
                 try await send(frame)
             }
             try await waitUntilReady()
+        } catch let error as CancellationError {
+            await fail(.cancelled)
+            throw error
         } catch {
             let safeError = failure ?? (error as? RealtimeTranscriptionError) ?? .connectionFailed
             await fail(safeError)
@@ -70,8 +73,10 @@ actor DefaultRealtimeTranscriptionSession {
         do {
             let frame = sequence.map { adapter.audioFrame(pcm, sequence: $0) } ?? adapter.audioFrame(pcm)
             try await send(frame)
-        }
-        catch { await fail(.connectionFailed); throw failure ?? RealtimeTranscriptionError.connectionFailed }
+        } catch let error as CancellationError {
+            await fail(.cancelled)
+            throw error
+        } catch { await fail(.connectionFailed); throw failure ?? RealtimeTranscriptionError.connectionFailed }
     }
 
     func finish() async throws -> String {
@@ -84,6 +89,9 @@ actor DefaultRealtimeTranscriptionSession {
             armDeadline()
             do {
                 for frame in adapter.commitFrames() { try await send(frame) }
+            } catch let error as CancellationError {
+                await fail(.cancelled)
+                throw error
             } catch { await fail(.connectionFailed) }
         }
         return try await withCheckedThrowingContinuation { continuation in
@@ -108,6 +116,8 @@ actor DefaultRealtimeTranscriptionSession {
                     guard let self else { return }
                     try await self.receive(data)
                 }
+            } catch is CancellationError {
+                await self?.fail(.cancelled)
             } catch { await self?.fail((error as? RealtimeTranscriptionError) ?? .connectionFailed) }
         }
     }
