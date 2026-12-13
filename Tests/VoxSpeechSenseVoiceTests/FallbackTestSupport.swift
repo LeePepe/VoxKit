@@ -167,6 +167,8 @@ final class CaptureSwitchingSpeechSource: SpeechSessionSource, ModelLoadingState
     private let levels: AsyncStream<Float>.Continuation
     private let captureStream: AsyncStream<AudioCaptureState>
     private let levelsStream: AsyncStream<Float>
+    private let subscriptionSignal: AsyncStream<Void>.Continuation
+    private let subscriptionStream: AsyncStream<Void>
 
     init(state: ModelLoadingState, session: any SpeechSession) {
         loadingState = Mutex(state)
@@ -177,6 +179,9 @@ final class CaptureSwitchingSpeechSource: SpeechSessionSource, ModelLoadingState
         let levelsPair = AsyncStream<Float>.makeStream()
         levels = levelsPair.continuation
         levelsStream = levelsPair.stream
+        let subscription = AsyncStream<Void>.makeStream()
+        subscriptionSignal = subscription.continuation
+        subscriptionStream = subscription.stream
     }
 
     var providerKind: ASRProviderType { .custom }
@@ -186,8 +191,19 @@ final class CaptureSwitchingSpeechSource: SpeechSessionSource, ModelLoadingState
     var hasSpeechPermission: Bool { true }
     func requestMicrophonePermission() async -> Bool { true }
     func requestSpeechPermission() async -> Bool { true }
-    func captureStates() -> AsyncStream<AudioCaptureState> { captureStream }
-    func audioLevels() -> AsyncStream<Float> { levelsStream }
+    func captureStates() -> AsyncStream<AudioCaptureState> {
+        subscriptionSignal.yield(())
+        return captureStream
+    }
+    func audioLevels() -> AsyncStream<Float> {
+        subscriptionSignal.yield(())
+        return levelsStream
+    }
+    func finishStreams() {
+        capture.finish()
+        levels.finish()
+        subscriptionSignal.finish()
+    }
     func startSession(language: Locale) async throws -> any SpeechSession { session }
     var modelLoadingState: ModelLoadingState { loadingState.withLock { $0 } }
     func modelLoadingStates() -> AsyncStream<ModelLoadingState> {
