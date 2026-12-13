@@ -77,15 +77,32 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
     private static let activationLock = Mutex<Void>(())
     public init() {}
 
+    private func sanitize(_ error: Error) -> Error {
+        switch error {
+        case is CancellationError, is SenseVoiceModelStoreError:
+            return error
+        default:
+            return SenseVoiceModelStoreError.unavailable
+        }
+    }
+
     public func fileExists(at url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
 
     public func createDirectory(at url: URL) throws {
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        } catch {
+            throw sanitize(error)
+        }
     }
 
     public func removeItem(at url: URL) throws {
         guard fileExists(at: url) else { return }
-        try FileManager.default.removeItem(at: url)
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch {
+            throw sanitize(error)
+        }
     }
 
     public func subdirectories(at url: URL) -> [URL] {
@@ -99,52 +116,60 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
 
     public func atomicallyInstallImmutable(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String,
                                            modelSHA256: String, tokensSHA256: String) throws -> URL {
-        try Self.activationLock.withLock { _ in
-            try createDirectory(at: directory)
-            for generation in subdirectories(at: directory) where !generation.lastPathComponent.hasPrefix(".") {
-                let installedModel = generation.appendingPathComponent(modelFileName)
-                let installedTokens = generation.appendingPathComponent(tokensFileName)
-                if fileExists(at: installedModel), fileExists(at: installedTokens),
-                   (try? sha256(of: installedModel)) == modelSHA256,
-                   (try? sha256(of: installedTokens)) == tokensSHA256 { return generation }
+        do {
+            return try Self.activationLock.withLock { _ in
+                try createDirectory(at: directory)
+                for generation in subdirectories(at: directory) where !generation.lastPathComponent.hasPrefix(".") {
+                    let installedModel = generation.appendingPathComponent(modelFileName)
+                    let installedTokens = generation.appendingPathComponent(tokensFileName)
+                    if fileExists(at: installedModel), fileExists(at: installedTokens),
+                       (try? sha256(of: installedModel)) == modelSHA256,
+                       (try? sha256(of: installedTokens)) == tokensSHA256 { return generation }
+                }
+                let generation = directory.appendingPathComponent("generation-\(UUID().uuidString)", isDirectory: true)
+                let staging = directory.appendingPathComponent(".generation-staging-\(UUID().uuidString)", isDirectory: true)
+                do {
+                    try createDirectory(at: staging)
+                    try FileManager.default.copyItem(at: model, to: staging.appendingPathComponent(modelFileName))
+                    try FileManager.default.copyItem(at: tokens, to: staging.appendingPathComponent(tokensFileName))
+                    try FileManager.default.moveItem(at: staging, to: generation)
+                    return generation
+                } catch {
+                    try? removeItem(at: staging)
+                    try? removeItem(at: generation)
+                    throw error
+                }
             }
-            let generation = directory.appendingPathComponent("generation-\(UUID().uuidString)", isDirectory: true)
-            let staging = directory.appendingPathComponent(".generation-staging-\(UUID().uuidString)", isDirectory: true)
-            do {
-                try createDirectory(at: staging)
-                try FileManager.default.copyItem(at: model, to: staging.appendingPathComponent(modelFileName))
-                try FileManager.default.copyItem(at: tokens, to: staging.appendingPathComponent(tokensFileName))
-                try FileManager.default.moveItem(at: staging, to: generation)
-                return generation
-            } catch {
-                try? removeItem(at: staging)
-                try? removeItem(at: generation)
-                throw error
-            }
+        } catch {
+            throw sanitize(error)
         }
     }
 
     public func sha256(of url: URL) throws -> String {
-        let descriptor = open(url.path, O_RDONLY)
-        guard descriptor >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        defer { close(descriptor) }
-
-        var hasher = SHA256()
-        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
-        while true {
-            let count = buffer.withUnsafeMutableBytes { bytes in
-                read(descriptor, bytes.baseAddress, bytes.count)
-            }
-            if count < 0 {
-                if errno == EINTR { continue }
+        do {
+            let descriptor = open(url.path, O_RDONLY)
+            guard descriptor >= 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
-            if count == 0 { break }
-            hasher.update(data: Data(bytes: buffer, count: count))
+            defer { close(descriptor) }
+
+            var hasher = SHA256()
+            var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+            while true {
+                let count = buffer.withUnsafeMutableBytes { bytes in
+                    read(descriptor, bytes.baseAddress, bytes.count)
+                }
+                if count < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                if count == 0 { break }
+                hasher.update(data: Data(bytes: buffer, count: count))
+            }
+            return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        } catch {
+            throw sanitize(error)
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
 

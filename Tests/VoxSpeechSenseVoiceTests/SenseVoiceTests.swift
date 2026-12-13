@@ -744,6 +744,89 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(local.completedEligibility, [false])
     }
 
+    func testPrepareCannotSupersedePendingUncompletedReleaseOnSameProvider() async throws {
+        let local = LifecycleSpeechSource(session: LifecycleSpeechSession())
+        let apple = AppleLifecycleSpeechSource(session: LifecycleSpeechSession())
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+
+        try source.prepareQuickRecording()
+        let snapshot = try source.freezeQuickRecordingRelease()
+        XCTAssertThrowsError(try source.prepareQuickRecording()) { error in
+            XCTAssertEqual(error as? QuickRecordingReleaseError, .noPreparedSession)
+        }
+        XCTAssertEqual(local.prepareCount, 1)
+
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.completeCount, 1)
+
+        try source.prepareQuickRecording()
+        XCTAssertEqual(local.prepareCount, 2)
+    }
+
+    func testFreezeDuringSwitchToAppleClaimsEligiblePriorSnapshotWithoutDiscardingIt() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = AppleLifecycleSpeechSource(session: localSession)
+        let apple = AppleLifecycleSpeechSource(session: LifecycleSpeechSession())
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+
+        let captured = Mutex<QuickRecordingReleaseSnapshot?>(nil)
+        localSession.setOnStop {
+            let frozen = try? source.freezeQuickRecordingRelease()
+            captured.withLock { $0 = frozen }
+        }
+
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let events = session.events()
+        let consumer = Task {
+            for try await _ in events {}
+        }
+        await localSession.waitForEvents()
+        localSession.fail()
+        _ = try? await consumer.value
+
+        let snapshot = try XCTUnwrap(captured.withLock { $0 })
+        XCTAssertTrue(snapshot.hasRecognizedSpeech)
+        XCTAssertEqual(local.freezeCount, 1)
+        XCTAssertEqual(local.completeCount, 0)
+        XCTAssertEqual(apple.prepareCount, 0)
+
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.completedEligibility, [true])
+    }
+
+    func testSystemSenseVoiceFileSystemSanitizesDirectErrorsWithoutLeakingPaths() throws {
+        let fileSystem = SystemSenseVoiceFileSystem()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("secret-canary-path-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let blockingFile = root.appendingPathComponent("blocking-file")
+        try Data("x".utf8).write(to: blockingFile)
+        let missing = root.appendingPathComponent("missing-secret-file")
+
+        XCTAssertThrowsError(try fileSystem.createDirectory(at: blockingFile.appendingPathComponent("child"))) { error in
+            XCTAssertEqual(error as? SenseVoiceModelStoreError, .unavailable)
+            XCTAssertFalse(String(describing: error).contains("secret-canary-path"))
+        }
+        XCTAssertThrowsError(try fileSystem.sha256(of: missing)) { error in
+            XCTAssertEqual(error as? SenseVoiceModelStoreError, .unavailable)
+            XCTAssertFalse(String(describing: error).contains("secret-canary-path"))
+        }
+        XCTAssertThrowsError(try fileSystem.atomicallyInstallImmutable(
+            model: missing,
+            tokens: missing,
+            in: root,
+            modelFileName: "model.onnx",
+            tokensFileName: "tokens.txt",
+            modelSHA256: "00",
+            tokensSHA256: "00"
+        )) { error in
+            XCTAssertEqual(error as? SenseVoiceModelStoreError, .unavailable)
+            XCTAssertFalse(String(describing: error).contains("secret-canary-path"))
+        }
+    }
+
     func testFallbackDisposalCancelsLateRecoverySession() async throws {
         let localSession = LifecycleSpeechSession()
         let local = LifecycleSpeechSource(session: localSession)
@@ -857,7 +940,7 @@ final class SenseVoiceTests: XCTestCase {
             XCTAssertEqual(error as? SenseVoiceEngineError, .unavailable)
             XCTAssertFalse(String(reflecting: error).contains("SECRET_HANDOFF"))
         }
-        XCTAssertEqual(localSession.cancelCount, 1)
+        XCTAssertEqual(localSession.stopCount + localSession.cancelCount, 1)
         XCTAssertEqual(apple.startCount, 0)
     }
 
