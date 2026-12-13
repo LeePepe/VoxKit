@@ -48,6 +48,19 @@ final class DualRailReliabilityTests: XCTestCase {
             apiKey: Credential(rawValue: "fixture"), deployment: "live")
     }
 
+    func testProductionFrameSenderPreservesSocketCancellationWithoutTaskCancellation() async throws {
+        let transport = DefaultRealtimeTranscriptionTransport(socket: CancellingSocket())
+        for frame in [RealtimeWireFrame.text(Data("fixture".utf8)), .binary(Data([1]))] {
+            do {
+                try await transport.send(frame)
+                XCTFail("Expected socket cancellation")
+            } catch is CancellationError {
+                XCTAssertFalse(Task.isCancelled)
+            }
+        }
+        await transport.close()
+    }
+
     func testProductionSessionPreservesTransportCancellationWithoutTaskCancellation() async throws {
         for stage in CancellingTransport.Stage.allCases {
             let transport = CancellingTransport(stage)
@@ -202,14 +215,43 @@ final class DualRailReliabilityTests: XCTestCase {
         await rotation.cancel()
     }
 
+    func testStartupCancellationDoesNotSuppressBatchFallbackAfterActiveFinishFailure() async throws {
+        let startupRetired = RailBarrier()
+        let cancelled = TestAttempt(startError: CancellationError(), didCancel: startupRetired)
+        // The owner retires the cancelled candidate before allowing the other to start.
+        let active = TestAttempt(startGate: startupRetired, finishError: RealtimeTranscriptionError.invalidEvent)
+        let fallbacks = Mutex(0)
+        let pipeline = DualRailRealtimePipeline(config: try config(), onPartial: { _ in },
+            onFallback: { fallbacks.withLock { $0 += 1 } },
+            attemptFactory: { $0 == .openAIRealtime ? cancelled : active })
+        let batch = BatchSpy()
+        await pipeline.start(language: .current)
+        do {
+            _ = try await pipeline.finish()
+            XCTFail("Expected active finish failure")
+        } catch {
+            guard !isASRCancellation(error) else { throw error }
+            XCTAssertEqual(error as? RealtimeTranscriptionError, .invalidEvent)
+            _ = try await batch.transcribe(audio: Data(), language: .current)
+        }
+        XCTAssertEqual(fallbacks.withLock { $0 }, 1)
+        XCTAssertEqual(batch.calls.withLock { $0 }, 1)
+    }
+
     func testCancellationFromAttemptNeverInvokesBatchOrAppleFinal() async throws {
         let fallback = BatchSpy()
-        let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime]) { _ in TestAttempt(cancelFinish: true) }
+        let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime]) { _ in TestAttempt(finishError: CancellationError()) }
         let transcriber = HybridRealtimeTranscriber(runner: runner, fallback: fallback)
         await transcriber.receiveApple(.init(text: "synthetic apple", type: .partial))
         let result = await transcriber.transcribe(language: .current, audio: [Data([1, 2])])
         XCTAssertNil(result)
         XCTAssertEqual(fallback.calls.withLock { $0 }, 0)
+    }
+
+    private struct CancellingSocket: RealtimeWebSocket {
+        func send(_ message: URLSessionWebSocketTask.Message) async throws { throw CancellationError() }
+        func receive() async throws -> URLSessionWebSocketTask.Message { throw RealtimeTranscriptionError.invalidEvent }
+        func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {}
     }
 
     private actor CancellingTransport: RealtimeTranscriptionTransport {
@@ -251,17 +293,25 @@ final class DualRailReliabilityTests: XCTestCase {
         let sent = Mutex<[UInt64]>([])
         let startGate: RailBarrier?
         let entered: RailBarrier?
-        let cancelFinish: Bool
-        init(startGate: RailBarrier? = nil, entered: RailBarrier? = nil, cancelFinish: Bool = false) {
-            self.startGate = startGate; self.entered = entered; self.cancelFinish = cancelFinish
+        let startError: (any Error)?
+        let finishError: (any Error)?
+        let didCancel: RailBarrier?
+        init(startGate: RailBarrier? = nil, entered: RailBarrier? = nil, startError: (any Error)? = nil,
+             finishError: (any Error)? = nil, didCancel: RailBarrier? = nil) {
+            self.startGate = startGate; self.entered = entered; self.startError = startError
+            self.finishError = finishError; self.didCancel = didCancel
         }
-        func start(language: String) async throws { await entered?.open(); try await startGate?.wait() }
+        func start(language: String) async throws {
+            await entered?.open()
+            try await startGate?.wait()
+            if let startError { throw startError }
+        }
         func send(_ pcm: Data) async throws { XCTFail("Expected sequenced ingress") }
         func send(_ pcm: Data, sequence: UInt64) async throws { sent.withLock { $0.append(sequence) } }
         func finish() async throws -> String {
-            if cancelFinish { throw CancellationError() }
+            if let finishError { throw finishError }
             return "ok"
         }
-        func cancel() async { await startGate?.close() }
+        func cancel() async { await startGate?.close(); await didCancel?.open() }
     }
 }

@@ -80,16 +80,21 @@ private func sequence(_ object: [String: Any]) -> (value: UInt64?, invalid: Bool
 private func parseOpenAI(_ data: Data) throws -> RealtimeProtocolEvent? {
     guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
           let type = object["type"] as? String else { throw RealtimeAdapterError.invalidFrame }
-    let itemID = stableItemID(object)
+    func requiredItemID() throws -> String {
+        guard let id = object["item_id"] as? String, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw RealtimeAdapterError.invalidFrame
+        }
+        return id
+    }
     let parsedSequence = sequence(object)
     switch type {
-    case "session.updated": return .init(kind: .ready, itemID: itemID, sequence: parsedSequence.value, hasInvalidSequence: parsedSequence.invalid)
+    case "session.updated": return .init(kind: .ready, sequence: parsedSequence.value, hasInvalidSequence: parsedSequence.invalid)
     case "conversation.item.input_audio_transcription.delta":
-        return .init(kind: .partial, text: object["delta"] as? String, itemID: itemID, sequence: parsedSequence.value, hasInvalidSequence: parsedSequence.invalid)
+        return .init(kind: .partial, text: object["delta"] as? String, itemID: try requiredItemID(), sequence: parsedSequence.value, hasInvalidSequence: parsedSequence.invalid)
     case "conversation.item.input_audio_transcription.completed":
-        return .init(kind: .final, text: object["transcript"] as? String, itemID: itemID, sequence: parsedSequence.value, hasInvalidSequence: parsedSequence.invalid)
-    case "input_audio_buffer.committed": return .init(kind: .completed, itemID: itemID, sequence: parsedSequence.value, hasInvalidSequence: parsedSequence.invalid)
-    case "error", "conversation.item.input_audio_transcription.failed": return .init(kind: .failure, itemID: itemID)
+        return .init(kind: .final, text: object["transcript"] as? String, itemID: try requiredItemID(), sequence: parsedSequence.value, hasInvalidSequence: parsedSequence.invalid)
+    case "input_audio_buffer.committed": return .init(kind: .completed, itemID: try requiredItemID(), sequence: parsedSequence.value, hasInvalidSequence: parsedSequence.invalid)
+    case "error", "conversation.item.input_audio_transcription.failed": return .init(kind: .failure, itemID: object["item_id"] as? String)
     default: return nil
     }
 }

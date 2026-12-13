@@ -116,6 +116,27 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertEqual(eleven.providerID, .elevenLabsScribe)
     }
 
+    func testOpenAIAndAzureRequireExplicitItemIDForCommitDeltaAndFinal() throws {
+        let config = try AzureRealtimeTranscriptionConfig(endpoint: URL(string: "https://example.invalid")!,
+            apiKey: Credential(rawValue: "fixture"), deployment: "live")
+        let adapters: [any RealtimeProtocolAdapter] = [OpenAIRealtimeAdapter(configuration: config),
+                                                       AzureRealtimeAdapter(configuration: config)]
+        for adapter in adapters {
+            for type in ["input_audio_buffer.committed", "conversation.item.input_audio_transcription.delta",
+                         "conversation.item.input_audio_transcription.completed"] {
+                let valid = Data(#"{"type":"\#(type)","item_id":"item-one"}"#.utf8)
+                XCTAssertEqual(try adapter.parse(valid)?.itemID, "item-one")
+                for fields in ["", #", "id":"unrelated", "utterance_id":"unrelated", "previous_item_id":"previous""#,
+                               #", "item_id":42"#, #", "item_id":"""#, #", "item_id":"  ""#] {
+                    let frame = Data(#"{"type":"\#(type)"\#(fields)}"#.utf8)
+                    XCTAssertThrowsError(try adapter.parse(frame), "\(adapter.providerID): \(type)\(fields)") {
+                        XCTAssertEqual($0 as? RealtimeAdapterError, .invalidFrame)
+                    }
+                }
+            }
+        }
+    }
+
     func testGenericProviderACKCarriesSequence() throws {
         let event = try Qwen3RealtimeASRAdapter().parse(Data(#"{"type":"transcript.completed","text":"ok","seq":7}"#.utf8))
         XCTAssertEqual(event?.kind, .completed)
@@ -191,7 +212,7 @@ final class DualRailASRTests: XCTestCase {
         let date = TestDate(Date(timeIntervalSince1970: 100))
         let callback = expectation(description: "stall callback")
         let clock = RealtimeClock(now: { date.value }, sleep: { _ in
-            try await Task.sleep(for: .milliseconds(1))
+            try Task.checkCancellation()
             date.value = Date(timeIntervalSince1970: 105)
         })
         let rotation = RotatingRealtimeSession(clock: clock, stallTimeout: .seconds(4), maximumReconnects: 0)

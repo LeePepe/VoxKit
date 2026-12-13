@@ -61,7 +61,7 @@ public final class RealtimePCMConverter {
         return try drain(input, converter: converter, end: false)
     }
 
-    func finish() throws -> Data {
+    public func finish() throws -> Data {
         guard let converter else { return Data() }
         return try drain(nil, converter: converter, end: true)
     }

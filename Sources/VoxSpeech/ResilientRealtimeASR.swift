@@ -137,7 +137,7 @@ public actor RotatingRealtimeSession {
     private var backup: UUID?
     private var starting: Set<UUID> = []
     private var startupWaiter: CheckedContinuation<Void, Never>?
-    private var startupCancelled = false
+    private var cancelledStarts = 0
     private var children: [Task<Void, Never>] = []
     private var watchdog: Task<Void, Never>?
     private var backupPump: Task<Void, Never>?
@@ -176,7 +176,8 @@ public actor RotatingRealtimeSession {
         try checkLive()
         begin(language: language, stallDetectionEnabled: false)
         self.health = health; self.factory = factory; self.onPartial = onPartial; self.onFallback = onFallback
-        for provider in providers.prefix(2) {
+        let candidates = providers.prefix(2)
+        for provider in candidates {
             let id = UUID()
             let transport = factory(provider, id)
             register(id, provider, transport, budget: maximumReconnects)
@@ -190,7 +191,11 @@ public actor RotatingRealtimeSession {
             })
         }
         try await waitForCandidate()
-        guard active != nil else { throw RealtimeTranscriptionError.connectionFailed }
+        guard active != nil else {
+            // Only classify cancellation here; promotion must preserve the active attempt's failure.
+            if !candidates.isEmpty, cancelledStarts == candidates.count { throw CancellationError() }
+            throw RealtimeTranscriptionError.connectionFailed
+        }
     }
 
     private func started(_ id: UUID, error: Error?) async {
@@ -198,7 +203,7 @@ public actor RotatingRealtimeSession {
         if let error {
             attempts[id] = nil
             let cancelled = isASRCancellation(error)
-            startupCancelled = startupCancelled || cancelled
+            if cancelled { cancelledStarts += 1 }
             startupWaiter?.resume(); startupWaiter = nil
             await attempt.transport.cancel()
             if !cancelled { await health?.recordFailure(for: attempt.provider) }
@@ -221,7 +226,6 @@ public actor RotatingRealtimeSession {
             await withCheckedContinuation { startupWaiter = $0 }
         }
         try checkLive()
-        if active == nil && backup == nil && startupCancelled { throw CancellationError() }
     }
 
     private func checkLive() throws {

@@ -18,11 +18,20 @@ extension RealtimeTranscriptionTransport {
     }
 }
 
+protocol RealtimeWebSocket: Sendable {
+    func send(_ message: URLSessionWebSocketTask.Message) async throws
+    func receive() async throws -> URLSessionWebSocketTask.Message
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+}
+
+extension URLSessionWebSocketTask: RealtimeWebSocket {}
+
 actor DefaultRealtimeTranscriptionTransport: RealtimeTranscriptionTransport {
-    private var socket: URLSessionWebSocketTask?
+    private var socket: (any RealtimeWebSocket)?
     private let session: URLSession
 
-    init() {
+    init(socket: (any RealtimeWebSocket)? = nil) {
+        self.socket = socket
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.timeoutIntervalForRequest = 8
@@ -54,6 +63,8 @@ actor DefaultRealtimeTranscriptionTransport: RealtimeTranscriptionTransport {
             case .binary(let data):
                 try await socket.send(.data(data))
             }
+        } catch is CancellationError {
+            throw CancellationError()
         } catch { throw RealtimeTranscriptionError.connectionFailed }
     }
 
