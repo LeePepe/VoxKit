@@ -11,7 +11,8 @@ public final class HybridLocalSenseVoiceTranscriber: SpeechAvailabilityProviding
     private let engine: any SenseVoiceEngine
     private let fallbackReadiness: SenseVoiceRuntimeReadiness
     private let engineReadiness: any ModelLoadingStateProviding
-    private let preparationState = Mutex(false)
+    private enum PreparationState: Sendable { case idle, preparing, ready }
+    private let preparationState = Mutex<PreparationState>(.idle)
     public let merger: (any TranscriptionMerger)?
 
     public init(
@@ -72,19 +73,26 @@ public final class HybridLocalSenseVoiceTranscriber: SpeechAvailabilityProviding
 
     public func prepareModel() async throws {
         try await engine.prepare()
-        preparationState.withLock { $0 = true }
+        preparationState.withLock { $0 = .ready }
         if runtimeReadiness == nil { fallbackReadiness.update(.ready) }
     }
 
     public func startModelPreloadIfNeeded() {
         let state = engineReadiness.modelLoadingState
-        guard !preparationState.withLock({ $0 }) && !state.isInProgress else { return }
-        preparationState.withLock { $0 = true }
+        let shouldStart = preparationState.withLock { current -> Bool in
+            guard current == .idle, !state.isInProgress else { return false }
+            current = .preparing
+            return true
+        }
+        guard shouldStart else { return }
         Task { [engine, fallbackReadiness] in
             do {
                 try await engine.prepare()
+                preparationState.withLock { $0 = .ready }
                 if runtimeReadiness == nil { fallbackReadiness.update(.ready) }
-            } catch { }
+            } catch {
+                preparationState.withLock { $0 = .idle }
+            }
         }
     }
 }

@@ -518,7 +518,7 @@ final class SenseVoiceTests: XCTestCase {
         var arrivalIterator = arrival.stream.makeAsyncIterator()
         _ = await arrivalIterator.next()
         let stopper = Task { await session.stop() }
-        await localSession.waitForStopCount(1)
+        await localSession.waitForStopCount(2)
         release.continuation.yield(())
         await stopper.value
         _ = try? await consumer.value

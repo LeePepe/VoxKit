@@ -129,6 +129,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     }
 
     public func prepareQuickRecording() throws {
+        let owner = UUID()
         let selected = preferredRail
         let source: (any QuickRecordingReleaseControlling)? = selected == .local
             ? (local as? any QuickRecordingReleaseControlling)
@@ -140,7 +141,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             rail.clearPrepared()
             throw error
         }
-        rail.prepare(selected)
+        _ = rail.prepare(selected, owner: owner)
     }
 
     public func freezeQuickRecordingRelease() throws -> QuickRecordingReleaseSnapshot {
@@ -152,15 +153,16 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     }
 
     public func completeQuickRecordingRelease(_ snapshot: QuickRecordingReleaseSnapshot) async throws {
-        let selected = rail.recorded(snapshot.sessionID) ?? rail.activeRail(preferred: preferredRail)
+        let recorded = rail.recorded(snapshot.sessionID)
+        let selected = recorded?.rail ?? rail.activeRail(preferred: preferredRail)
         let source: (any QuickRecordingReleaseControlling)? = selected == .local
             ? (local as? any QuickRecordingReleaseControlling)
             : (apple as? any QuickRecordingReleaseControlling)
         guard let source else { throw QuickRecordingReleaseError.unsupported }
         defer {
             rail.remove(snapshot.sessionID)
-            rail.clearCurrent()
-            rail.clearPrepared()
+            rail.clearCurrent(owner: recorded?.owner)
+            rail.clearPrepared(owner: recorded?.owner)
         }
         try await source.completeQuickRecordingRelease(snapshot)
     }
@@ -176,7 +178,9 @@ private final class RailState: Sendable {
         var prepared: SenseVoiceAppleFallbackSource.Rail?
         var recovering: SenseVoiceAppleFallbackSource.Rail?
         var forwardingOwner: UUID?
-        var releases: [UUID: SenseVoiceAppleFallbackSource.Rail] = [:]
+        var preparedOwner: UUID?
+        var generation: UInt64 = 0
+        var releases: [UUID: (rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID?)] = [:]
     }
     private let state = Mutex(State(current: nil, prepared: nil))
 
@@ -191,14 +195,25 @@ private final class RailState: Sendable {
         }
     }
 
-    func prepare(_ rail: SenseVoiceAppleFallbackSource.Rail) {
+    func prepare(_ rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID? = nil) -> UInt64 {
         state.withLock { state in
+            state.generation &+= 1
             state.prepared = rail
+            state.preparedOwner = owner
             state.current = rail
+            state.currentOwner = owner
+            return state.generation
         }
     }
 
-    func clearPrepared() { state.withLock { $0.prepared = nil } }
+    func clearPrepared(owner: UUID? = nil) {
+        state.withLock { state in
+            if owner == nil || state.preparedOwner == owner {
+                state.prepared = nil
+                state.preparedOwner = nil
+            }
+        }
+    }
 
     func beginRecovery(from source: SenseVoiceAppleFallbackSource.Rail, to target: SenseVoiceAppleFallbackSource.Rail) {
         state.withLock { state in
@@ -233,13 +248,17 @@ private final class RailState: Sendable {
             let source = selected == .local ? local : apple
             guard let source else { throw QuickRecordingReleaseError.unsupported }
             let snapshot = try source.freezeQuickRecordingRelease()
-            state.releases[snapshot.sessionID] = selected
+            state.releases[snapshot.sessionID] = (selected, state.currentOwner ?? state.preparedOwner)
             return snapshot
         }
     }
 
-    func record(_ id: UUID, rail: SenseVoiceAppleFallbackSource.Rail) { state.withLock { $0.releases[id] = rail } }
-    func recorded(_ id: UUID) -> SenseVoiceAppleFallbackSource.Rail? { state.withLock { $0.releases[id] } }
+    func record(_ id: UUID, rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID? = nil) {
+        state.withLock { $0.releases[id] = (rail, owner) }
+    }
+    func recorded(_ id: UUID) -> (rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID?)? {
+        state.withLock { $0.releases[id] }
+    }
     func remove(_ id: UUID) { _ = state.withLock { $0.releases.removeValue(forKey: id) } }
     func beginForwarding() -> UUID {
         state.withLock { state in
