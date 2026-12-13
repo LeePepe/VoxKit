@@ -78,9 +78,11 @@ public final class HybridLocalSenseVoiceTranscriber: SpeechAvailabilityProviding
         let state = (engine as? any SenseVoiceRuntimeReadinessProviding)?.runtimeReadiness.modelLoadingState
             ?? store.modelLoadingState
         guard state != .ready, !state.isInProgress else { return }
-        Task { [engine] in
-            do { try await engine.prepare() }
-            catch { }
+        Task { [engine, fallbackReadiness] in
+            do {
+                try await engine.prepare()
+                if runtimeReadiness == nil { fallbackReadiness.update(.ready) }
+            } catch { }
         }
     }
 }
