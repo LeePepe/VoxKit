@@ -114,10 +114,11 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                                           beforeRecoveryInstall: beforeRecoveryInstall)
         } catch {
             guard localSourceFailed(error, selected: selected) else {
-                rail.clearCurrent()
-                rail.clearPrepared()
+                rail.clearCurrent(owner: owner)
+                rail.clearPrepared(owner: owner, generation: generation)
                 throw error
             }
+            guard rail.canMutate(owner: owner, generation: generation) else { throw error }
             rail.transfer(from: .local, to: .apple)
             rail.activate(.apple, owner: owner)
             do {
@@ -202,6 +203,12 @@ private final class RailState: Sendable {
             let owner = state.preparedOwner ?? state.currentOwner ?? UUID()
             if state.prepared == selected { state.preparedOwner = owner }
             return (selected, owner, state.generation)
+        }
+    }
+
+    func canMutate(owner: UUID, generation: UInt64) -> Bool {
+        state.withLock { state in
+            state.generation == generation && (state.currentOwner == owner || state.preparedOwner == owner)
         }
     }
 
