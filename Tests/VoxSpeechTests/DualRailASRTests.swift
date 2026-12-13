@@ -242,6 +242,7 @@ final class DualRailASRTests: XCTestCase {
         await attempts.waitUntilStarted(count: 2)
         pipeline.append(audio(frames: 4800))
         pipeline.append(audio(frames: 4800))
+        await attempts.waitUntilFallback(count: 1)
         _ = try await pipeline.finish()
         XCTAssertEqual(attempts.sequences(for: .azureRealtime), [0, 1, 2])
         XCTAssertEqual(attempts.finishCount(for: .azureRealtime), 1)
@@ -277,6 +278,7 @@ private final class AttemptRegistry: @unchecked Sendable {
     private var sequenceOrder: [ASRProviderID: [UInt64]] = [:]
     private var finishes: [ASRProviderID: Int] = [:]
     private var startedWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    private var fallbackWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
     private(set) var fallbackCount = 0
     func waitUntilStarted(count: Int) async {
         await withCheckedContinuation { continuation in
@@ -289,6 +291,15 @@ private final class AttemptRegistry: @unchecked Sendable {
     }
     private func totalStarts() -> Int { lock.lock(); defer { lock.unlock() }; return totalStartsLocked() }
     private func totalStartsLocked() -> Int { starts.values.reduce(0, +) }
+    func waitUntilFallback(count: Int) async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            let ready = fallbackCount >= count
+            if !ready { fallbackWaiters.append((count: count, continuation: continuation)) }
+            lock.unlock()
+            if ready { continuation.resume() }
+        }
+    }
     func sent(_ provider: ASRProviderID) { lock.lock(); sends[provider, default: 0] += 1; lock.unlock() }
     func started(_ provider: ASRProviderID) {
         lock.lock()
@@ -302,7 +313,14 @@ private final class AttemptRegistry: @unchecked Sendable {
     func cancelled(_ provider: ASRProviderID) { lock.lock(); cancels[provider, default: 0] += 1; lock.unlock() }
     func sequenced(_ provider: ASRProviderID, _ sequence: UInt64) { lock.lock(); sequences[provider, default: [:]][sequence, default: 0] += 1; sequenceOrder[provider, default: []].append(sequence); lock.unlock() }
     func finished(_ provider: ASRProviderID) { lock.lock(); finishes[provider, default: 0] += 1; lock.unlock() }
-    func fallbacked() { lock.lock(); fallbackCount += 1; lock.unlock() }
+    func fallbacked() {
+        lock.lock()
+        fallbackCount += 1
+        let waiters = fallbackWaiters.filter { $0.count <= fallbackCount }
+        fallbackWaiters.removeAll { $0.count <= fallbackCount }
+        lock.unlock()
+        waiters.forEach { $0.continuation.resume() }
+    }
     func sendCount(for provider: ASRProviderID) -> Int { lock.lock(); defer { lock.unlock() }; return sends[provider, default: 0] }
     func startCount(for provider: ASRProviderID) -> Int { lock.lock(); defer { lock.unlock() }; return starts[provider, default: 0] }
     func cancelCount(for provider: ASRProviderID) -> Int { lock.lock(); defer { lock.unlock() }; return cancels[provider, default: 0] }
