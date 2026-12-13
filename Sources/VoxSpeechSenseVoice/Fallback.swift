@@ -49,8 +49,48 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     public var hasSpeechPermission: Bool { activeSource.hasSpeechPermission }
     public func requestMicrophonePermission() async -> Bool { await activeSource.requestMicrophonePermission() }
     public func requestSpeechPermission() async -> Bool { await activeSource.requestSpeechPermission() }
-    public func captureStates() -> AsyncStream<AudioCaptureState> { activeSource.captureStates() }
-    public func audioLevels() -> AsyncStream<Float> { activeSource.audioLevels() }
+    public func captureStates() -> AsyncStream<AudioCaptureState> {
+        forwardingStream(local: { self.local.captureStates() }, apple: { self.apple.captureStates() })
+    }
+
+    public func audioLevels() -> AsyncStream<Float> {
+        forwardingStream(local: { self.local.audioLevels() }, apple: { self.apple.audioLevels() })
+    }
+
+    private func forwardingStream<Element: Sendable>(
+        local: @escaping @Sendable () -> AsyncStream<Element>,
+        apple: @escaping @Sendable () -> AsyncStream<Element>
+    ) -> AsyncStream<Element> {
+        let pair = AsyncStream<Element>.makeStream()
+        let rail = self.rail
+        let localLoading = self.localLoading
+        let preferred: @Sendable () -> Rail = {
+            localLoading.modelLoadingState == .ready ? .local : .apple
+        }
+        let task = Task {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for await value in local() {
+                        guard !Task.isCancelled else { return }
+                        if rail.activeRail(preferred: preferred()) == .local {
+                            pair.continuation.yield(value)
+                        }
+                    }
+                }
+                group.addTask {
+                    for await value in apple() {
+                        guard !Task.isCancelled else { return }
+                        if rail.activeRail(preferred: preferred()) == .apple {
+                            pair.continuation.yield(value)
+                        }
+                    }
+                }
+            }
+            pair.continuation.finish()
+        }
+        pair.continuation.onTermination = { _ in task.cancel() }
+        return pair.stream
+    }
 
     public func startSession(language: Locale) async throws -> any SpeechSession {
         let selected = rail.activeRail(preferred: preferredRail)
@@ -318,6 +358,10 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
                 }
                 rail.beginRecovery(from: .local, to: .apple)
                 do {
+                    var recoverySucceeded = false
+                    defer {
+                        if !recoverySucceeded { rail.clearPrepared() }
+                    }
                     let recovery = Task { () throws -> any SpeechSession in
                         let session = try await apple.startSession(language: language)
                         if Task.isCancelled {
@@ -341,6 +385,7 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
                         pair.continuation.finish()
                         return
                     }
+                    recoverySucceeded = true
                     rail.finishRecovery(.apple)
                     if let latestPreview, !latestPreview.text.isEmpty {
                         pair.continuation.yield(.partial(latestPreview))

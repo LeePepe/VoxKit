@@ -346,6 +346,11 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
             try? fileSystem.removeItem(at: tokens)
             throw SenseVoiceModelStoreError.invalidChecksum(file: .tokens)
         }
+        guard try fileSystem.sha256(of: model) == manifest.modelSHA256 else {
+            try? fileSystem.removeItem(at: model)
+            try? fileSystem.removeItem(at: tokens)
+            throw SenseVoiceModelStoreError.invalidChecksum(file: .model)
+        }
 
         publishState(.loading)
         try Task.checkCancellation()
@@ -360,6 +365,12 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
               let installedTokens = contained(generation.appendingPathComponent(names.tokens), in: generation),
               fileSystem.fileExists(at: installedModel), fileSystem.fileExists(at: installedTokens) else {
             throw SenseVoiceModelStoreError.missingInstalledFile(file: .model)
+        }
+        guard try fileSystem.sha256(of: installedModel) == manifest.modelSHA256 else {
+            throw SenseVoiceModelStoreError.invalidChecksum(file: .model)
+        }
+        guard try fileSystem.sha256(of: installedTokens) == manifest.tokensSHA256 else {
+            throw SenseVoiceModelStoreError.invalidChecksum(file: .tokens)
         }
         return SenseVoiceModelPaths(modelURL: installedModel, tokensURL: installedTokens)
     }

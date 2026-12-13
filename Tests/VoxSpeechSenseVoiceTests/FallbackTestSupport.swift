@@ -160,6 +160,44 @@ final class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProvidi
     func modelLoadingStates() -> AsyncStream<ModelLoadingState> { AsyncStream { $0.yield(.ready); $0.finish() } }
 }
 
+final class CaptureSwitchingSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, @unchecked Sendable {
+    private let loadingState: Mutex<ModelLoadingState>
+    private let session: any SpeechSession
+    private let capture: AsyncStream<AudioCaptureState>.Continuation
+    private let levels: AsyncStream<Float>.Continuation
+    private let captureStream: AsyncStream<AudioCaptureState>
+    private let levelsStream: AsyncStream<Float>
+
+    init(state: ModelLoadingState, session: any SpeechSession) {
+        loadingState = Mutex(state)
+        self.session = session
+        let capturePair = AsyncStream<AudioCaptureState>.makeStream()
+        capture = capturePair.continuation
+        captureStream = capturePair.stream
+        let levelsPair = AsyncStream<Float>.makeStream()
+        levels = levelsPair.continuation
+        levelsStream = levelsPair.stream
+    }
+
+    var providerKind: ASRProviderType { .custom }
+    var supportedLanguages: [Locale] { [Locale(identifier: "en-US")] }
+    var isActive: Bool { true }
+    var hasMicrophonePermission: Bool { true }
+    var hasSpeechPermission: Bool { true }
+    func requestMicrophonePermission() async -> Bool { true }
+    func requestSpeechPermission() async -> Bool { true }
+    func captureStates() -> AsyncStream<AudioCaptureState> { captureStream }
+    func audioLevels() -> AsyncStream<Float> { levelsStream }
+    func startSession(language: Locale) async throws -> any SpeechSession { session }
+    var modelLoadingState: ModelLoadingState { loadingState.withLock { $0 } }
+    func modelLoadingStates() -> AsyncStream<ModelLoadingState> {
+        let state = modelLoadingState
+        return AsyncStream { $0.yield(state); $0.finish() }
+    }
+    func emit(_ state: AudioCaptureState) { capture.yield(state) }
+    func emit(level: Float) { levels.yield(level) }
+}
+
 final class TransitioningModelLoadingState: ModelLoadingStateProviding, @unchecked Sendable {
     private let states: Mutex<[ModelLoadingState]>
 

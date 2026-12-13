@@ -328,6 +328,30 @@ final class SenseVoiceTests: XCTestCase {
         } catch is CancellationError {}
     }
 
+    func testModelMutationDuringTokensDownloadDoesNotBecomeReady() async throws {
+        let root = URL(fileURLWithPath: "/sensevoice-mutated-model")
+        let manifest = SenseVoiceModelManifest(
+            modelURL: URL(string: "https://example.invalid/model")!,
+            tokensURL: URL(string: "https://example.invalid/tokens")!,
+            modelSHA256: SenseVoiceTestsModelHash.value,
+            tokensSHA256: SenseVoiceTestsTokensHash.value
+        )
+        let store = SenseVoiceModelStore(
+            manifest: manifest, cacheDirectory: root,
+            downloader: TestDownloader(),
+            fileSystem: MutatingFileSystem()
+        )
+
+        do {
+            _ = try await store.prepare()
+            XCTFail("Expected model mutation to invalidate installation")
+        } catch let error as SenseVoiceModelStoreError {
+            XCTAssertEqual(error, .invalidChecksum(file: .model))
+        }
+        XCTAssertNotEqual(store.modelLoadingState, .ready)
+        XCTAssertNil(store.installedPaths())
+    }
+
     func testBadChecksumDoesNotBecomeReady() async throws {
         let fileSystem = TestFileSystem(modelHash: String(repeating: "c", count: 64))
         let store = SenseVoiceModelStore(manifest: manifest, cacheDirectory: URL(fileURLWithPath: "/sensevoice-test"), downloader: TestDownloader(), fileSystem: fileSystem)
@@ -341,6 +365,37 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertThrowsError(try SenseVoicePCM16(samples: [0], sampleRate: 16_000, channelCount: 2))
         let converted = try? LinearSenseVoiceAudioConverter().convert(monoSamples: [0, 1, 0], sampleRate: 48_000)
         XCTAssertEqual(converted?.count, 1)
+    }
+
+    func testCaptureAndLevelStreamsSwitchToAppleAfterLocalRecovery() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = CaptureSwitchingSpeechSource(state: .ready, session: localSession)
+        let appleSession = LifecycleSpeechSession()
+        let apple = CaptureSwitchingSpeechSource(state: .idle, session: appleSession)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        var captureIterator = source.captureStates().makeAsyncIterator()
+        var levelIterator = source.audioLevels().makeAsyncIterator()
+
+        local.emit(.recording)
+        local.emit(level: 0.25)
+        let localCapture = await captureIterator.next()
+        let localLevel = await levelIterator.next()
+        XCTAssertEqual(localCapture, .recording)
+        XCTAssertEqual(localLevel, 0.25)
+
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let consumer = Task { for try await _ in session.events() {} }
+        await localSession.waitForEvents()
+        localSession.fail()
+        await appleSession.waitForEvents()
+        apple.emit(.paused)
+        apple.emit(level: 0.75)
+        let appleCapture = await captureIterator.next()
+        let appleLevel = await levelIterator.next()
+        XCTAssertEqual(appleCapture, .paused)
+        XCTAssertEqual(appleLevel, 0.75)
+        await session.cancel()
+        _ = try? await consumer.value
     }
 
     func testAppleFailureDoesNotStartAppleRecovery() async throws {
@@ -445,6 +500,7 @@ final class SenseVoiceTests: XCTestCase {
         let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false,
                                      startError: NSError(domain: "recovery", code: 1))
         let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        try source.prepareQuickRecording()
         let session = try await source.startSession(language: Locale(identifier: "en-US"))
         do {
             for try await _ in session.events() {}
@@ -817,6 +873,33 @@ private final class RealTemporaryDownloader: SenseVoiceModelDownloading, @unchec
         downloadCount += 1
         progress(Int64(bytes.count), Int64(bytes.count))
     }
+}
+
+private final class MutatingFileSystem: SenseVoiceFileSystem, @unchecked Sendable {
+    private var hashCalls = 0
+    func fileExists(at url: URL) -> Bool { true }
+    func createDirectory(at url: URL) throws {}
+    func removeItem(at url: URL) throws {}
+    func subdirectories(at url: URL) -> [URL] { [] }
+    func atomicallyInstallImmutable(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String,
+                                     modelSHA256: String, tokensSHA256: String) throws -> URL {
+        directory.appendingPathComponent("generation-mutating")
+    }
+    func sha256(of url: URL) throws -> String {
+        hashCalls += 1
+        if hashCalls == 3 { return String(repeating: "c", count: 64) }
+        return url.lastPathComponent.contains("tokens")
+            ? SenseVoiceTestsTokensHash.value
+            : SenseVoiceTestsModelHash.value
+    }
+}
+
+private enum SenseVoiceTestsModelHash {
+    static let value = String(repeating: "a", count: 64)
+}
+
+private enum SenseVoiceTestsTokensHash {
+    static let value = String(repeating: "b", count: 64)
 }
 
 private final class TestFileSystem: SenseVoiceFileSystem, @unchecked Sendable {
