@@ -298,7 +298,9 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
         }
 
         do {
+            try Task.checkCancellation()
             let whisperText = try await transcribe(snapshot, fileURL: fileURL)
+            try Task.checkCancellation()
             let useMerger = merger != nil && !appleSpeechText.isEmpty && appleSpeechText != whisperText
             if useMerger { logger.info("Merging Apple Speech + Whisper via LLM") }
 
@@ -307,6 +309,7 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
                 whisper: whisperText,
                 merger: merger
             )
+            try Task.checkCancellation()
             let result = TranscriptionResult(
                 text: finalText, type: .final,
                 confidence: nil, timestamp: Date(), locale: snapshot.locale
@@ -314,6 +317,12 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
             if !useMerger { sessionRelay.send(.partial(result)) }
             sessionRelay.send(.final(result))
         } catch {
+            if isASRCancellation(error) {
+                await snapshot.realtime?.cancel()
+                sessionRelay.finish(throwing: CancellationError())
+                try? await removeAudio(fileURL)
+                return
+            }
             if snapshot.finalizationPolicy == .workflowBatchOwned {
                 sessionRelay.finish(throwing: error)
             } else {
@@ -342,9 +351,11 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
                 self.logger.info("ASR completed", fields: [.label("path", .source("realtime")), .int("text_length", text.count)])
                 return text
             } catch {
+                if isASRCancellation(error) { throw CancellationError() }
                 self.logger.warning("Realtime ASR unavailable; actual_path=batch_fallback")
             }
         }
+        try Task.checkCancellation()
         return try await whisperEngine.transcribe(fileURL: fileURL, language: snapshot.locale)
     }
 

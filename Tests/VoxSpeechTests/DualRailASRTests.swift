@@ -25,7 +25,7 @@ final class DualRailASRTests: XCTestCase {
         let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime], factory: { _ in attempt })
         let transcriber = HybridRealtimeTranscriber(runner: runner, fallback: fallback)
         let transcribing = Task { await transcriber.transcribe(language: .current, audio: [Data([1])]) }
-        await attempt.waitUntilFinishing()
+        try await attempt.entered.wait()
         await transcriber.cancelRightRail()
         let result = await transcribing.value
         XCTAssertNil(result)
@@ -51,23 +51,25 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertGreaterThan(attempts.sendCount(for: .azureRealtime), 0)
     }
 
-    func testProductionMakerStartsBothRailsAndFailsOverThroughPipeline() async throws {
-        let date = TestDate(Date(timeIntervalSince1970: 100))
-        let clock = RealtimeClock(now: { date.value }, sleep: { _ in try Task.checkCancellation() })
+    func testPromotionDelayedBackupReplaysFailedChunkOnce() async throws {
         let attempts = AttemptRegistry()
-        let maker = DefaultRealtimeSessionMaker(cancellation: {}, clock: clock,
-            attemptFactory: { provider in
-                RecordingAttempt(provider: provider, registry: attempts,
-                    result: provider == .azureRealtime ? "backup" : "primary", failSend: provider == .openAIRealtime)
-            })
+        let gate = RailBarrier(), failed = RailBarrier()
+        let maker = DefaultRealtimeSessionMaker(cancellation: {}, attemptFactory: { provider in
+            RecordingAttempt(provider: provider, registry: attempts,
+                result: provider == .azureRealtime ? "backup" : "primary", failSend: provider == .openAIRealtime,
+                startGate: provider == .azureRealtime ? gate : nil)
+        })
         let config = try AzureRealtimeTranscriptionConfig(endpoint: URL(string: "https://primary.invalid")!,
             apiKey: Credential(rawValue: "key"), deployment: "primary",
             backupEndpoint: URL(string: "https://backup.invalid")!, backupApiKey: Credential(rawValue: "key"), backupDeployment: "backup")
         let fallbackCalls = AttemptRegistry()
-        let pipeline = maker.makePipeline(config: config, onPartial: { _ in }, onFallback: { fallbackCalls.fallbacked() })
+        let pipeline = maker.makePipeline(config: config, onPartial: { _ in }, onFallback: {
+            fallbackCalls.fallbacked(); Task { await failed.open() }
+        })
         await pipeline.start(language: Locale(identifier: "en"))
-        await attempts.waitUntilStarted(count: 2)
         pipeline.append(audio(frames: 4800))
+        try await failed.wait()
+        await gate.open()
         let result = try await pipeline.finish()
         XCTAssertEqual(result, "backup")
         XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 1)
@@ -75,7 +77,7 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertGreaterThan(attempts.sendCount(for: .openAIRealtime), 0)
         XCTAssertGreaterThan(attempts.sendCount(for: .azureRealtime), 0)
         XCTAssertLessThanOrEqual(attempts.sequenceCount(for: .azureRealtime, sequence: 0), 1)
-        XCTAssertLessThanOrEqual(fallbackCalls.fallbackCount, 1)
+        XCTAssertEqual(fallbackCalls.fallbackCount, 1)
         XCTAssertGreaterThanOrEqual(attempts.cancelCount(for: .openAIRealtime), 1)
         XCTAssertGreaterThanOrEqual(attempts.cancelCount(for: .azureRealtime), 1)
         XCTAssertEqual(attempts.sequences(for: .azureRealtime), [0, 1])
@@ -179,17 +181,19 @@ final class DualRailASRTests: XCTestCase {
         let attempt = RecordingAttempt(provider: .openAIRealtime, registry: AttemptRegistry(), result: "ok")
         await rotation.begin(language: "en")
         try await rotation.attach(language: "en", attempt: attempt)
-        let sequence = await rotation.append(Data([1, 2]))
-        try await rotation.send(Data([1, 2]), sequence: sequence)
+        try await rotation.send(Data([1, 2]))
         XCTAssertEqual(replay.confirmedCursor, 0)
-        await rotation.acknowledge(upTo: sequence)
+        await rotation.acknowledge(upTo: 0)
         XCTAssertEqual(replay.confirmedCursor, 1)
     }
 
     func testIndependentWatchdogDetectsSilentStall() async {
         let date = TestDate(Date(timeIntervalSince1970: 100))
         let callback = expectation(description: "stall callback")
-        let clock = RealtimeClock(now: { date.value }, sleep: { _ in date.value = Date(timeIntervalSince1970: 105) })
+        let clock = RealtimeClock(now: { date.value }, sleep: { _ in
+            try await Task.sleep(for: .milliseconds(1))
+            date.value = Date(timeIntervalSince1970: 105)
+        })
         let rotation = RotatingRealtimeSession(clock: clock, stallTimeout: .seconds(4), maximumReconnects: 0)
         await rotation.begin(language: "en")
         await rotation.runWatchdog(language: "en", factory: { FailingAttempt() }) {
@@ -211,11 +215,12 @@ final class DualRailASRTests: XCTestCase {
 
     func testHedgeUsesReplayOnceAndCancelsLoser() async throws {
         let health = ProviderHealthTracker()
-        let clock = RealtimeClock(now: Date.init, sleep: { _ in })
+        let sent = RailBarrier()
         let attempts = AttemptRegistry()
         let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime, .azureRealtime], health: health,
-                                             hedgeDelay: .zero, clock: clock) { provider in
-            RecordingAttempt(provider: provider, registry: attempts, result: provider == .azureRealtime ? "secondary" : "primary")
+                                             hedgeDelay: .zero) { provider in
+            RecordingAttempt(provider: provider, registry: attempts, result: provider == .azureRealtime ? "secondary" : "primary",
+                             finishGate: provider == .openAIRealtime ? sent : nil, sent: provider == .azureRealtime ? sent : nil)
         }
         let result = try await runner.runResult(language: "en", audio: [Data([1]), Data([2])])
         XCTAssertTrue([ASRProviderID.openAIRealtime, .azureRealtime].contains(result.provider))
@@ -235,8 +240,8 @@ final class DualRailASRTests: XCTestCase {
         let health = ProviderHealthTracker()
         let attempts = AttemptRegistry()
         let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime, .azureRealtime], health: health,
-                                             hedgeDelay: .zero, clock: .init(now: Date.init, sleep: { _ in })) { provider in
-            RecordingAttempt(provider: provider, registry: attempts, result: "ok")
+                                             hedgeDelay: .zero) { provider in
+            RecordingAttempt(provider: provider, registry: attempts, result: "ok", failSend: provider == .azureRealtime)
         }
         _ = try await runner.run(language: "en", audio: [Data([1])])
         _ = try await runner.run(language: "en", audio: [Data([2])])
@@ -245,8 +250,7 @@ final class DualRailASRTests: XCTestCase {
 
     func testHedgeCancellationTeardownCancelsBothAttempts() async throws {
         let attempts = AttemptRegistry()
-        let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime, .azureRealtime], hedgeDelay: .zero,
-                                             clock: .init(now: Date.init, sleep: { _ in })) { provider in
+        let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime, .azureRealtime], hedgeDelay: .zero) { provider in
             RecordingAttempt(provider: provider, registry: attempts, result: provider == .openAIRealtime ? "one" : "two")
         }
         _ = try? await runner.runResult(language: "en", audio: [Data([1])])
@@ -254,53 +258,80 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertEqual(attempts.cancelCount(for: .azureRealtime), 1)
     }
 
-    func testProductionPipelineDeduplicatesPromotionReplayAndFallbackPublication() async throws {
-        let watchdogClock = CancellationSuspendingClock()
-        let clock = RealtimeClock(now: { Date(timeIntervalSince1970: 100) }, sleep: { _ in
-            try await watchdogClock.sleep()
-        })
-        let attempts = AttemptRegistry()
-        let maker = DefaultRealtimeSessionMaker(cancellation: {}, clock: clock,
-            attemptFactory: { provider in
-                RecordingAttempt(provider: provider, registry: attempts,
-                    result: "backup", failSend: provider == .openAIRealtime)
-            })
+    private func promotionPipeline(_ attempts: AttemptRegistry, factory: @escaping @Sendable (ASRProviderID) -> RecordingAttempt) throws -> DualRailRealtimePipeline {
         let config = try AzureRealtimeTranscriptionConfig(endpoint: URL(string: "https://primary.invalid")!,
-            apiKey: Credential(rawValue: "key"), deployment: "primary",
-            backupEndpoint: URL(string: "https://backup.invalid")!, backupApiKey: Credential(rawValue: "key"), backupDeployment: "backup")
-        let pipeline = maker.makePipeline(config: config, onPartial: { _ in }, onFallback: { attempts.fallbacked() })
-        await pipeline.start(language: Locale(identifier: "en"))
-        await attempts.waitUntilStarted(count: 2)
+            apiKey: Credential(rawValue: "key"), deployment: "primary")
+        return DualRailRealtimePipeline(config: config, onPartial: { _ in }, onFallback: { attempts.fallbacked() }, attemptFactory: factory)
+    }
+
+    func testPromotionPrimaryFailsAfterBackupCaughtUp() async throws {
+        let attempts = AttemptRegistry()
+        let primarySent = RailBarrier(), backupSent = RailBarrier()
+        let pipeline = try promotionPipeline(attempts) { provider in
+            let primary = provider == .openAIRealtime
+            return RecordingAttempt(provider: provider, registry: attempts, result: primary ? "primary" : "backup",
+                startGate: primary ? nil : primarySent, sent: primary ? primarySent : backupSent, failAt: primary ? 1 : nil)
+        }
+        await pipeline.start(language: .current)
         pipeline.append(audio(frames: 4800))
+        try await backupSent.wait()
         pipeline.append(audio(frames: 4800))
-        await attempts.waitUntilFallback(count: 1)
-        XCTAssertEqual(attempts.fallbackCount, 1)
-        _ = try await pipeline.finish()
+        let text = try await pipeline.finish()
+        XCTAssertEqual(text, "backup")
+        XCTAssertEqual(attempts.sequences(for: .openAIRealtime), [0, 1])
+        XCTAssertEqual(attempts.cancelCount(for: .openAIRealtime), 1)
         XCTAssertEqual(attempts.sequences(for: .azureRealtime), [0, 1, 2])
         XCTAssertEqual(attempts.finishCount(for: .azureRealtime), 1)
         XCTAssertEqual(attempts.finishCount(for: .openAIRealtime), 0)
         XCTAssertEqual(attempts.fallbackCount, 1)
     }
 
-private actor CancellationAwareAttempt: RealtimeASRAttempt {
-    private var finishing: CheckedContinuation<String, Error>?
+    func testPromotionBackupWinsFirstDoesNotWaitForPendingPrimary() async throws {
+        let attempts = AttemptRegistry(), gate = RailBarrier(), entered = RailBarrier()
+        let pipeline = try promotionPipeline(attempts) { provider in
+            let primary = provider == .openAIRealtime
+            return RecordingAttempt(provider: provider, registry: attempts, result: primary ? "primary" : "backup",
+                startGate: primary ? gate : nil, entered: primary ? entered : nil)
+        }
+        await pipeline.start(language: .current)
+        try await entered.wait()
+        pipeline.append(audio(frames: 4800))
+        let text = try await pipeline.finish()
+        XCTAssertEqual(text, "backup")
+        XCTAssertEqual(attempts.sequences(for: .azureRealtime), [0, 1])
+        XCTAssertEqual(attempts.sequences(for: .openAIRealtime), [])
+        XCTAssertEqual(attempts.finishCount(for: .azureRealtime), 1)
+        XCTAssertEqual(attempts.cancelCount(for: .openAIRealtime), 1)
+        XCTAssertEqual(attempts.fallbackCount, 0)
+    }
+
+    func testPromotionCancelDuringStartupClosesBeforeJoining() async throws {
+        let attempts = AttemptRegistry(), primary = RailBarrier(), backup = RailBarrier()
+        let pipeline = try promotionPipeline(attempts) { provider in
+            RecordingAttempt(provider: provider, registry: attempts, result: "unexpected", startGate: RailBarrier(),
+                             entered: provider == .openAIRealtime ? primary : backup)
+        }
+        await pipeline.start(language: .current)
+        try await primary.wait(); try await backup.wait()
+        await pipeline.cancel()
+        do { _ = try await pipeline.finish(); XCTFail("Expected cancellation") } catch is CancellationError {}
+        for provider in [ASRProviderID.openAIRealtime, .azureRealtime] {
+            XCTAssertEqual(attempts.cancelCount(for: provider), 1)
+            XCTAssertEqual(attempts.finishCount(for: provider), 0)
+        }
+        XCTAssertEqual(attempts.fallbackCount, 0)
+    }
+
+private struct CancellationAwareAttempt: RealtimeASRAttempt {
+    let entered = RailBarrier(), blocked = RailBarrier()
     func start(language: String) async throws {}
     func send(_ pcm: Data) async throws {}
-    func send(_ pcm: Data, sequence: UInt64) async throws {}
     func finish() async throws -> String {
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in finishing = continuation }
-        } onCancel: {
-            Task { await self.cancel() }
-        }
+        await entered.open()
+        try await blocked.wait(requiresClose: true)
+        return "unexpected"
     }
-    func cancel() async {
-        finishing?.resume(throwing: CancellationError())
-        finishing = nil
-    }
-    func waitUntilFinishing() async {
-        while finishing == nil { await Task.yield() }
-    }
+    func cancel() async { await blocked.close() }
 }
 
 private final class CountingFallback: HybridBatchFallback, @unchecked Sendable {
@@ -317,37 +348,6 @@ private struct FailingAttempt: RealtimeASRAttempt {
         func send(_ pcm: Data, sequence: UInt64) async throws {}
         func finish() async throws -> String { throw RealtimeTranscriptionError.connectionFailed }
         func cancel() async {}
-    }
-}
-
-private final class CancellationSuspendingClock: @unchecked Sendable {
-    private let lock = NSLock()
-    private var waiter: CheckedContinuation<Void, Error>?
-
-    func sleep() async throws {
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                lock.lock()
-                if Task.isCancelled {
-                    lock.unlock()
-                    continuation.resume(throwing: CancellationError())
-                } else {
-                    precondition(waiter == nil)
-                    waiter = continuation
-                    lock.unlock()
-                }
-            }
-        } onCancel: {
-            cancel()
-        }
-    }
-
-    private func cancel() {
-        lock.lock()
-        let continuation = waiter
-        waiter = nil
-        lock.unlock()
-        continuation?.resume(throwing: CancellationError())
     }
 }
 
@@ -369,59 +369,20 @@ private final class AttemptRegistry: @unchecked Sendable {
     private var sequences: [ASRProviderID: [UInt64: Int]] = [:]
     private var sequenceOrder: [ASRProviderID: [UInt64]] = [:]
     private var finishes: [ASRProviderID: Int] = [:]
-    private var startedWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
-    private var fallbackWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
-    private(set) var fallbackCount = 0
-    private let onStarted: (@Sendable (Int) -> Void)?
-    private let onFallback: (@Sendable () -> Void)?
-
-    init(onStarted: (@Sendable (Int) -> Void)? = nil, onFallback: (@Sendable () -> Void)? = nil) {
-        self.onStarted = onStarted
-        self.onFallback = onFallback
-    }
-
-    func waitUntilStarted(count: Int) async {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            let ready = totalStartsLocked() >= count
-            if !ready { startedWaiters.append((count: count, continuation: continuation)) }
-            lock.unlock()
-            if ready { continuation.resume() }
-        }
-    }
-    private func totalStarts() -> Int { lock.lock(); defer { lock.unlock() }; return totalStartsLocked() }
-    private func totalStartsLocked() -> Int { starts.values.reduce(0, +) }
-    func waitUntilFallback(count: Int) async {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            let ready = fallbackCount >= count
-            if !ready { fallbackWaiters.append((count: count, continuation: continuation)) }
-            lock.unlock()
-            if ready { continuation.resume() }
-        }
-    }
+    private var fallbacks = 0
+    var fallbackCount: Int { lock.withLock { fallbacks } }
+    let primaryFrame = RailBarrier()
     func sent(_ provider: ASRProviderID) { lock.lock(); sends[provider, default: 0] += 1; lock.unlock() }
     func started(_ provider: ASRProviderID) {
         lock.lock()
         starts[provider, default: 0] += 1
-        let total = totalStartsLocked()
-        let waiters = startedWaiters.filter { $0.count <= total }
-        startedWaiters.removeAll { $0.count <= total }
         lock.unlock()
-        waiters.forEach { $0.continuation.resume() }
-        onStarted?(total)
     }
     func cancelled(_ provider: ASRProviderID) { lock.lock(); cancels[provider, default: 0] += 1; lock.unlock() }
     func sequenced(_ provider: ASRProviderID, _ sequence: UInt64) { lock.lock(); sequences[provider, default: [:]][sequence, default: 0] += 1; sequenceOrder[provider, default: []].append(sequence); lock.unlock() }
     func finished(_ provider: ASRProviderID) { lock.lock(); finishes[provider, default: 0] += 1; lock.unlock() }
     func fallbacked() {
-        lock.lock()
-        fallbackCount += 1
-        let waiters = fallbackWaiters.filter { $0.count <= fallbackCount }
-        fallbackWaiters.removeAll { $0.count <= fallbackCount }
-        lock.unlock()
-        waiters.forEach { $0.continuation.resume() }
-        onFallback?()
+        lock.withLock { fallbacks += 1 }
     }
     func sendCount(for provider: ASRProviderID) -> Int { lock.lock(); defer { lock.unlock() }; return sends[provider, default: 0] }
     func startCount(for provider: ASRProviderID) -> Int { lock.lock(); defer { lock.unlock() }; return starts[provider, default: 0] }
@@ -453,6 +414,7 @@ private actor TransportHarness: RealtimeTranscriptionTransport {
 
     func connect(request: URLRequest) async throws {
         registry.started(provider)
+        if provider == .azureRealtime { try await registry.primaryFrame.wait() }
         enqueue(#"{"type":"session.updated"}"#)
     }
     func send(_ data: Data) async throws { try await send(.binary(data)) }
@@ -460,6 +422,7 @@ private actor TransportHarness: RealtimeTranscriptionTransport {
         guard !closed else { throw RealtimeTranscriptionError.connectionFailed }
         if provider == .openAIRealtime, case .text(let data) = frame,
            String(data: data, encoding: .utf8)?.contains("input_audio_buffer.append") == true {
+            await registry.primaryFrame.open()
             throw RealtimeTranscriptionError.connectionFailed
         }
         registry.sent(provider)
@@ -482,20 +445,33 @@ private struct RecordingAttempt: RealtimeASRAttempt {
     let registry: AttemptRegistry
     let result: String
     let failSend: Bool
-    init(provider: ASRProviderID, registry: AttemptRegistry, result: String, failSend: Bool = false) {
+    let startGate: RailBarrier?
+    let entered: RailBarrier?
+    let finishGate: RailBarrier?
+    let sent: RailBarrier?
+    let failAt: UInt64?
+    init(provider: ASRProviderID, registry: AttemptRegistry, result: String, failSend: Bool = false,
+         startGate: RailBarrier? = nil, entered: RailBarrier? = nil, finishGate: RailBarrier? = nil,
+         sent: RailBarrier? = nil, failAt: UInt64? = nil) {
         self.provider = provider; self.registry = registry; self.result = result; self.failSend = failSend
+        self.startGate = startGate; self.entered = entered; self.finishGate = finishGate; self.sent = sent; self.failAt = failAt
     }
-    func start(language: String) async throws { registry.started(provider) }
+    func start(language: String) async throws {
+        registry.started(provider)
+        await entered?.open()
+        try await startGate?.wait(requiresClose: true)
+    }
     func send(_ pcm: Data) async throws {
         registry.sent(provider)
         if failSend { throw RealtimeTranscriptionError.connectionFailed }
     }
     func send(_ pcm: Data, sequence: UInt64) async throws {
         registry.sequenced(provider, sequence); registry.sent(provider)
-        if failSend { throw RealtimeTranscriptionError.connectionFailed }
+        if failSend || sequence == failAt { throw RealtimeTranscriptionError.connectionFailed }
+        await sent?.open()
     }
-    func finish() async throws -> String { registry.finished(provider); return result }
-    func cancel() async { registry.cancelled(provider) }
+    func finish() async throws -> String { try await finishGate?.wait(); registry.finished(provider); return result }
+    func cancel() async { registry.cancelled(provider); await startGate?.close() }
 }
 
 private extension RealtimeWireFrame {

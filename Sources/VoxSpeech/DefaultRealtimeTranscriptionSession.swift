@@ -8,7 +8,7 @@ actor DefaultRealtimeTranscriptionSession {
     private let config: AzureRealtimeTranscriptionConfig
     private let adapter: any RealtimeProtocolAdapter
     private let transport: any RealtimeTranscriptionTransport
-    private let onPartial: @Sendable (String) -> Void
+    private let onPartial: @Sendable (String) async -> Void
     private let timeout: Duration
     private let onAcknowledgement: @Sendable (UInt64) async -> Void
     private let onProgress: @Sendable () async -> Void
@@ -26,7 +26,7 @@ actor DefaultRealtimeTranscriptionSession {
          transport: any RealtimeTranscriptionTransport = DefaultRealtimeTranscriptionTransport(),
          adapter: (any RealtimeProtocolAdapter)? = nil,
          timeout: Duration = .seconds(8),
-         onPartial: @escaping @Sendable (String) -> Void,
+         onPartial: @escaping @Sendable (String) async -> Void,
          onAcknowledgement: @escaping @Sendable (UInt64) async -> Void = { _ in },
          onProgress: @escaping @Sendable () async -> Void = {}) {
         self.config = config
@@ -44,6 +44,7 @@ actor DefaultRealtimeTranscriptionSession {
         armDeadline()
         do {
             try await transport.connect(request: config.request())
+            guard phase == .configuring else { throw failure ?? RealtimeTranscriptionError.cancelled }
             startReceiver()
             for frame in try adapter.openFrames(language: language, hints: .init()) {
                 try await send(frame)
@@ -130,19 +131,19 @@ actor DefaultRealtimeTranscriptionSession {
             try transcript.commit(itemID: id)
             if let text = event.text {
                 try transcript.complete(itemID: id, text: text)
-                onPartial(transcript.partialText)
+                await onPartial(transcript.partialText)
             }
         case .partial:
             guard let id = event.itemID, let text = event.text else { throw RealtimeTranscriptionError.invalidEvent }
             await onProgress()
             try transcript.append(itemID: id, delta: text)
-            onPartial(transcript.partialText)
+            await onPartial(transcript.partialText)
         case .final:
             guard let id = event.itemID, let text = event.text, !event.hasInvalidSequence else { throw RealtimeTranscriptionError.invalidEvent }
             await onProgress()
             if let sequence = adapter.acknowledgementSequence(from: event) { await onAcknowledgement(sequence) }
             try transcript.complete(itemID: id, text: text)
-            onPartial(transcript.partialText)
+            await onPartial(transcript.partialText)
         }
         await finishIfComplete()
     }
@@ -155,8 +156,8 @@ actor DefaultRealtimeTranscriptionSession {
         deadline?.cancel(); deadline = nil
         receiver?.cancel(); receiver = nil
         let waiters = finalWaiters; finalWaiters.removeAll()
-        waiters.forEach { $0.resume(returning: final) }
         await transport.close()
+        waiters.forEach { $0.resume(returning: final) }
     }
 
     private func waitUntilReady() async throws {
@@ -183,8 +184,8 @@ actor DefaultRealtimeTranscriptionSession {
         receiver?.cancel(); receiver = nil
         let ready = readyWaiters; readyWaiters.removeAll()
         let final = finalWaiters; finalWaiters.removeAll()
+        await transport.close()
         ready.forEach { $0.resume(throwing: error) }
         final.forEach { $0.resume(throwing: error) }
-        await transport.close()
     }
 }

@@ -1,5 +1,5 @@
 import Foundation
-import AVFoundation
+import Synchronization
 import VoxCore
 
 public struct ReplayAudioChunk: Sendable, Equatable {
@@ -8,110 +8,65 @@ public struct ReplayAudioChunk: Sendable, Equatable {
     public init(sequence: UInt64, pcm: Data) { self.sequence = sequence; self.pcm = pcm }
 }
 
-/// Bounded PCM replay for reconnects. Confirmed audio is retained until explicitly acknowledged.
-public final class RingAudioReplayBuffer: @unchecked Sendable { // Sendable: all mutable replay state is protected by lock.
+/// Retention is independent of acknowledgements. A cursor, not the entire ring, can have a gap.
+public final class RingAudioReplayBuffer: Sendable {
     private struct State {
         var chunks: [ReplayAudioChunk] = []
         var next: UInt64 = 0
-        var confirmed: UInt64 = 0
-        var confirmedByConsumer: [String: UInt64] = [:]
-        var hasGap = false
+        var bytes = 0
+        var confirmed: [String: UInt64] = [:]
+        var oldest: UInt64 { chunks.first?.sequence ?? next }
     }
-    private let lock = NSLock()
-    private var state = State()
+    private let state = Mutex(State())
     private let maximumBytes: Int
-    private let bytesPerSecond: Int
 
     public init(seconds: TimeInterval = 60, sampleRate: Int = 24_000, channels: Int = 1) {
-        bytesPerSecond = sampleRate * channels * 2
-        maximumBytes = max(1, Int(seconds * Double(bytesPerSecond)))
+        maximumBytes = max(1, Int(seconds * Double(sampleRate * channels * 2)))
     }
 
     @discardableResult
     public func append(_ pcm: Data) -> UInt64 {
-        lock.lock(); defer { lock.unlock() }
-        let chunk = ReplayAudioChunk(sequence: state.next, pcm: pcm.prefix(maximumBytes))
-        state.next += 1
-        state.chunks.append(chunk)
-        trim()
-        return chunk.sequence
-    }
-
-    @discardableResult
-    public func confirm(upTo sequence: UInt64) -> Bool {
-        confirm(upTo: sequence, consumer: "default")
-    }
-
-    @discardableResult
-    public func confirm(upTo sequence: UInt64, consumer: String) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        guard sequence < state.next, sequence < UInt64.max else { return false }
-        let cursor = max(state.confirmedByConsumer[consumer, default: 0], sequence + 1)
-        state.confirmedByConsumer[consumer] = cursor
-        state.confirmed = state.confirmedByConsumer.values.min() ?? cursor
-        trim()
-        return true
-    }
-
-    /// Marks every currently buffered chunk as committed by the active provider.
-    /// Callers use this only after a provider has returned a committed final result.
-    public func confirmThroughLatest() {
-        confirmThroughLatest(consumer: "default")
-    }
-
-    public func confirmThroughLatest(consumer: String) {
-        lock.lock(); defer { lock.unlock() }
-        guard state.next > 0 else { return }
-        state.confirmedByConsumer[consumer] = max(state.confirmedByConsumer[consumer, default: 0], state.next)
-        state.confirmed = state.confirmedByConsumer.values.min() ?? state.next
-        trim()
-    }
-
-    public func contains(sequence: UInt64) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return state.chunks.contains { $0.sequence == sequence }
-    }
-
-    public var latestSequence: UInt64? {
-        lock.lock(); defer { lock.unlock() }
-        return state.next == 0 ? nil : state.next - 1
-    }
-
-    public func replay(from sequence: UInt64? = nil) -> [ReplayAudioChunk] {
-        replay(from: sequence, consumer: "default")
-    }
-
-    public func replay(from sequence: UInt64? = nil, consumer: String) -> [ReplayAudioChunk] {
-        lock.lock(); defer { lock.unlock() }
-        let start = sequence ?? state.confirmedByConsumer[consumer, default: 0]
-        guard !state.hasGap else { return [] }
-        if start < state.next, state.chunks.first?.sequence != nil, state.chunks.first!.sequence > start {
-            return []
+        state.withLock { s in
+            let sequence = s.next
+            s.next += 1
+            s.chunks.append(.init(sequence: sequence, pcm: pcm))
+            s.bytes += pcm.count
+            while s.bytes > maximumBytes { s.bytes -= s.chunks.removeFirst().pcm.count }
+            return sequence
         }
-        return state.chunks.filter { $0.sequence >= start }
     }
 
-    public var hasUnrecoverableGap: Bool { lock.lock(); defer { lock.unlock() }; return state.hasGap }
+    public var oldestRetainedSequence: UInt64 { state.withLock { $0.oldest } }
+    public var nextSequence: UInt64 { state.withLock { $0.next } }
+    public func canResumeFrom(_ requestedCursor: UInt64) -> Bool {
+        state.withLock { ($0.oldest...$0.next).contains(requestedCursor) }
+    }
+    public var hasUnrecoverableGap: Bool { !canResumeFrom(confirmedCursor) }
+    public var count: Int { state.withLock { $0.chunks.count } }
+    public var bufferedBytes: Int { state.withLock { $0.bytes } }
+    public var latestSequence: UInt64? { state.withLock { $0.next == 0 ? nil : $0.next - 1 } }
+    public func contains(sequence: UInt64) -> Bool { state.withLock { ($0.oldest..<$0.next).contains(sequence) } }
+    public var confirmedCursor: UInt64 { state.withLock { $0.confirmed.values.min() ?? 0 } }
+    public func confirmedCursor(consumer: String) -> UInt64 { state.withLock { $0.confirmed[consumer] ?? 0 } }
 
-    /// The next sequence accepted by the right rail. This cursor survives trimming.
-    public var confirmedCursor: UInt64 { lock.lock(); defer { lock.unlock() }; return state.confirmed }
-
-    /// The next sequence accepted by one consumer. Consumers must not share an
-    /// acknowledgement cursor: a delayed backup still needs its own prefix.
-    public func confirmedCursor(consumer: String) -> UInt64 {
-        lock.lock(); defer { lock.unlock() }
-        return state.confirmedByConsumer[consumer, default: 0]
+    @discardableResult
+    public func confirm(upTo sequence: UInt64, consumer: String = "default") -> Bool {
+        state.withLock { s in
+            guard sequence < s.next else { return false }
+            s.confirmed[consumer] = max(s.confirmed[consumer] ?? 0, sequence + 1)
+            return true
+        }
     }
 
-    public var count: Int { lock.lock(); defer { lock.unlock() }; return state.chunks.count }
-    public var bufferedBytes: Int { lock.lock(); defer { lock.unlock() }; return state.chunks.reduce(0) { $0 + $1.pcm.count } }
+    public func confirmThroughLatest(consumer: String = "default") {
+        state.withLock { $0.confirmed[consumer] = $0.next }
+    }
 
-    private func trim() {
-        var bytes = state.chunks.reduce(0) { $0 + $1.pcm.count }
-        while bytes > maximumBytes, let first = state.chunks.first {
-            state.chunks.removeFirst()
-            bytes -= first.pcm.count
-            if first.sequence >= state.confirmed { state.hasGap = true }
+    public func replay(from sequence: UInt64? = nil, consumer: String = "default") -> [ReplayAudioChunk] {
+        state.withLock { s in
+            let cursor = sequence ?? s.confirmed[consumer] ?? 0
+            guard (s.oldest...s.next).contains(cursor) else { return [] }
+            return Array(s.chunks.dropFirst(Int(cursor - s.oldest)))
         }
     }
 }
@@ -141,55 +96,51 @@ public extension RealtimeASRAttempt {
     func send(_ pcm: Data, sequence: UInt64) async throws { try await send(pcm) }
 }
 
-public struct HedgedRealtimeASRRunner: Sendable {
-    package typealias AttemptFactory = @Sendable (ASRProviderID) -> any RealtimeASRAttempt
-    private let health: ProviderHealthTracker
-    private let chain: [ASRProviderID]
-    private let factory: AttemptFactory
-    private let clock: RealtimeClock
-    private let replay: RingAudioReplayBuffer
-    private let rotation: RotatingRealtimeSession?
-    public let hedgeDelay: Duration
-
-    package init(chain: [ASRProviderID], health: ProviderHealthTracker = ProviderHealthTracker(),
-                 hedgeDelay: Duration = .milliseconds(1500), clock: RealtimeClock = .init(),
-                 replay: RingAudioReplayBuffer = RingAudioReplayBuffer(),
-                 rotation: RotatingRealtimeSession? = nil,
-                 factory: @escaping AttemptFactory) {
-        self.chain = chain; self.health = health; self.hedgeDelay = hedgeDelay; self.clock = clock
-        self.replay = replay; self.rotation = rotation; self.factory = factory
-    }
-
-    public func run(language: String, audio: [Data]) async throws -> String {
-        try await runResult(language: language, audio: audio).text
-    }
+func isASRCancellation(_ error: Error) -> Bool {
+    Task.isCancelled || error is CancellationError || (error as? RealtimeTranscriptionError) == .cancelled
 }
 
+/// Single owner of both live slots. A provider can have many successive wire identities.
 public actor RotatingRealtimeSession {
+    private struct Attempt {
+        let attemptID: UUID
+        let provider: ASRProviderID
+        let transport: any RealtimeASRAttempt
+        let startedAt: Date
+        var lastProgress: Date
+        var retryBudget: Int
+        var nextToSend: UInt64 = 0
+        var confirmedExclusive: UInt64 = 0
+        var liveHealthy = false
+    }
+    package typealias Factory = @Sendable (ASRProviderID, UUID) -> any RealtimeASRAttempt
+    private let clock: RealtimeClock
+    private let replay: RingAudioReplayBuffer
+    private var health: ProviderHealthTracker?
+    private var factory: Factory?
+    private var onPartial: @Sendable (String) -> Void = { _ in }
+    private var onFallback: (@Sendable () -> Void)?
+    private var language = ""
+    private var stallDetectionEnabled = true
+    private var beganAt: Date?
+    private var attempts: [UUID: Attempt] = [:]
+    private var active: UUID?
+    private var backup: UUID?
+    private var starting: Set<UUID> = []
+    private var startupWaiter: CheckedContinuation<Void, Never>?
+    private var startupCancelled = false
+    private var children: [Task<Void, Never>] = []
+    private var watchdog: Task<Void, Never>?
+    private var backupPump: Task<Void, Never>?
+    private var teardown: Task<Void, Never>?
+    private var finishing = false
+    private var pumping = false
+    private var queue: [CheckedContinuation<Void, Never>] = []
+
     public let softRotation: Duration
     public let hardRotation: Duration
     public let stallTimeout: Duration
     public let maximumReconnects: Int
-    private let clock: RealtimeClock
-    private let replay: RingAudioReplayBuffer
-    private var startedAt: Date?
-    private var lastRecognitionAt: Date?
-    private var lastRecognitionAtByConsumer: [String: Date] = [:]
-    private var reconnects = 0
-    private var active: (any RealtimeASRAttempt)?
-    private var activeConsumer = "default"
-    private var language = ""
-    private var stallDetectionEnabled = true
-    private struct PendingSend {
-        let pcm: Data
-        let sequence: UInt64
-        let continuation: CheckedContinuation<Void, Error>
-    }
-    private var reconnecting = false
-    private var pendingSends: [PendingSend] = []
-    private var inFlightSends = 0
-    private var drainWaiters: [CheckedContinuation<Void, Never>] = []
-    private var cancelled = false
 
     public init(replay: RingAudioReplayBuffer = RingAudioReplayBuffer(seconds: 165), clock: RealtimeClock = .init(),
                 softRotation: Duration = .seconds(150), hardRotation: Duration = .seconds(165),
@@ -198,197 +149,302 @@ public actor RotatingRealtimeSession {
         self.stallTimeout = stallTimeout; self.maximumReconnects = maximumReconnects
     }
 
-    public func begin(language: String = "", stallDetectionEnabled: Bool = true) { let now = clock.now(); startedAt = now; lastRecognitionAt = now; lastRecognitionAtByConsumer.removeAll(); self.stallDetectionEnabled = stallDetectionEnabled; reconnects = 0; reconnecting = false; cancelled = false; self.language = language }
-    @discardableResult
-    public func append(_ pcm: Data) -> UInt64 {
-        replay.append(pcm)
+    public func begin(language: String = "", stallDetectionEnabled: Bool = true) {
+        beganAt = clock.now()
+        self.language = language
+        self.stallDetectionEnabled = stallDetectionEnabled
+    }
+
+    private func register(_ id: UUID, _ provider: ASRProviderID, _ transport: any RealtimeASRAttempt, budget: Int) {
+        let now = clock.now()
+        attempts[id] = Attempt(attemptID: id, provider: provider, transport: transport, startedAt: now,
+                               lastProgress: now, retryBudget: budget)
+    }
+
+    package func start(language: String, providers: [ASRProviderID], health: ProviderHealthTracker,
+                       onPartial: @escaping @Sendable (String) -> Void, onFallback: @escaping @Sendable () -> Void,
+                       factory: @escaping Factory) async throws {
+        try checkLive()
+        begin(language: language, stallDetectionEnabled: false)
+        self.health = health; self.factory = factory; self.onPartial = onPartial; self.onFallback = onFallback
+        for provider in providers.prefix(2) {
+            let id = UUID()
+            let transport = factory(provider, id)
+            register(id, provider, transport, budget: maximumReconnects)
+            starting.insert(id)
+            children.append(Task {
+                do {
+                    try Task.checkCancellation()
+                    try await transport.start(language: language)
+                    await started(id, error: nil)
+                } catch { await started(id, error: error) }
+            })
+        }
+        try await waitForCandidate()
+        guard active != nil else { throw RealtimeTranscriptionError.connectionFailed }
+    }
+
+    private func started(_ id: UUID, error: Error?) async {
+        guard teardown == nil, starting.remove(id) != nil, let attempt = attempts[id] else { return }
+        if let error {
+            attempts[id] = nil
+            let cancelled = isASRCancellation(error)
+            startupCancelled = startupCancelled || cancelled
+            startupWaiter?.resume(); startupWaiter = nil
+            await attempt.transport.cancel()
+            if !cancelled { await health?.recordFailure(for: attempt.provider) }
+            return
+        }
+        attempts[id]?.liveHealthy = true
+        if active == nil {
+            active = id
+            armWatchdog(id)
+        } else {
+            backup = id
+            scheduleBackup()
+        }
+        startupWaiter?.resume(); startupWaiter = nil
+    }
+
+    private func waitForCandidate() async throws {
+        while active == nil && backup == nil && !starting.isEmpty {
+            try checkLive()
+            await withCheckedContinuation { startupWaiter = $0 }
+        }
+        try checkLive()
+        if active == nil && backup == nil && startupCancelled { throw CancellationError() }
+    }
+
+    private func checkLive() throws {
+        guard teardown == nil, !Task.isCancelled else { throw CancellationError() }
+    }
+
+    // Actor reentrancy alone cannot serialize a transport await. Hand the pump directly to
+    // the next caller so reconnect takes its watermark only after any in-flight send drains.
+    private func acquire() async {
+        if pumping { await withCheckedContinuation { queue.append($0) } }
+        else { pumping = true }
+    }
+    private func release() {
+        if queue.isEmpty { pumping = false } else { queue.removeFirst().resume() }
     }
 
     public func send(_ pcm: Data) async throws {
-        let sequence = append(pcm)
-        try await send(pcm, sequence: sequence)
+        await acquire(); defer { release() }
+        try checkLive()
+        guard !finishing, let id = active else { throw RealtimeTranscriptionError.connectionFailed }
+        let sequence = replay.append(pcm)
+        scheduleBackup()
+        do { try await deliver(.init(sequence: sequence, pcm: pcm), to: id) }
+        catch { try await promote(after: error, retiring: id) }
     }
 
-    public func send(_ pcm: Data, sequence: UInt64) async throws {
-        try await send(pcm, sequence: sequence, consumer: "default")
+    private func deliver(_ chunk: ReplayAudioChunk, to id: UUID) async throws {
+        try checkLive()
+        guard let attempt = attempts[id], attempt.liveHealthy, attempt.nextToSend == chunk.sequence else {
+            throw RealtimeTranscriptionError.replayGap
+        }
+        try await attempt.transport.send(chunk.pcm, sequence: chunk.sequence)
+        try checkLive()
+        guard attempts[id] != nil else { throw CancellationError() }
+        attempts[id]?.nextToSend += 1
     }
 
-    public func send(_ pcm: Data, sequence: UInt64, consumer: String) async throws {
-        guard !cancelled else { throw RealtimeTranscriptionError.cancelled }
-        if reconnecting {
-            try await withCheckedThrowingContinuation { continuation in
-                pendingSends.append(PendingSend(pcm: pcm, sequence: sequence, continuation: continuation))
+    private func catchUp(_ id: UUID, through watermark: UInt64) async throws {
+        guard let cursor = attempts[id]?.nextToSend, replay.canResumeFrom(cursor) else {
+            throw RealtimeTranscriptionError.replayGap
+        }
+        for chunk in replay.replay(from: cursor) where chunk.sequence < watermark {
+            try await deliver(chunk, to: id)
+        }
+        guard attempts[id]?.nextToSend == watermark else { throw RealtimeTranscriptionError.replayGap }
+    }
+
+    // The standby has one cursor and at most one writer. A slow standby never gates a healthy finish.
+    private func scheduleBackup() {
+        guard let id = backup, backupPump == nil, teardown == nil, !finishing else { return }
+        backupPump = Task {
+            do {
+                while backup == id, attempts[id]?.nextToSend != replay.nextSequence {
+                    try await catchUp(id, through: replay.nextSequence)
+                }
+            } catch {
+                if teardown == nil, backup == id, let failed = attempts.removeValue(forKey: id) {
+                    backup = nil
+                    await failed.transport.cancel()
+                    if !isASRCancellation(error) { await health?.recordFailure(for: failed.provider) }
+                }
             }
-            return
-        }
-        guard !cancelled else { throw RealtimeTranscriptionError.cancelled }
-        inFlightSends += 1
-        defer {
-            inFlightSends -= 1
-            if inFlightSends == 0 {
-                let waiters = drainWaiters
-                drainWaiters.removeAll()
-                waiters.forEach { $0.resume() }
-            }
-        }
-        try await active?.send(pcm, sequence: sequence)
-    }
-
-    private func drainInFlightSends() async {
-        guard inFlightSends > 0 else { return }
-        await withCheckedContinuation { continuation in
-            drainWaiters.append(continuation)
+            backupPump = nil
         }
     }
 
-    public func markRecognitionProgress() {
-        let now = clock.now()
-        lastRecognitionAt = now
-        lastRecognitionAtByConsumer[activeConsumer] = now
+    private func promote(after error: Error, retiring id: UUID) async throws {
+        try checkLive()
+        if isASRCancellation(error) { throw CancellationError() }
+        guard active == id, let old = attempts.removeValue(forKey: id) else { throw error }
+        watchdog?.cancel(); watchdog = nil
+        active = nil
+        publishFallback()
+        await old.transport.cancel()
+        await health?.recordFailure(for: old.provider)
+        try await waitForCandidate()
+        await backupPump?.value
+        try checkLive()
+        // A late startup may already occupy the vacant active slot. It still owes the prefix.
+        guard let candidate = backup ?? active, attempts[candidate]?.liveHealthy == true else { throw error }
+        backup = nil
+        active = candidate
+        try await catchUp(candidate, through: replay.nextSequence)
+        armWatchdog(candidate)
     }
 
-    public func markRecognitionProgress(consumer: String) {
-        let now = clock.now()
-        lastRecognitionAtByConsumer[consumer] = now
-        if consumer == activeConsumer { lastRecognitionAt = now }
+    package func publishFallback() {
+        guard teardown == nil, !Task.isCancelled else { return }
+        let callback = onFallback; onFallback = nil; callback?()
     }
 
-    package func sendWithMaintenance(_ pcm: Data, language: String, factory: @Sendable () -> any RealtimeASRAttempt) async throws {
-        if shouldHardRotate() || isStalled() {
-            try await reconnect(language: language, factory: factory)
+    public func finish() async throws -> String {
+        await acquire(); defer { release() }
+        try checkLive()
+        guard !finishing else { throw RealtimeTranscriptionError.protocolRejected }
+        finishing = true
+        watchdog?.cancel()
+        while let id = active, let attempt = attempts[id], attempt.nextToSend == replay.nextSequence {
+            do {
+                let text = try await attempt.transport.finish()
+                try checkLive()
+                guard active == id else { throw CancellationError() }
+                replay.confirmThroughLatest(consumer: id.uuidString)
+                await health?.recordSuccess(for: attempt.provider)
+                return text
+            } catch { try await promote(after: error, retiring: id) }
         }
-        try await send(pcm)
+        throw RealtimeTranscriptionError.connectionFailed
     }
-    public func confirm(upTo sequence: UInt64) { replay.confirm(upTo: sequence) }
-    public func replayChunks(from sequence: UInt64? = nil) -> [ReplayAudioChunk] { replay.replay(from: sequence) }
-    public func shouldSoftRotate() -> Bool { elapsed(since: startedAt) >= softRotation }
-    public func shouldHardRotate() -> Bool { elapsed(since: startedAt) >= hardRotation }
-    public func isStalled() -> Bool {
-        guard stallDetectionEnabled else { return false }
-        let progress = lastRecognitionAtByConsumer[activeConsumer] ?? lastRecognitionAt
-        return elapsed(since: progress) >= stallTimeout
-    }
-    public func canReconnect() -> Bool { reconnects < maximumReconnects }
-    public func markReconnect() { reconnects += 1 }
-    public func resetReconnects() { reconnects = 0 }
 
-    /// Performs the right-rail maintenance action when a hard limit or VAD-only stall is reached.
-    package func reconnectIfNeeded(language: String, factory: @Sendable () -> any RealtimeASRAttempt) async throws -> Bool {
-        guard shouldHardRotate() || isStalled() else { return false }
-        try await reconnect(language: language, factory: factory)
-        return true
+    package var activeAttemptID: UUID? { active }
+    package func partial(_ text: String, attemptID: UUID) {
+        guard teardown == nil, active == attemptID, attempts[attemptID]?.liveHealthy == true else { return }
+        onPartial(text)
+    }
+    package func progress(attemptID: UUID) {
+        guard teardown == nil, attempts[attemptID]?.liveHealthy == true else { return }
+        attempts[attemptID]?.lastProgress = clock.now()
+    }
+    @discardableResult
+    package func acknowledge(upTo sequence: UInt64, attemptID: UUID) -> Bool {
+        guard teardown == nil, let attempt = attempts[attemptID], attempt.liveHealthy,
+              sequence < attempt.nextToSend, sequence >= attempt.confirmedExclusive else { return false }
+        attempts[attemptID]?.confirmedExclusive = sequence + 1
+        progress(attemptID: attemptID)
+        return replay.confirm(upTo: sequence, consumer: attemptID.uuidString)
+    }
+    @discardableResult
+    public func acknowledge(upTo sequence: UInt64) -> Bool {
+        guard let active else { return false }
+        return acknowledge(upTo: sequence, attemptID: active)
+    }
+
+    public func attach(language: String, attempt: any RealtimeASRAttempt, alreadyStarted: Bool = false,
+                       consumer: String = "default") async throws {
+        try checkLive()
+        guard active == nil else { throw RealtimeTranscriptionError.protocolRejected }
+        let id = UUID()
+        register(id, ASRProviderID(consumer), attempt, budget: maximumReconnects)
+        if !alreadyStarted { try await attempt.start(language: language) }
+        try checkLive()
+        attempts[id]?.liveHealthy = true
+        active = id
+    }
+
+    private var current: Attempt? { active.flatMap { attempts[$0] } }
+    public func shouldSoftRotate() -> Bool { elapsed(since: current?.startedAt ?? beganAt) >= softRotation }
+    public func shouldHardRotate() -> Bool { elapsed(since: current?.startedAt ?? beganAt) >= hardRotation }
+    public func isStalled() -> Bool { stallDetectionEnabled && elapsed(since: current?.lastProgress ?? beganAt) >= stallTimeout }
+    public func canReconnect() -> Bool { (current?.retryBudget ?? maximumReconnects) > 0 && replay.canResumeFrom(0) }
+    private func elapsed(since date: Date?) -> Duration {
+        guard let date else { return .zero }
+        return .milliseconds(Int(clock.now().timeIntervalSince(date) * 1000))
     }
 
     package func reconnect(language: String, factory: @Sendable () -> any RealtimeASRAttempt) async throws {
-        guard !cancelled, canReconnect(), !replay.hasUnrecoverableGap else { throw RealtimeTranscriptionError.connectionFailed }
-        markReconnect()
-        let previous = active
-        let previousConsumer = activeConsumer
-        reconnecting = true
-        await drainInFlightSends()
-        let bufferedAtHandoff = replay.replay(from: replay.confirmedCursor(consumer: previousConsumer), consumer: previousConsumer)
-        await previous?.cancel()
-        let replacement = factory()
+        await acquire(); defer { release() }
+        try await replace(language: language, factory: { _ in factory() })
+    }
+
+    private func replace(language: String, factory: @Sendable (UUID) -> any RealtimeASRAttempt) async throws {
+        try checkLive()
+        guard !finishing, let old = current, canReconnect() else { throw RealtimeTranscriptionError.connectionFailed }
+        let watermark = replay.nextSequence
+        let id = UUID()
+        let replacement = factory(id)
+        register(id, old.provider, replacement, budget: old.retryBudget - 1)
+        attempts[old.attemptID]?.retryBudget -= 1
         do {
             try await replacement.start(language: language)
-            for chunk in bufferedAtHandoff {
-                try await replacement.send(chunk.pcm, sequence: chunk.sequence)
-            }
-            guard !cancelled else {
-                await replacement.cancel()
-                throw RealtimeTranscriptionError.cancelled
-            }
-            while !pendingSends.isEmpty {
-                let pending = pendingSends
-                pendingSends.removeAll()
-                for item in pending {
-                    do {
-                        try await replacement.send(item.pcm, sequence: item.sequence)
-                        item.continuation.resume()
-                    } catch {
-                        item.continuation.resume(throwing: error)
-                    }
-                }
-            }
-            active = replacement
-            activeConsumer = previousConsumer
-            reconnecting = false
-            let now = clock.now()
-            startedAt = now
-            lastRecognitionAt = now
+            try checkLive()
+            attempts[id]?.liveHealthy = true
+            // No resume token exists on these protocols. An ACK never transfers to a new socket.
+            try await catchUp(id, through: watermark)
+            try checkLive()
+            active = id
+            attempts[old.attemptID] = nil
+            armWatchdog(id)
+            await old.transport.cancel()
         } catch {
-            reconnecting = false
-            let pending = pendingSends
-            pendingSends.removeAll()
-            pending.forEach { $0.continuation.resume(throwing: error) }
-            await replacement.cancel()
+            if attempts.removeValue(forKey: id) != nil { await replacement.cancel() }
             throw error
         }
     }
 
-    package func runWatchdog(language: String, factory: @Sendable () -> any RealtimeASRAttempt,
-                              onStall: @escaping @Sendable () async -> Void) async {
-        while !Task.isCancelled {
-            do { try await clock.sleep(stallTimeout) } catch { return }
-            guard !Task.isCancelled, shouldHardRotate() || isStalled() else { continue }
-            if canReconnect() {
-                do { try await reconnect(language: language, factory: factory) }
-                catch { await onStall(); return }
-            } else {
-                await onStall()
-                return
+    private func armWatchdog(_ id: UUID) {
+        guard !finishing, teardown == nil, let factory, let provider = attempts[id]?.provider else { return }
+        watchdog?.cancel()
+        let task = Task {
+            while !Task.isCancelled, active == id {
+                do { try await clock.sleep(stallDetectionEnabled ? stallTimeout : hardRotation) } catch { return }
+                guard !Task.isCancelled, active == id, !finishing else { return }
+                // Finish-only streams can remain silent indefinitely. Never discard a healthy
+                // socket when the retained window no longer covers a fresh connection.
+                guard isStalled() || (shouldHardRotate() && canReconnect()) else { continue }
+                await acquire(); defer { release() }
+                guard !Task.isCancelled, active == id, !finishing else { return }
+                do { try await replace(language: language, factory: { factory(provider, $0) }) }
+                catch { if !canReconnect() { return } }
             }
+        }
+        watchdog = task
+        children.append(task)
+    }
+
+    package func runWatchdog(language: String, factory: @Sendable () -> any RealtimeASRAttempt,
+                             onStall: @escaping @Sendable () async -> Void) async {
+        while !Task.isCancelled, teardown == nil {
+            do { try await clock.sleep(stallTimeout) } catch { return }
+            guard isStalled() || (shouldHardRotate() && canReconnect()) else { continue }
+            do { try await reconnect(language: language, factory: factory) }
+            catch { if !isASRCancellation(error) { await onStall() }; return }
         }
     }
 
-    public func attach(language: String, attempt: any RealtimeASRAttempt) async throws {
-        try await attach(language: language, attempt: attempt, alreadyStarted: false)
-    }
-
-    public func attach(language: String, attempt: any RealtimeASRAttempt, alreadyStarted: Bool) async throws {
-        try await attach(language: language, attempt: attempt, alreadyStarted: alreadyStarted, consumer: "default")
-    }
-
-    public func attach(language: String, attempt: any RealtimeASRAttempt, alreadyStarted: Bool, consumer: String) async throws {
-        guard !cancelled else { throw RealtimeTranscriptionError.cancelled }
-        if !alreadyStarted { try await attempt.start(language: language) }
-        guard !cancelled else { await attempt.cancel(); throw RealtimeTranscriptionError.cancelled }
-        active = attempt
-        activeConsumer = consumer
-        lastRecognitionAt = clock.now()
-    }
-
-    @discardableResult
-    public func acknowledge(upTo sequence: UInt64) -> Bool {
-        acknowledge(upTo: sequence, consumer: activeConsumer)
-    }
-
-    @discardableResult
-    public func acknowledge(upTo sequence: UInt64, consumer: String) -> Bool {
-        replay.confirm(upTo: sequence, consumer: consumer)
-    }
-
-    public func finish() async throws -> String {
-        // Finalization commits the provider's own stream and does not require
-        // replay history; only reconnect/promotion needs a gap-free prefix.
-        guard let active else { throw RealtimeTranscriptionError.cancelled }
-        let result = try await active.finish()
-        replay.confirmThroughLatest(consumer: activeConsumer)
-        return result
-    }
-
     public func cancel() async {
-        cancelled = true
-        reconnecting = false
-        let pending = pendingSends
-        pendingSends.removeAll()
-        pending.forEach { $0.continuation.resume(throwing: RealtimeTranscriptionError.cancelled) }
-        await active?.cancel(); active = nil
-    }
-
-    private func elapsed(since date: Date?) -> Duration {
-        guard let date else { return .zero }
-        return .milliseconds(Int(clock.now().timeIntervalSince(date) * 1000))
+        if let teardown { await teardown.value; return }
+        let tasks = children + [backupPump].compactMap { $0 }
+        let transports = attempts.values.map(\.transport)
+        let cleanup = Task {
+            tasks.forEach { $0.cancel() }
+            await withTaskGroup(of: Void.self) { group in
+                for transport in transports { group.addTask { await transport.cancel() } }
+            }
+            startupWaiter?.resume(); startupWaiter = nil
+            queue.forEach { $0.resume() }; queue.removeAll()
+            for task in tasks { await task.value }
+            attempts.removeAll(); starting.removeAll(); children.removeAll()
+            active = nil; backup = nil; backupPump = nil; watchdog = nil; factory = nil; onFallback = nil
+        }
+        teardown = cleanup
+        await cleanup.value
     }
 }
 
@@ -409,77 +465,87 @@ public struct HedgedRealtimeResult: Sendable, Equatable {
     public init(provider: ASRProviderID, text: String) { self.provider = provider; self.text = text }
 }
 
-private enum HedgeTaskOutcome: Sendable {
-    case success(HedgedRealtimeResult)
-    case failure(provider: ASRProviderID)
+private actor HedgeCleanup {
+    private var closing: Task<Void, Never>?
+    func close(_ attempts: [any RealtimeASRAttempt]) async {
+        if let closing { await closing.value; return }
+        let task = Task {
+            await withTaskGroup(of: Void.self) { group in
+                for attempt in attempts { group.addTask { await attempt.cancel() } }
+            }
+        }
+        closing = task
+        await task.value
+    }
 }
 
-public extension HedgedRealtimeASRRunner {
-    func runResult(language: String, audio: [Data]) async throws -> HedgedRealtimeResult {
-        let providers = await healthForResult()
-        guard let primaryID = providers.first else { throw RealtimeTranscriptionError.connectionFailed }
-        let secondaryID = providers.dropFirst().first
-        let primary = factoryForResult(primaryID)
-        let secondary = secondaryID.map { factoryForResult($0) }
-        await rotation?.begin(language: language)
-        let winner: HedgedRealtimeResult? = await withTaskGroup(of: HedgeTaskOutcome.self) { group -> HedgedRealtimeResult? in
-            if let secondary, let secondaryID {
-                group.addTask {
-                    do { try await self.clockForResult().sleep(self.hedgeDelay); try Task.checkCancellation() }
-                    catch { return .failure(provider: secondaryID) }
-                    do { try await secondary.start(language: language) }
-                    catch { return .failure(provider: secondaryID) }
-                    return await self.runOutcome(secondary, provider: secondaryID, language: language, audio: audio, recordAudio: false, alreadyStarted: true)
+public struct HedgedRealtimeASRRunner: Sendable {
+    package typealias AttemptFactory = @Sendable (ASRProviderID) -> any RealtimeASRAttempt
+    private let health: ProviderHealthTracker
+    private let chain: [ASRProviderID]
+    private let factory: AttemptFactory
+    private let clock: RealtimeClock
+    private let replay: RingAudioReplayBuffer
+    public let hedgeDelay: Duration
+
+    package init(chain: [ASRProviderID], health: ProviderHealthTracker = ProviderHealthTracker(),
+                 hedgeDelay: Duration = .milliseconds(1500), clock: RealtimeClock = .init(),
+                 replay: RingAudioReplayBuffer = RingAudioReplayBuffer(), factory: @escaping AttemptFactory) {
+        self.chain = chain; self.health = health; self.hedgeDelay = hedgeDelay; self.clock = clock
+        self.replay = replay; self.factory = factory
+    }
+
+    public func run(language: String, audio: [Data]) async throws -> String {
+        try await runResult(language: language, audio: audio).text
+    }
+
+    public func runResult(language: String, audio: [Data]) async throws -> HedgedRealtimeResult {
+        let providers = Array(await health.ordered(chain).prefix(2))
+        try Task.checkCancellation()
+        let attempts = providers.map(factory)
+        let cleanup = HedgeCleanup()
+        for pcm in audio { replay.append(pcm) }
+        return try await withTaskCancellationHandler {
+            try await withThrowingTaskGroup(of: HedgedRealtimeResult?.self) { group in
+                for (index, provider) in providers.enumerated() {
+                    let attempt = attempts[index]
+                    group.addTask {
+                        do {
+                            if index > 0, hedgeDelay > .zero { try await clock.sleep(hedgeDelay) }
+                            try Task.checkCancellation()
+                            try await attempt.start(language: language)
+                            for (sequence, pcm) in audio.enumerated() {
+                                try Task.checkCancellation()
+                                try await attempt.send(pcm, sequence: UInt64(sequence))
+                            }
+                            try Task.checkCancellation()
+                            return .init(provider: provider, text: try await attempt.finish())
+                        } catch {
+                            if isASRCancellation(error) { throw CancellationError() }
+                            await health.recordFailure(for: provider)
+                            return nil
+                        }
+                    }
                 }
-            }
-            group.addTask {
-                do { try await primary.start(language: language) }
-                catch { return .failure(provider: primaryID) }
-                return await self.runOutcome(primary, provider: primaryID, language: language, audio: audio, recordAudio: true, alreadyStarted: true)
-            }
-            let expected = secondary == nil ? 1 : 2
-            var completed = 0
-            while completed < expected, let outcome = await group.next() {
-                completed += 1
-                switch outcome {
-                case .success(let result):
+                do {
+                    while let outcome = try await group.next() {
+                        guard let winner = outcome else { continue }
+                        group.cancelAll()
+                        await cleanup.close(attempts)
+                        try Task.checkCancellation()
+                        replay.confirmThroughLatest()
+                        await health.recordSuccess(for: winner.provider)
+                        return winner
+                    }
+                    throw RealtimeTranscriptionError.connectionFailed
+                } catch {
                     group.cancelAll()
-                    await primary.cancel()
-                    if let secondary { await secondary.cancel() }
-                    return result
-                case .failure(let provider):
-                    await health.recordFailure(for: provider)
+                    await cleanup.close(attempts)
+                    if isASRCancellation(error) { throw CancellationError() }
+                    throw error
                 }
             }
-            group.cancelAll()
-            await primary.cancel()
-            if let secondary { await secondary.cancel() }
-            return nil
-        }
-        guard let winner else { throw RealtimeTranscriptionError.connectionFailed }
-        return winner
-    }
-
-    private func healthForResult() async -> [ASRProviderID] { await health.ordered(chain) }
-    private func factoryForResult(_ id: ASRProviderID) -> any RealtimeASRAttempt { factory(id) }
-    private func clockForResult() -> RealtimeClock { clock }
-    private func replayForResult() -> [Data] { replay.replay(from: replay.confirmedCursor).map(\.pcm) }
-    private func runOutcome(_ attempt: any RealtimeASRAttempt, provider: ASRProviderID, language: String, audio: [Data], recordAudio: Bool, alreadyStarted: Bool = false) async -> HedgeTaskOutcome {
-        do { return .success(try await executeResult(attempt, provider: provider, language: language, audio: audio, recordAudio: recordAudio, alreadyStarted: alreadyStarted)) }
-        catch { return .failure(provider: provider) }
-    }
-
-    private func executeResult(_ attempt: any RealtimeASRAttempt, provider: ASRProviderID, language: String, audio: [Data], recordAudio: Bool = true, alreadyStarted: Bool = false) async throws -> HedgedRealtimeResult {
-        if !alreadyStarted { try await attempt.start(language: language) }
-        for pcm in audio {
-            if recordAudio, rotation == nil { _ = replay.append(pcm) }
-            try await attempt.send(pcm)
-        }
-        await Task.yield()
-        let result = try await attempt.finish()
-        if rotation == nil { replay.confirmThroughLatest() }
-        await health.recordSuccess(for: provider)
-        return .init(provider: provider, text: result)
+        } onCancel: { Task { await cleanup.close(attempts) } }
     }
 }
 
@@ -500,31 +566,36 @@ public actor HybridRealtimeTranscriber {
     }
     public func receiveCloudPartial(_ text: String) { guard !rightRailCancelled else { return }; cloudText = text }
     public func applePreview() -> String { appleText }
-    public func cancelRightRail() {
+    public func cancelRightRail() async {
         rightRailCancelled = true
-        inFlight?.cancel(); inFlight = nil
+        inFlight?.cancel()
+        _ = await inFlight?.value
+        inFlight = nil
     }
     public func transcribe(language: Locale, audio: [Data]) async -> HybridRealtimeTranscriptionResult? {
-        guard !rightRailCancelled else { return nil }
+        guard !rightRailCancelled, !Task.isCancelled, inFlight == nil else { return nil }
         let task = Task { [runner, fallback, appleText] () -> HybridRealtimeTranscriptionResult? in
             do {
                 let result = try await runner.runResult(language: language.identifier, audio: audio)
                 let source: HybridRealtimeTranscriptionResult.Source = result.provider == .openAIRealtime ? .primaryRealtime : .secondaryRealtime
                 return .init(text: result.text, source: source)
-            } catch is CancellationError { return nil }
-            catch {
-                guard !Task.isCancelled else { return nil }
+            } catch {
+                guard !isASRCancellation(error) else { return nil }
                 if let fallback {
-                    do { return .init(text: try await fallback.transcribe(audio: audio.reduce(into: Data(), { $0.append($1) }), language: language), source: .batchFallback) } catch { }
+                    do {
+                        let text = try await fallback.transcribe(audio: audio.reduce(into: Data(), { $0.append($1) }), language: language)
+                        try Task.checkCancellation()
+                        return .init(text: text, source: .batchFallback)
+                    } catch { if isASRCancellation(error) { return nil } }
                 }
                 guard !Task.isCancelled, !appleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
                 return .init(text: appleText, source: .appleFinal)
             }
         }
         inFlight = task
-        let result = await task.value
+        let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
         inFlight = nil
-        guard !rightRailCancelled else { return nil }
+        guard !rightRailCancelled, !Task.isCancelled else { return nil }
         return result
     }
 }
