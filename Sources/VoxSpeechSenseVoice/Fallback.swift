@@ -72,6 +72,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             localLoading.modelLoadingState == .ready ? .local : .apple
         }
         let continuation = pair.continuation
+        let taskBox = ForwardingTaskBox()
         let task = Task {
             await withTaskGroup(of: Void.self) { group in
                 group.addTask {
@@ -94,7 +95,8 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             rail.clearForwardingIfCurrent(forwardingOwner)
             continuation.finish()
         }
-        pair.continuation.onTermination = { _ in task.cancel() }
+        taskBox.task = task
+        pair.continuation.onTermination = { _ in taskBox.task?.cancel() }
         return pair.stream
     }
 
@@ -230,11 +232,14 @@ private final class RailState: Sendable {
         }
     }
 
-    func beginRecovery(from source: SenseVoiceAppleFallbackSource.Rail, to target: SenseVoiceAppleFallbackSource.Rail) {
+    func beginRecovery(from source: SenseVoiceAppleFallbackSource.Rail, to target: SenseVoiceAppleFallbackSource.Rail, owner: UUID, generation: UInt64) -> Bool {
         state.withLock { state in
+            guard state.generation == generation,
+                  state.currentOwner == owner || state.preparedOwner == owner else { return false }
             state.recovering = target
             if state.current == source { state.current = target }
             if state.prepared == source { state.prepared = target }
+            return true
         }
     }
 
@@ -308,11 +313,19 @@ private final class RailState: Sendable {
         }
     }
 
-    func clearRecovery(_ rail: SenseVoiceAppleFallbackSource.Rail) {
+    func clearRecovery(_ rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID, generation: UInt64) {
         state.withLock { state in
-            if state.recovering == rail { state.recovering = nil }
+            if state.recovering == rail,
+               state.generation == generation,
+               state.currentOwner == owner || state.preparedOwner == owner {
+                state.recovering = nil
+            }
         }
     }
+}
+
+private final class ForwardingTaskBox: @unchecked Sendable {
+    var task: Task<Void, Never>?
 }
 
 private final class IdleModelLoadingState: ModelLoadingStateProviding, Sendable {
@@ -419,7 +432,7 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
         self.task = Task {
             defer {
                 rail.clearCurrent(owner: owner)
-                rail.clearRecovery(.apple)
+                rail.clearRecovery(.apple, owner: owner, generation: generation)
             }
             var latestPreview: TranscriptionResult?
             do {
@@ -444,7 +457,10 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
                     pair.continuation.finish()
                     return
                 }
-                rail.beginRecovery(from: .local, to: .apple)
+                guard rail.beginRecovery(from: .local, to: .apple, owner: owner, generation: generation) else {
+                    pair.continuation.finish(throwing: CancellationError())
+                    return
+                }
                 do {
                     if let beforeRecoveryStart { await beforeRecoveryStart() }
                     if Task.isCancelled || active.isTearingDown() {
