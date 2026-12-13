@@ -496,15 +496,15 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
                         }
                         return session
                     }
-                    let generation = recoveryTask.install(recovery)
+                    let recoveryGeneration = recoveryTask.install(recovery)
                     let fallback: any SpeechSession
                     do {
                         fallback = try await recovery.value
                     } catch {
-                        recoveryTask.clear(ifGeneration: generation)
+                        recoveryTask.clear(ifGeneration: recoveryGeneration)
                         throw error
                     }
-                    recoveryTask.clear(ifGeneration: generation)
+                    recoveryTask.clear(ifGeneration: recoveryGeneration)
                     if Task.isCancelled { await fallback.cancel(); throw CancellationError() }
                     if let beforeRecoveryInstall { await beforeRecoveryInstall() }
                     guard await active.install(fallback) else {
