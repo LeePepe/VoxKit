@@ -95,8 +95,8 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             rail.clearForwardingIfCurrent(forwardingOwner)
             continuation.finish()
         }
-        taskBox.task = task
-        pair.continuation.onTermination = { _ in taskBox.task?.cancel() }
+        taskBox.store(task)
+        pair.continuation.onTermination = { _ in taskBox.cancel() }
         return pair.stream
     }
 
@@ -324,8 +324,11 @@ private final class RailState: Sendable {
     }
 }
 
-private final class ForwardingTaskBox: @unchecked Sendable { // Sendable: cancellation-only box owned by one forwarding stream.
-    var task: Task<Void, Never>?
+private final class ForwardingTaskBox: Sendable {
+    private let task = Mutex<Task<Void, Never>?>(nil)
+
+    func store(_ value: Task<Void, Never>) { task.withLock { $0 = value } }
+    func cancel() { task.withLock { value in value?.cancel() } }
 }
 
 private final class IdleModelLoadingState: ModelLoadingStateProviding, Sendable {
