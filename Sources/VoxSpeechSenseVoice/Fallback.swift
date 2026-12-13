@@ -71,13 +71,14 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         let preferred: @Sendable () -> Rail = {
             localLoading.modelLoadingState == .ready ? .local : .apple
         }
+        let continuation = pair.continuation
         let task = Task {
             await withTaskGroup(of: Void.self) { group in
                 group.addTask {
                     for await value in local() {
                         guard !Task.isCancelled else { return }
                         if rail.activeRail(preferred: preferred()) == .local {
-                            pair.continuation.yield(value)
+                            continuation.yield(value)
                         }
                     }
                 }
@@ -85,13 +86,13 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                     for await value in apple() {
                         guard !Task.isCancelled else { return }
                         if rail.activeRail(preferred: preferred()) == .apple {
-                            pair.continuation.yield(value)
+                            continuation.yield(value)
                         }
                     }
                 }
             }
             rail.clearForwardingIfCurrent(forwardingOwner)
-            pair.continuation.finish()
+            continuation.finish()
         }
         pair.continuation.onTermination = { _ in task.cancel() }
         return pair.stream
@@ -274,7 +275,7 @@ private final class RailState: Sendable {
 
     func matchesRelease(owner: UUID?, generation: UInt64) -> Bool {
         state.withLock { state in
-            state.generation == generation && state.currentOwner == owner && state.preparedOwner == owner
+            state.generation == generation && state.preparedOwner == owner
         }
     }
 

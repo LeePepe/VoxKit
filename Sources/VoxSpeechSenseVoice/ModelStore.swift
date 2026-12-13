@@ -260,7 +260,8 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
     }
 
     public func cancel() {
-        state.withLock { $0.task?.cancel() }
+        let task = state.withLock { $0.task }
+        task?.cancel()
     }
 
     private func validatedFileNames() throws -> (model: String, tokens: String) {
