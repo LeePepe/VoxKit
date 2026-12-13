@@ -72,17 +72,19 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             localLoading.modelLoadingState == .ready ? .local : .apple
         }
         let continuation = pair.continuation
+        let localStream = local()
+        let appleStream = apple()
         let taskBox = ForwardingTaskBox()
         let task = Task {
             await withTaskGroup(of: Void.self) { group in
                 group.addTask {
-                    for await value in local() {
+                    for await value in localStream {
                         guard !Task.isCancelled else { return }
                         if rail.activeRail(preferred: preferred()) == .local { continuation.yield(value) }
                     }
                 }
                 group.addTask {
-                    for await value in apple() {
+                    for await value in appleStream {
                         guard !Task.isCancelled else { return }
                         if rail.activeRail(preferred: preferred()) == .apple { continuation.yield(value) }
                     }

@@ -199,6 +199,11 @@ final class CaptureSwitchingSpeechSource: SpeechSessionSource, ModelLoadingState
         subscriptionSignal.yield(())
         return levelsStream
     }
+    func waitForSubscriptions(_ count: Int) async {
+        var iterator = subscriptionStream.makeAsyncIterator()
+        for _ in 0..<count { _ = await iterator.next() }
+    }
+
     func finishStreams() {
         capture.finish()
         levels.finish()
