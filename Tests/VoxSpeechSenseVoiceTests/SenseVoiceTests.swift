@@ -508,7 +508,7 @@ final class SenseVoiceTests: XCTestCase {
         _ = await hookIterator.next()
 
         let stopper = Task { await session.stop() }
-        await Task.yield()
+        await localSession.waitForStopCount(2)
         proceed.continuation.yield(())
         await stopper.value
         _ = try? await consumer.value

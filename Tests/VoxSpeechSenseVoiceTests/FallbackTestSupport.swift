@@ -191,6 +191,8 @@ final class LifecycleSpeechSession: SpeechSession, @unchecked Sendable {
     private let state: Mutex<State>
     private let eventsSignal: AsyncStream<Void>.Continuation
     private let eventsStream: AsyncStream<Void>
+    private let stopSignal: AsyncStream<Int>.Continuation
+    private let stopStream: AsyncStream<Int>
     private let cancellationSignal: AsyncStream<Void>.Continuation
     private let cancellationStream: AsyncStream<Void>
 
@@ -199,6 +201,9 @@ final class LifecycleSpeechSession: SpeechSession, @unchecked Sendable {
         let pair = AsyncStream<Void>.makeStream()
         eventsSignal = pair.continuation
         eventsStream = pair.stream
+        let stop = AsyncStream<Int>.makeStream()
+        stopSignal = stop.continuation
+        stopStream = stop.stream
         let cancellation = AsyncStream<Void>.makeStream()
         cancellationSignal = cancellation.continuation
         cancellationStream = cancellation.stream
@@ -241,6 +246,7 @@ final class LifecycleSpeechSession: SpeechSession, @unchecked Sendable {
             result.0?.yield(.final(.init(text: "stop final", type: .final)))
         }
         result.0?.finish()
+        stopSignal.yield(state.withLock { $0.stopCount })
     }
     func cancel() async {
         let continuation = state.withLock { state in
@@ -255,6 +261,14 @@ final class LifecycleSpeechSession: SpeechSession, @unchecked Sendable {
     func waitForCancellation() async {
         var iterator = cancellationStream.makeAsyncIterator()
         _ = await iterator.next()
+    }
+
+    func waitForStopCount(_ expected: Int) async {
+        guard stopCount < expected else { return }
+        var iterator = stopStream.makeAsyncIterator()
+        while stopCount < expected {
+            guard await iterator.next() != nil else { return }
+        }
     }
 
     var stopCount: Int { state.withLock { $0.stopCount } }
