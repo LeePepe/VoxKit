@@ -4,6 +4,7 @@ import Synchronization
 import XCTest
 @testable import VoxSpeechSenseVoice
 import VoxCore
+import VoxSpeech
 
 final class SenseVoiceTests: XCTestCase {
     func testManifestAndEngineRejectNonFiniteAudio() async throws {
@@ -761,6 +762,127 @@ final class SenseVoiceTests: XCTestCase {
         await appleSession.waitForCancellation()
     }
 
+    func testHybridPrepareModelAndBatchAdapterSanitizeEngineErrors() async throws {
+        let canary = "https://example.invalid/signed?sig=SECRET_TOKEN&transcript=PRIVATE_SPEECH"
+        let failingEngine = LeakyPrepareEngine(message: canary)
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let storage = VoxStorageLocations(temporaryAudio: tmp, modelCache: tmp)
+        let store = SenseVoiceModelStore(
+            manifest: manifest,
+            cacheDirectory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+            downloader: TestDownloader(),
+            fileSystem: TestFileSystem()
+        )
+        let hybrid = HybridLocalSenseVoiceTranscriber(
+            modelStore: store,
+            engine: failingEngine,
+            storageLocations: storage
+        )
+        do {
+            try await hybrid.prepareModel()
+            XCTFail("Expected sanitized error from prepareModel")
+        } catch {
+            XCTAssertEqual(error as? SenseVoiceEngineError, .unavailable)
+            XCTAssertFalse(String(reflecting: error).contains("SECRET_TOKEN"))
+            XCTAssertFalse(String(reflecting: error).contains("PRIVATE_SPEECH"))
+        }
+
+        let adapter = SenseVoiceBatchAdapter(engine: failingEngine)
+        do {
+            _ = try await adapter.transcribe(
+                fileURL: URL(fileURLWithPath: "/tmp/nonexistent.wav"),
+                language: Locale(identifier: "zh-Hans")
+            )
+            XCTFail("Expected sanitized error from SenseVoiceBatchAdapter")
+        } catch {
+            XCTAssertEqual(error as? SenseVoiceEngineError, .unavailable)
+            XCTAssertFalse(String(reflecting: error).contains("SECRET_TOKEN"))
+            XCTAssertFalse(String(reflecting: error).contains("PRIVATE_SPEECH"))
+        }
+    }
+
+    func testReleaseClaimRequiresExactEligibilityMatchInBothDirections() async throws {
+        let localTrue = AppleLifecycleSpeechSource(session: LifecycleSpeechSession())
+        localTrue.freezeHasRecognizedSpeech = true
+        let sourceTrue = SenseVoiceAppleFallbackSource(
+            local: localTrue,
+            apple: AppleLifecycleSpeechSource(session: LifecycleSpeechSession())
+        )
+        try sourceTrue.prepareQuickRecording()
+        let authenticTrue = try sourceTrue.freezeQuickRecordingRelease()
+        XCTAssertTrue(authenticTrue.hasRecognizedSpeech)
+        // Downgraded snapshot must NOT claim or consume authentic true release.
+        try await sourceTrue.completeQuickRecordingRelease(.init(sessionID: authenticTrue.sessionID, hasRecognizedSpeech: false))
+        XCTAssertEqual(localTrue.completeCount, 0)
+        try await sourceTrue.completeQuickRecordingRelease(authenticTrue)
+        XCTAssertEqual(localTrue.completedEligibility, [true])
+
+        let localFalse = AppleLifecycleSpeechSource(session: LifecycleSpeechSession())
+        localFalse.freezeHasRecognizedSpeech = false
+        let sourceFalse = SenseVoiceAppleFallbackSource(
+            local: localFalse,
+            apple: AppleLifecycleSpeechSource(session: LifecycleSpeechSession())
+        )
+        try sourceFalse.prepareQuickRecording()
+        let authenticFalse = try sourceFalse.freezeQuickRecordingRelease()
+        XCTAssertFalse(authenticFalse.hasRecognizedSpeech)
+        // Upgraded snapshot must NOT claim or consume authentic false release.
+        try await sourceFalse.completeQuickRecordingRelease(.init(sessionID: authenticFalse.sessionID, hasRecognizedSpeech: true))
+        XCTAssertEqual(localFalse.completeCount, 0)
+        try await sourceFalse.completeQuickRecordingRelease(authenticFalse)
+        XCTAssertEqual(localFalse.completedEligibility, [false])
+    }
+
+    func testSwitchToAppleCancelsPriorSessionWhenReleaseCompletionThrows() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = AppleLifecycleSpeechSource(session: localSession)
+        local.completeError = NSError(domain: "test", code: 9, userInfo: [NSLocalizedDescriptionKey: "SECRET_HANDOFF"])
+        let appleSession = LifecycleSpeechSession()
+        let apple = AppleLifecycleSpeechSource(session: appleSession)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let events = session.events()
+        let consumer = Task {
+            for try await _ in events {}
+        }
+        await localSession.waitForEvents()
+        localSession.fail()
+
+        do {
+            try await consumer.value
+            XCTFail("Expected sanitized error when release completion throws during handoff")
+        } catch {
+            XCTAssertEqual(error as? SenseVoiceEngineError, .unavailable)
+            XCTAssertFalse(String(reflecting: error).contains("SECRET_HANDOFF"))
+        }
+        XCTAssertEqual(localSession.cancelCount, 1)
+        XCTAssertEqual(apple.startCount, 0)
+    }
+
+    func testFreezeConcurrentWithInitialPrepareRejectsAndPreservesOwnership() async throws {
+        let local = AppleLifecycleSpeechSource(session: LifecycleSpeechSession())
+        let apple = AppleLifecycleSpeechSource(session: LifecycleSpeechSession())
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        let freezeRejectedDuringPrepare = Mutex(false)
+        local.onPrepare = { [weak source] in
+            guard let source else { return }
+            do {
+                _ = try source.freezeQuickRecordingRelease()
+            } catch QuickRecordingReleaseError.noPreparedSession {
+                freezeRejectedDuringPrepare.withLock { $0 = true }
+            } catch {}
+        }
+
+        try source.prepareQuickRecording()
+        XCTAssertTrue(freezeRejectedDuringPrepare.withLock { $0 })
+        let snapshot = try source.freezeQuickRecordingRelease()
+        XCTAssertTrue(snapshot.hasRecognizedSpeech)
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.completeCount, 1)
+    }
+
     private var manifest: SenseVoiceModelManifest {
         SenseVoiceModelManifest(modelURL: URL(string: "https://example.invalid/model")!, tokensURL: URL(string: "https://example.invalid/tokens")!, modelSHA256: TestFileSystem.modelHash, tokensSHA256: TestFileSystem.tokensHash)
     }
@@ -769,6 +891,14 @@ final class SenseVoiceTests: XCTestCase {
 private struct TestRuntime: SherpaOnnxSenseVoiceRuntime {
     func load(modelURL: URL, tokensURL: URL) async throws {}
     func transcribe(pcm16: [Float], sampleRate: Int) async throws -> String { "ok" }
+}
+
+private struct LeakyPrepareEngine: SenseVoiceEngine {
+    let message: String
+    func prepare() async throws {
+        throw NSError(domain: "LeakyPrepareEngine", code: 42, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+    func transcribe(pcm16: [Float], sampleRate: Double) async throws -> String { _ = (pcm16, sampleRate); return "unused" }
 }
 
 private final class CountingRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked Sendable {

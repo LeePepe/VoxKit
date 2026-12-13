@@ -102,6 +102,9 @@ class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, Qu
     private let cancellationStream: AsyncStream<Void>
     let blocksStart: Bool
     let ignoresCancellation: Bool
+    var completeError: Error?
+    var freezeHasRecognizedSpeech = true
+    var onPrepare: (@Sendable () -> Void)?
 
     init(session: LifecycleSpeechSession, blocksStart: Bool = false, ignoresCancellation: Bool = false) {
         self.session = session
@@ -170,19 +173,21 @@ class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, Qu
         else { continuation?.resume(returning: session) }
     }
     func prepareQuickRecording() throws {
+        onPrepare?()
         prepareCount += 1
         preparedID = UUID()
     }
     func freezeQuickRecordingRelease() throws -> QuickRecordingReleaseSnapshot {
         guard let preparedID else { throw QuickRecordingReleaseError.noPreparedSession }
         freezeCount += 1
-        return .init(sessionID: preparedID, hasRecognizedSpeech: true)
+        return .init(sessionID: preparedID, hasRecognizedSpeech: freezeHasRecognizedSpeech)
     }
     func completeQuickRecordingRelease(_ snapshot: QuickRecordingReleaseSnapshot) async throws {
         guard snapshot.sessionID == preparedID else { throw QuickRecordingReleaseError.noPreparedSession }
         preparedID = nil
         completeCount += 1
         completedEligibility.append(snapshot.hasRecognizedSpeech)
+        if let completeError { throw completeError }
     }
     var modelLoadingState: ModelLoadingState { .ready }
     func modelLoadingStates() -> AsyncStream<ModelLoadingState> { AsyncStream { $0.yield(.ready); $0.finish() } }

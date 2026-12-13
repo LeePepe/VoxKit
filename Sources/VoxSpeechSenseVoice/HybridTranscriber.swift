@@ -81,7 +81,7 @@ public final class HybridLocalSenseVoiceTranscriber: SpeechAvailabilityProviding
             throw CancellationError()
         } catch {
             preparationState.withLock { $0 = .idle }
-            throw error
+            throw sanitizedSenseVoiceError(error)
         }
     }
 

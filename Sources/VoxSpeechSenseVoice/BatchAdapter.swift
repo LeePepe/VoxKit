@@ -13,7 +13,7 @@ struct SenseVoiceBatchAdapter: BatchTranscribing, Sendable {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            throw error
+            throw sanitizedSenseVoiceError(error)
         }
     }
 }

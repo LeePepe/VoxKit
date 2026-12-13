@@ -59,7 +59,7 @@ let package = Package(
         .testTarget(name: "VoxCoreTests", dependencies: ["VoxCore"]),
         .testTarget(name: "VoxSpeechTests", dependencies: ["VoxSpeech", "VoxCore"]),
         .testTarget(name: "VoxSpeechWhisperKitTests", dependencies: ["VoxSpeechWhisperKit", "VoxSpeech", "VoxCore"]),
-        .testTarget(name: "VoxSpeechSenseVoiceTests", dependencies: ["VoxSpeechSenseVoice", "VoxCore"]),
+        .testTarget(name: "VoxSpeechSenseVoiceTests", dependencies: ["VoxSpeechSenseVoice", "VoxSpeech", "VoxCore"]),
         .testTarget(name: "VoxWorkflowSenseVoiceTests", dependencies: ["VoxWorkflowSenseVoice", "VoxWorkflow", "VoxSpeech", "VoxCore"]),
         .testTarget(name: "VoxRefineTests", dependencies: ["VoxRefine", "VoxCore"]),
         .testTarget(name: "VoxLLMTests", dependencies: ["VoxLLM", "VoxRefine", "VoxCore"]),

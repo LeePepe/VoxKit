@@ -21,7 +21,7 @@ extension AppleSpeechTranscriber: AppleCallbackReleaseSource {}
 public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoadingStateProviding,
     QuickRecordingReleaseControlling, Sendable {
     private enum Rail { case local, apple }
-    private enum Phase { case preparing, prepared, starting, running, recovering, ended }
+    private enum Phase { case initialPreparing, prepared, starting, running, switchingToApple, recovering, ended }
     private struct Recording: Sendable {
         let token = UUID()
         var rail: Rail
@@ -118,7 +118,9 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     // Never call a provider, resume a waiter, or cancel a task while holding the lifecycle lock.
     private func replace(with next: Recording) throws {
         let previous = try state.withLock { state -> Recording? in
-            guard state.current?.freezing != true, state.current?.phase != .preparing else {
+            guard state.current?.freezing != true,
+                  state.current?.phase != .initialPreparing,
+                  state.current?.phase != .switchingToApple else {
                 throw QuickRecordingReleaseError.noPreparedSession
             }
             let previous = state.current.flatMap { state.retire($0.token) }
@@ -139,12 +141,20 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         guard let source = provider(selected) as? any QuickRecordingReleaseControlling else {
             throw QuickRecordingReleaseError.unsupported
         }
-        let recording = Recording(rail: selected, phase: .preparing, quick: source)
+        let recording = Recording(rail: selected, phase: .initialPreparing, quick: source)
         try replace(with: recording)
         do {
             try source.prepareQuickRecording()
-            state.withLock { state in
-                if state.current?.token == recording.token { state.current?.phase = .prepared }
+            let committed = state.withLock { state -> Bool in
+                guard state.current?.token == recording.token, state.current?.phase == .initialPreparing else { return false }
+                state.current?.phase = .prepared
+                return true
+            }
+            if !committed {
+                if let frozen = try? source.freezeQuickRecordingRelease() {
+                    Task { try? await source.completeQuickRecordingRelease(.init(sessionID: frozen.sessionID, hasRecognizedSpeech: false)) }
+                }
+                throw QuickRecordingReleaseError.noPreparedSession
             }
         } catch {
             dispose(state.withLock { $0.retire(recording.token) })
@@ -154,7 +164,8 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
 
     public func freezeQuickRecordingRelease() throws -> QuickRecordingReleaseSnapshot {
         let current = try state.withLock { state -> Recording in
-            guard let current = state.current, current.quick != nil, !current.freezing else {
+            guard let current = state.current, current.quick != nil, !current.freezing,
+                  current.phase != .initialPreparing else {
                 throw QuickRecordingReleaseError.noPreparedSession
             }
             if current.frozen == nil { state.current?.freezing = true }
@@ -166,7 +177,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         // from local text. Only evidence already captured for this token survives.
         let underlying: QuickRecordingReleaseSnapshot?
         do {
-            underlying = current.phase == .preparing ? nil : try source.freezeQuickRecordingRelease()
+            underlying = current.phase == .switchingToApple ? nil : try source.freezeQuickRecordingRelease()
         } catch {
             state.withLock { state in
                 if state.current?.token == current.token { state.current?.freezing = false }
@@ -187,13 +198,13 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     public func completeQuickRecordingRelease(_ snapshot: QuickRecordingReleaseSnapshot) async throws {
         let claim = state.withLock { state -> (Release, Recording?)? in
             guard let release = state.releases[snapshot.sessionID],
-                  !snapshot.hasRecognizedSpeech || release.snapshot.hasRecognizedSpeech else { return nil }
+                  snapshot.hasRecognizedSpeech == release.snapshot.hasRecognizedSpeech else { return nil }
             state.releases.removeValue(forKey: snapshot.sessionID)
             return (release, state.retire(snapshot.sessionID))
         }
         guard let (release, recording) = claim else { return }
         // An installed stream can still drain its final. A pending recovery cannot install.
-        if recording?.phase == .recovering || recording?.phase == .preparing { recording?.pump?.cancel() }
+        if recording?.phase == .recovering || recording?.phase == .switchingToApple { recording?.pump?.cancel() }
         guard let frozen = release.providerSnapshot else { return }
         do {
             try await release.source.completeQuickRecordingRelease(.init(sessionID: frozen.sessionID,
@@ -270,7 +281,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             guard !Task.isCancelled, let current = state.current, current.token == token,
                   current.rail == .local, !current.freezing, current.frozen == nil else { throw CancellationError() }
             state.current?.session = nil
-            state.current?.phase = .preparing
+            state.current?.phase = .switchingToApple
             return current
         }
         let previous = try? prior.quick?.freezeQuickRecordingRelease()
@@ -279,7 +290,12 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             if state.current?.token == token { state.current?.appleEvidence = sticky }
         }
         if let previous {
-            try await prior.quick?.completeQuickRecordingRelease(.init(sessionID: previous.sessionID, hasRecognizedSpeech: false))
+            do {
+                try await prior.quick?.completeQuickRecordingRelease(.init(sessionID: previous.sessionID, hasRecognizedSpeech: false))
+            } catch {
+                await prior.session?.cancel()
+                throw sanitizedSenseVoiceError(error)
+            }
         }
         await prior.session?.stop()
         try Task.checkCancellation()
