@@ -324,7 +324,7 @@ private final class RailState: Sendable {
     }
 }
 
-private final class ForwardingTaskBox: @unchecked Sendable {
+private final class ForwardingTaskBox: @unchecked Sendable { // Sendable: cancellation-only box owned by one forwarding stream.
     var task: Task<Void, Never>?
 }
 
@@ -431,8 +431,8 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
         let recoveryTask = self.recoveryTask
         self.task = Task {
             defer {
-                rail.clearCurrent(owner: owner)
                 rail.clearRecovery(.apple, owner: owner, generation: generation)
+                rail.clearCurrent(owner: owner)
             }
             var latestPreview: TranscriptionResult?
             do {
