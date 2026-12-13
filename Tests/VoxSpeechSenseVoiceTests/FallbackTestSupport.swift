@@ -275,6 +275,7 @@ final class LifecycleSpeechSession: SpeechSession, @unchecked Sendable {
         var cancelCount = 0
         var finalOnStop = false
         var streaming = false
+        var onStop: (@Sendable () -> Void)?
     }
     private let state: Mutex<State>
     private let eventsSignal: AsyncStream<Void>.Continuation
@@ -319,12 +320,17 @@ final class LifecycleSpeechSession: SpeechSession, @unchecked Sendable {
 
     func pause() async {}
     func resume() async {}
+    func setOnStop(_ handler: (@Sendable () -> Void)?) {
+        state.withLock { $0.onStop = handler }
+    }
+
     func stop() async {
         let result = state.withLock { state in
             state.stopped = true
             state.stopCount += 1
-            return (state.continuation, state.finalOnStop)
+            return (state.continuation, state.finalOnStop, state.onStop)
         }
+        result.2?()
         if result.1 {
             result.0?.yield(.final(.init(text: "stop final", type: .final)))
         }

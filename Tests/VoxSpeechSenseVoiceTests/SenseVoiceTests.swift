@@ -883,6 +883,57 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(local.completeCount, 1)
     }
 
+    func testURLSessionDownloaderSanitizesMoveFailureWithoutLeakingPaths() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sv-secret-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let tempFile = dir.appendingPathComponent("PRIVATE_TEMP_SECRET.tmp")
+        let existingDest = dir.appendingPathComponent("PRIVATE_DEST_SECRET.onnx")
+        try Data("temp".utf8).write(to: tempFile)
+        try Data("existing".utf8).write(to: existingDest)
+
+        let downloader = URLSessionSenseVoiceModelDownloader(session: .shared, transport: StaticFileDownloadTransport(fileURL: tempFile))
+        do {
+            try await downloader.download(from: URL(string: "https://example.invalid/model.onnx")!, to: existingDest) { _, _ in }
+            XCTFail("Expected sanitized downloadFailed error when moveItem fails")
+        } catch {
+            XCTAssertEqual(error as? SenseVoiceModelStoreError, .downloadFailed)
+            XCTAssertFalse(String(reflecting: error).contains("PRIVATE_TEMP_SECRET"))
+            XCTAssertFalse(String(reflecting: error).contains("PRIVATE_DEST_SECRET"))
+        }
+    }
+
+    func testRecoveredAppleTeardownForwardsTerminalCaptureStateWhileLocalIsReady() async throws {
+        let localSession = LifecycleSpeechSession()
+        let appleSession = LifecycleSpeechSession()
+        let local = CaptureSwitchingSpeechSource(state: .ready, session: localSession)
+        let apple = CaptureSwitchingSpeechSource(state: .idle, session: appleSession)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+
+        var captureIterator = source.captureStates().makeAsyncIterator()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let consumer = Task {
+            for try await _ in session.events() {}
+        }
+        await localSession.waitForEvents()
+        localSession.fail()
+        await appleSession.waitForEvents()
+
+        apple.emit(.recording)
+        let recording = await captureIterator.next()
+        XCTAssertEqual(recording, .recording)
+
+        let terminalObserved = Task { await captureIterator.next() }
+        appleSession.setOnStop { apple.emit(.idle) }
+        await session.stop()
+        let terminal = await terminalObserved.value
+        XCTAssertEqual(terminal, .idle)
+
+        local.finishStreams()
+        apple.finishStreams()
+        _ = try? await consumer.value
+    }
+
     private var manifest: SenseVoiceModelManifest {
         SenseVoiceModelManifest(modelURL: URL(string: "https://example.invalid/model")!, tokensURL: URL(string: "https://example.invalid/tokens")!, modelSHA256: TestFileSystem.modelHash, tokensSHA256: TestFileSystem.tokensHash)
     }
@@ -899,6 +950,14 @@ private struct LeakyPrepareEngine: SenseVoiceEngine {
         throw NSError(domain: "LeakyPrepareEngine", code: 42, userInfo: [NSLocalizedDescriptionKey: message])
     }
     func transcribe(pcm16: [Float], sampleRate: Double) async throws -> String { _ = (pcm16, sampleRate); return "unused" }
+}
+
+private struct StaticFileDownloadTransport: SenseVoiceModelDownloadTransport {
+    let fileURL: URL
+    func download(from url: URL, using session: URLSession) async throws -> (URL, URLResponse) {
+        _ = session
+        return (fileURL, URLResponse(url: url, mimeType: nil, expectedContentLength: 4, textEncodingName: nil))
+    }
 }
 
 private final class CountingRuntime: SherpaOnnxSenseVoiceRuntime, @unchecked Sendable {

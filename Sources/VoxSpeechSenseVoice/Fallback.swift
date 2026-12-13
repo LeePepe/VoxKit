@@ -42,6 +42,8 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     private struct State: Sendable {
         var current: Recording?
         var releases: [UUID: Release] = [:]
+        var applePreparationOwner: UUID?
+        var lastRail: Rail?
 
         mutating func retire(_ token: UUID) -> Recording? {
             guard current?.token == token else { return nil }
@@ -77,6 +79,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
 
     private var preferredRail: Rail { localLoading.modelLoadingState == .ready ? .local : .apple }
     private var activeRail: Rail { state.withLock { $0.current?.rail } ?? preferredRail }
+    private var streamRail: Rail { state.withLock { $0.current?.rail ?? $0.lastRail } ?? preferredRail }
     private func provider(_ rail: Rail) -> any SpeechSessionSource { rail == .local ? local : apple }
     private var activeSource: any SpeechSessionSource { provider(activeRail) }
     public var providerKind: ASRProviderType { activeSource.providerKind }
@@ -104,7 +107,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                     group.addTask { [weak self] in
                         for await value in stream {
                             guard !Task.isCancelled, let self else { return }
-                            if self.activeRail == rail { pair.continuation.yield(value) }
+                            if self.streamRail == rail { pair.continuation.yield(value) }
                         }
                     }
                 }
@@ -120,11 +123,13 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         let previous = try state.withLock { state -> Recording? in
             guard state.current?.freezing != true,
                   state.current?.phase != .initialPreparing,
-                  state.current?.phase != .switchingToApple else {
+                  state.current?.phase != .switchingToApple,
+                  state.applePreparationOwner == nil else {
                 throw QuickRecordingReleaseError.noPreparedSession
             }
             let previous = state.current.flatMap { state.retire($0.token) }
             state.current = next
+            state.lastRail = next.rail
             return previous
         }
         dispose(previous)
@@ -200,7 +205,9 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             guard let release = state.releases[snapshot.sessionID],
                   snapshot.hasRecognizedSpeech == release.snapshot.hasRecognizedSpeech else { return nil }
             state.releases.removeValue(forKey: snapshot.sessionID)
-            return (release, state.retire(snapshot.sessionID))
+            let retired = state.retire(snapshot.sessionID)
+            if let retired { state.lastRail = retired.rail }
+            return (release, retired)
         }
         guard let (release, recording) = claim else { return }
         // An installed stream can still drain its final. A pending recovery cannot install.
@@ -300,25 +307,47 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         await prior.session?.stop()
         try Task.checkCancellation()
         let quick = apple as? any QuickRecordingReleaseControlling
-        guard state.withLock({ $0.current?.token == token && $0.current?.frozen == nil && $0.current?.freezing == false }) else {
-            throw CancellationError()
-        }
         if prior.quick != nil {
             guard let quick else { throw QuickRecordingReleaseError.unsupported }
-            try quick.prepareQuickRecording()
-        }
-        let accepted = state.withLock { state in
-            guard state.current?.token == token, state.current?.frozen == nil, state.current?.freezing == false else { return false }
-            state.current?.rail = .apple
-            state.current?.quick = prior.quick == nil ? nil : quick
-            state.current?.phase = recovery ? .recovering : .starting
-            return true
-        }
-        if !accepted {
-            if prior.quick != nil, let frozen = try? quick?.freezeQuickRecordingRelease() {
-                try? await quick?.completeQuickRecordingRelease(.init(sessionID: frozen.sessionID, hasRecognizedSpeech: false))
+            let reserved = state.withLock { state -> Bool in
+                guard state.current?.token == token, state.current?.frozen == nil,
+                      state.current?.freezing == false, state.applePreparationOwner == nil else { return false }
+                state.applePreparationOwner = token
+                return true
             }
-            throw CancellationError()
+            guard reserved else { throw CancellationError() }
+            do {
+                try quick.prepareQuickRecording()
+            } catch {
+                state.withLock { if $0.applePreparationOwner == token { $0.applePreparationOwner = nil } }
+                throw sanitizedSenseVoiceError(error)
+            }
+            let accepted = state.withLock { state -> Bool in
+                guard state.current?.token == token, state.current?.frozen == nil, state.current?.freezing == false else { return false }
+                state.current?.rail = .apple
+                state.current?.quick = quick
+                state.current?.phase = recovery ? .recovering : .starting
+                state.lastRail = .apple
+                state.applePreparationOwner = nil
+                return true
+            }
+            if !accepted {
+                if let frozen = try? quick.freezeQuickRecordingRelease() {
+                    try? await quick.completeQuickRecordingRelease(.init(sessionID: frozen.sessionID, hasRecognizedSpeech: false))
+                }
+                state.withLock { if $0.applePreparationOwner == token { $0.applePreparationOwner = nil } }
+                throw CancellationError()
+            }
+        } else {
+            let accepted = state.withLock { state -> Bool in
+                guard state.current?.token == token, state.current?.frozen == nil, state.current?.freezing == false else { return false }
+                state.current?.rail = .apple
+                state.current?.quick = nil
+                state.current?.phase = recovery ? .recovering : .starting
+                state.lastRail = .apple
+                return true
+            }
+            guard accepted else { throw CancellationError() }
         }
     }
 
@@ -384,7 +413,11 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     }
     fileprivate func abandon(_ token: UUID) { dispose(state.withLock { $0.retire(token) }) }
     fileprivate func teardown(_ token: UUID, cancel: Bool) async {
-        guard let recording = state.withLock({ $0.retire(token) }) else { return }
+        guard let recording = state.withLock({ state -> Recording? in
+            guard let retired = state.retire(token) else { return nil }
+            state.lastRail = retired.rail
+            return retired
+        }) else { return }
         didBeginTeardown?()
         if cancel || recording.session == nil { recording.pump?.cancel() }
         if cancel { await recording.session?.cancel() } else { await recording.session?.stop() }

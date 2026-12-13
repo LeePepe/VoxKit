@@ -197,7 +197,12 @@ public struct URLSessionSenseVoiceModelDownloader: SenseVoiceModelDownloading, S
         }
         let total = response.expectedContentLength
         progress(total > 0 ? total : 1, total)
-        try FileManager.default.moveItem(at: temporary, to: destination)
+        do {
+            try FileManager.default.moveItem(at: temporary, to: destination)
+        } catch {
+            try? FileManager.default.removeItem(at: temporary)
+            throw SenseVoiceModelStoreError.downloadFailed
+        }
     }
 }
 
