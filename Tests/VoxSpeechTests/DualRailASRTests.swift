@@ -38,6 +38,7 @@ final class DualRailASRTests: XCTestCase {
         let fallbackCalls = AttemptRegistry()
         let pipeline = maker.makePipeline(config: config, onPartial: { _ in }, onFallback: { fallbackCalls.fallbacked() })
         await pipeline.start(language: Locale(identifier: "en"))
+        await attempts.waitUntilStarted(count: 2)
         pipeline.append(audio(frames: 4800))
         let result = try await pipeline.finish()
         XCTAssertEqual(result, "backup")
@@ -268,6 +269,11 @@ private final class AttemptRegistry: @unchecked Sendable {
     private var cancels: [ASRProviderID: Int] = [:]
     private var sequences: [ASRProviderID: [UInt64: Int]] = [:]
     private(set) var fallbackCount = 0
+    func waitUntilStarted(count: Int) async {
+        for _ in 0..<10_000 where totalStarts() < count { await Task.yield() }
+        XCTAssertEqual(totalStarts(), count)
+    }
+    private func totalStarts() -> Int { lock.lock(); defer { lock.unlock() }; return starts.values.reduce(0, +) }
     func sent(_ provider: ASRProviderID) { lock.lock(); sends[provider, default: 0] += 1; lock.unlock() }
     func started(_ provider: ASRProviderID) { lock.lock(); starts[provider, default: 0] += 1; lock.unlock() }
     func cancelled(_ provider: ASRProviderID) { lock.lock(); cancels[provider, default: 0] += 1; lock.unlock() }

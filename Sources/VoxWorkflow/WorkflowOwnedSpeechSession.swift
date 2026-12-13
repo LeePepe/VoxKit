@@ -7,7 +7,6 @@ package final class WorkflowOwnedSpeechSession: SpeechSession, Sendable {
     package init(_ base: any SpeechSession) {
         self.base = base
         applyWorkflowPolicyOnce()
-        base.updateFinalizationPolicy(.workflowBatchOwned)
     }
     package var finalizationPolicy: SpeechFinalizationPolicy { .workflowBatchOwned }
     package func updateFinalizationPolicy(_ policy: SpeechFinalizationPolicy) {

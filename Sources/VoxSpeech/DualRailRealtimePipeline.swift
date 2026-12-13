@@ -11,10 +11,12 @@ private actor StartupCoordinator {
     private var additionalWaiter: CheckedContinuation<(ASRProviderID, any RealtimeASRAttempt), Error>?
     private var retired: Set<ASRProviderID> = []
     private var failureWaiter: CheckedContinuation<Void, Never>?
+    private var cancelled = false
 
     init(expected: Int) { self.expected = expected }
 
     func report(provider: ASRProviderID, attempt: any RealtimeASRAttempt, succeeded: Bool) {
+        guard !cancelled, completed < expected else { return }
         completed += 1
         if succeeded {
             guard !retired.contains(provider) else { return }
@@ -26,11 +28,12 @@ private actor StartupCoordinator {
                 self.additionalWaiter = nil
                 additionalWaiter.resume(returning: (provider, attempt))
             }
-        } else if completed == expected, successes.isEmpty, let firstWaiter {
-            self.firstWaiter = nil
-            firstWaiter.resume(throwing: RealtimeTranscriptionError.connectionFailed)
         }
         if completed == expected {
+            if successes.isEmpty, let firstWaiter {
+                self.firstWaiter = nil
+                firstWaiter.resume(throwing: RealtimeTranscriptionError.connectionFailed)
+            }
             if let additionalWaiter {
                 self.additionalWaiter = nil
                 additionalWaiter.resume(throwing: RealtimeTranscriptionError.connectionFailed)
@@ -39,9 +42,33 @@ private actor StartupCoordinator {
         }
     }
 
+    func cancel() {
+        guard !cancelled else { return }
+        cancelled = true
+        firstWaiter?.resume(throwing: RealtimeTranscriptionError.cancelled); firstWaiter = nil
+        additionalWaiter?.resume(throwing: RealtimeTranscriptionError.cancelled); additionalWaiter = nil
+        failureWaiter?.resume(); failureWaiter = nil
+    }
+
     func waitForFirst() async throws -> (ASRProviderID, any RealtimeASRAttempt) {
         if let first = successes.first { return first }
-        return try await withCheckedThrowingContinuation { firstWaiter = $0 }
+        if cancelled { throw RealtimeTranscriptionError.cancelled }
+        if completed == expected { throw RealtimeTranscriptionError.connectionFailed }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if let first = successes.first {
+                    continuation.resume(returning: first)
+                } else if cancelled {
+                    continuation.resume(throwing: RealtimeTranscriptionError.cancelled)
+                } else if completed == expected {
+                    continuation.resume(throwing: RealtimeTranscriptionError.connectionFailed)
+                } else {
+                    firstWaiter = continuation
+                }
+            }
+        } onCancel: {
+            Task { await self.cancel() }
+        }
     }
 
     func successful(excluding provider: ASRProviderID) -> [(ASRProviderID, any RealtimeASRAttempt)] {
@@ -134,12 +161,20 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                 let rotation = RotatingRealtimeSession(replay: replay, clock: clock)
                 let fallback = OnceAction(onFallback)
                 var attempts: [any RealtimeASRAttempt] = []
+                var startupTasks: [Task<Void, Never>] = []
+                var startupCoordinator: StartupCoordinator?
+                func cancelStartup() async {
+                    await startupCoordinator?.cancel()
+                    startupTasks.forEach { $0.cancel() }
+                    for task in startupTasks { _ = await task.result }
+                    for attempt in attempts { await attempt.cancel() }
+                }
                 func teardown() async {
                     await rotation.cancel()
                     for attempt in attempts { await attempt.cancel() }
                 }
                 do {
-                    await rotation.begin(language: language.identifier)
+                    await rotation.begin(language: language.identifier, stallDetectionEnabled: false)
                     let ordered = await health.ordered([.openAIRealtime, .azureRealtime])
                     let injectedFactory = attemptFactory
                     let injectedTransportFactory = transportFactory
@@ -158,11 +193,13 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         let transport = injectedTransportFactory?(provider, providerConfig) ?? DefaultRealtimeTranscriptionTransport()
                         return SessionAttempt(session: DefaultRealtimeTranscriptionSession(
                             config: providerConfig, transport: transport, adapter: adapter, onPartial: onPartial,
-                            onAcknowledgement: { sequence in
+                            onAcknowledgement: { [rotation] sequence in
                                 guard sequence < UInt64.max else { return }
-                                await rotation.acknowledge(upTo: sequence)
+                                await rotation.acknowledge(upTo: sequence, consumer: provider.rawValue)
                             },
-                            onProgress: { await rotation.markRecognitionProgress() }))
+                            onProgress: { [rotation] in
+                                await rotation.markRecognitionProgress(consumer: provider.rawValue)
+                            }))
                     }
                     // Production opens both rails only when the configuration supplies a distinct backup endpoint.
                     let hasDistinctBackup = config.backupEndpoint != nil && config.backupApiKey != nil && config.backupDeployment != nil
@@ -170,12 +207,14 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                     let candidates = startupProviders.map(make)
                     attempts.append(contentsOf: candidates)
                     let coordinator = StartupCoordinator(expected: candidates.count)
-                    var startupTasks: [Task<Void, Never>] = []
+                    startupCoordinator = coordinator
                     for (provider, candidate) in zip(startupProviders, candidates) {
                         startupTasks.append(Task {
                             do {
                                 try await candidate.start(language: language.identifier)
                                 await coordinator.report(provider: provider, attempt: candidate, succeeded: true)
+                            } catch is CancellationError {
+                                await coordinator.report(provider: provider, attempt: candidate, succeeded: false)
                             } catch {
                                 await health.recordFailure(for: provider)
                                 await coordinator.report(provider: provider, attempt: candidate, succeeded: false)
@@ -185,11 +224,11 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                     let primary = try await coordinator.waitForFirst()
                     let activeID = primary.0
                     let active = primary.1
-                    try await rotation.attach(language: language.identifier, attempt: active, alreadyStarted: true)
+                    try await rotation.attach(language: language.identifier, attempt: active, alreadyStarted: true, consumer: activeID.rawValue)
                     var backup: (any RealtimeASRAttempt)?
                     var backupID: ASRProviderID?
                     var retiredBackupID: ASRProviderID?
-                    let watchdog = Task { [rotation, continuation, fallback] in
+                    var watchdog = Task { [rotation, continuation, fallback] in
                         await rotation.runWatchdog(language: language.identifier, factory: { make(activeID) }) {
                             fallback.call()
                             continuation.finish(throwing: RealtimeTranscriptionError.connectionFailed)
@@ -199,12 +238,16 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         watchdog.cancel()
                         _ = await watchdog.result
                     }
+                    func transferWatchdog() async {
+                        watchdog.cancel()
+                        _ = await watchdog.result
+                    }
                     var activeFailed = false
                     var backupSequences = Set<UInt64>()
                     var backupHealthy = false
                     func installBackup(_ secondary: (ASRProviderID, any RealtimeASRAttempt)) async throws {
                         guard !replay.hasUnrecoverableGap else { throw RealtimeTranscriptionError.replayGap }
-                        for replayChunk in await rotation.replayChunks(from: replay.confirmedCursor) {
+                        for replayChunk in replay.replay(from: replay.confirmedCursor, consumer: secondary.0.rawValue) {
                             guard backupSequences.insert(replayChunk.sequence).inserted else { continue }
                             do { try await secondary.1.send(replayChunk.pcm, sequence: replayChunk.sequence) }
                             catch {
@@ -260,7 +303,10 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                                     fallback.call()
                                     if backup == nil {
                                         let secondary = try await coordinator.waitForAdditional(excluding: activeID)
-                                        do { try await installBackup(secondary) }
+                                        do {
+                                            try await installBackup(secondary)
+                                            await transferWatchdog()
+                                        }
                                         catch {
                                             await retireBackup(secondary.0, secondary.1)
                                             throw error
@@ -306,11 +352,13 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         await stopWatchdog()
                         await coordinator.waitForCompletion()
                         await refreshBackup()
+                        var backupFinalized = false
                         let result: String
                         if activeFailed {
                             guard let backup else { throw RealtimeTranscriptionError.connectionFailed }
                             do {
                                 result = try await backup.finish()
+                                backupFinalized = true
                                 await health.recordSuccess(for: backupID ?? .azureRealtime)
                             } catch {
                                 if let backupID { await health.recordFailure(for: backupID) }
@@ -326,13 +374,14 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                                 guard let backup else { throw error }
                                 do {
                                     result = try await backup.finish()
+                                    backupFinalized = true
                                     await health.recordSuccess(for: backupID ?? .azureRealtime)
                                 } catch {
                                     if let backupID { await health.recordFailure(for: backupID) }
                                     throw error
                                 }
                             }
-                            if let backup, !activeFailed {
+                            if let backup, !activeFailed, !backupFinalized {
                                 do { _ = try await backup.finish() }
                                 catch { if let backupID { await health.recordFailure(for: backupID) } }
                             }
@@ -345,6 +394,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                         throw error
                     }
                 } catch {
+                    await cancelStartup()
                     await teardown()
                     if !(error is CancellationError) { fallback.call() }
                     throw error

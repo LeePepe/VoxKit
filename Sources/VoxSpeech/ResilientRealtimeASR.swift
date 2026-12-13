@@ -10,7 +10,13 @@ public struct ReplayAudioChunk: Sendable, Equatable {
 
 /// Bounded PCM replay for reconnects. Confirmed audio is retained until explicitly acknowledged.
 public final class RingAudioReplayBuffer: @unchecked Sendable { // Sendable: all mutable replay state is protected by lock.
-    private struct State { var chunks: [ReplayAudioChunk] = []; var next: UInt64 = 0; var confirmed: UInt64 = 0; var hasGap = false }
+    private struct State {
+        var chunks: [ReplayAudioChunk] = []
+        var next: UInt64 = 0
+        var confirmed: UInt64 = 0
+        var confirmedByConsumer: [String: UInt64] = [:]
+        var hasGap = false
+    }
     private let lock = NSLock()
     private var state = State()
     private let maximumBytes: Int
@@ -33,9 +39,16 @@ public final class RingAudioReplayBuffer: @unchecked Sendable { // Sendable: all
 
     @discardableResult
     public func confirm(upTo sequence: UInt64) -> Bool {
+        confirm(upTo: sequence, consumer: "default")
+    }
+
+    @discardableResult
+    public func confirm(upTo sequence: UInt64, consumer: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard sequence < state.next, sequence < UInt64.max else { return false }
-        state.confirmed = max(state.confirmed, sequence + 1)
+        let cursor = max(state.confirmedByConsumer[consumer, default: 0], sequence + 1)
+        state.confirmedByConsumer[consumer] = cursor
+        state.confirmed = state.confirmedByConsumer.values.min() ?? cursor
         trim()
         return true
     }
@@ -43,9 +56,14 @@ public final class RingAudioReplayBuffer: @unchecked Sendable { // Sendable: all
     /// Marks every currently buffered chunk as committed by the active provider.
     /// Callers use this only after a provider has returned a committed final result.
     public func confirmThroughLatest() {
+        confirmThroughLatest(consumer: "default")
+    }
+
+    public func confirmThroughLatest(consumer: String) {
         lock.lock(); defer { lock.unlock() }
         guard state.next > 0 else { return }
-        state.confirmed = max(state.confirmed, state.next)
+        state.confirmedByConsumer[consumer] = max(state.confirmedByConsumer[consumer, default: 0], state.next)
+        state.confirmed = state.confirmedByConsumer.values.min() ?? state.next
         trim()
     }
 
@@ -60,8 +78,12 @@ public final class RingAudioReplayBuffer: @unchecked Sendable { // Sendable: all
     }
 
     public func replay(from sequence: UInt64? = nil) -> [ReplayAudioChunk] {
+        replay(from: sequence, consumer: "default")
+    }
+
+    public func replay(from sequence: UInt64? = nil, consumer: String) -> [ReplayAudioChunk] {
         lock.lock(); defer { lock.unlock() }
-        let start = sequence ?? state.confirmed
+        let start = sequence ?? state.confirmedByConsumer[consumer, default: 0]
         guard !state.hasGap else { return [] }
         if start < state.next, state.chunks.first?.sequence != nil, state.chunks.first!.sequence > start {
             return []
@@ -144,9 +166,19 @@ public actor RotatingRealtimeSession {
     private let replay: RingAudioReplayBuffer
     private var startedAt: Date?
     private var lastRecognitionAt: Date?
+    private var lastRecognitionAtByConsumer: [String: Date] = [:]
     private var reconnects = 0
     private var active: (any RealtimeASRAttempt)?
+    private var activeConsumer = "default"
     private var language = ""
+    private var stallDetectionEnabled = true
+    private struct PendingSend {
+        let pcm: Data
+        let sequence: UInt64
+        let continuation: CheckedContinuation<Void, Error>
+    }
+    private var reconnecting = false
+    private var pendingSends: [PendingSend] = []
     private var cancelled = false
 
     public init(replay: RingAudioReplayBuffer = RingAudioReplayBuffer(seconds: 165), clock: RealtimeClock = .init(),
@@ -156,7 +188,7 @@ public actor RotatingRealtimeSession {
         self.stallTimeout = stallTimeout; self.maximumReconnects = maximumReconnects
     }
 
-    public func begin(language: String = "") { let now = clock.now(); startedAt = now; lastRecognitionAt = now; reconnects = 0; cancelled = false; self.language = language }
+    public func begin(language: String = "", stallDetectionEnabled: Bool = true) { let now = clock.now(); startedAt = now; lastRecognitionAt = now; lastRecognitionAtByConsumer.removeAll(); self.stallDetectionEnabled = stallDetectionEnabled; reconnects = 0; reconnecting = false; cancelled = false; self.language = language }
     @discardableResult
     public func append(_ pcm: Data) -> UInt64 {
         replay.append(pcm)
@@ -168,11 +200,32 @@ public actor RotatingRealtimeSession {
     }
 
     public func send(_ pcm: Data, sequence: UInt64) async throws {
+        try await send(pcm, sequence: sequence, consumer: "default")
+    }
+
+    public func send(_ pcm: Data, sequence: UInt64, consumer: String) async throws {
+        guard !cancelled else { throw RealtimeTranscriptionError.cancelled }
+        if reconnecting {
+            try await withCheckedThrowingContinuation { continuation in
+                pendingSends.append(PendingSend(pcm: pcm, sequence: sequence, continuation: continuation))
+            }
+            return
+        }
         guard !cancelled else { throw RealtimeTranscriptionError.cancelled }
         try await active?.send(pcm, sequence: sequence)
     }
 
-    public func markRecognitionProgress() { lastRecognitionAt = clock.now() }
+    public func markRecognitionProgress() {
+        let now = clock.now()
+        lastRecognitionAt = now
+        lastRecognitionAtByConsumer[activeConsumer] = now
+    }
+
+    public func markRecognitionProgress(consumer: String) {
+        let now = clock.now()
+        lastRecognitionAtByConsumer[consumer] = now
+        if consumer == activeConsumer { lastRecognitionAt = now }
+    }
 
     package func sendWithMaintenance(_ pcm: Data, language: String, factory: @Sendable () -> any RealtimeASRAttempt) async throws {
         if shouldHardRotate() || isStalled() {
@@ -184,7 +237,11 @@ public actor RotatingRealtimeSession {
     public func replayChunks(from sequence: UInt64? = nil) -> [ReplayAudioChunk] { replay.replay(from: sequence) }
     public func shouldSoftRotate() -> Bool { elapsed(since: startedAt) >= softRotation }
     public func shouldHardRotate() -> Bool { elapsed(since: startedAt) >= hardRotation }
-    public func isStalled() -> Bool { elapsed(since: lastRecognitionAt) >= stallTimeout }
+    public func isStalled() -> Bool {
+        guard stallDetectionEnabled else { return false }
+        let progress = lastRecognitionAtByConsumer[activeConsumer] ?? lastRecognitionAt
+        return elapsed(since: progress) >= stallTimeout
+    }
     public func canReconnect() -> Bool { reconnects < maximumReconnects }
     public func markReconnect() { reconnects += 1 }
     public func resetReconnects() { reconnects = 0 }
@@ -199,11 +256,15 @@ public actor RotatingRealtimeSession {
     package func reconnect(language: String, factory: @Sendable () -> any RealtimeASRAttempt) async throws {
         guard !cancelled, canReconnect(), !replay.hasUnrecoverableGap else { throw RealtimeTranscriptionError.connectionFailed }
         markReconnect()
-        await active?.cancel()
+        let previous = active
+        let previousConsumer = activeConsumer
+        reconnecting = true
+        let bufferedAtHandoff = replay.replay(from: replay.confirmedCursor, consumer: previousConsumer)
+        await previous?.cancel()
         let replacement = factory()
         do {
             try await replacement.start(language: language)
-            for chunk in replay.replay(from: replay.confirmedCursor) {
+            for chunk in bufferedAtHandoff {
                 try await replacement.send(chunk.pcm, sequence: chunk.sequence)
             }
             guard !cancelled else {
@@ -211,10 +272,26 @@ public actor RotatingRealtimeSession {
                 throw RealtimeTranscriptionError.cancelled
             }
             active = replacement
+            activeConsumer = previousConsumer
+            reconnecting = false
+            let pending = pendingSends
+            pendingSends.removeAll()
+            for item in pending {
+                do {
+                    try await replacement.send(item.pcm, sequence: item.sequence)
+                    item.continuation.resume()
+                } catch {
+                    item.continuation.resume(throwing: error)
+                }
+            }
             let now = clock.now()
             startedAt = now
             lastRecognitionAt = now
         } catch {
+            reconnecting = false
+            let pending = pendingSends
+            pendingSends.removeAll()
+            pending.forEach { $0.continuation.resume(throwing: error) }
             await replacement.cancel()
             throw error
         }
@@ -240,27 +317,41 @@ public actor RotatingRealtimeSession {
     }
 
     public func attach(language: String, attempt: any RealtimeASRAttempt, alreadyStarted: Bool) async throws {
+        try await attach(language: language, attempt: attempt, alreadyStarted: alreadyStarted, consumer: "default")
+    }
+
+    public func attach(language: String, attempt: any RealtimeASRAttempt, alreadyStarted: Bool, consumer: String) async throws {
         guard !cancelled else { throw RealtimeTranscriptionError.cancelled }
         if !alreadyStarted { try await attempt.start(language: language) }
         guard !cancelled else { await attempt.cancel(); throw RealtimeTranscriptionError.cancelled }
         active = attempt
+        activeConsumer = consumer
         lastRecognitionAt = clock.now()
     }
 
     @discardableResult
     public func acknowledge(upTo sequence: UInt64) -> Bool {
-        replay.confirm(upTo: sequence)
+        acknowledge(upTo: sequence, consumer: activeConsumer)
+    }
+
+    @discardableResult
+    public func acknowledge(upTo sequence: UInt64, consumer: String) -> Bool {
+        replay.confirm(upTo: sequence, consumer: consumer)
     }
 
     public func finish() async throws -> String {
         guard !replay.hasUnrecoverableGap, let active else { throw RealtimeTranscriptionError.replayGap }
         let result = try await active.finish()
-        replay.confirmThroughLatest()
+        replay.confirmThroughLatest(consumer: activeConsumer)
         return result
     }
 
     public func cancel() async {
         cancelled = true
+        reconnecting = false
+        let pending = pendingSends
+        pendingSends.removeAll()
+        pending.forEach { $0.continuation.resume(throwing: RealtimeTranscriptionError.cancelled) }
         await active?.cancel(); active = nil
     }
 

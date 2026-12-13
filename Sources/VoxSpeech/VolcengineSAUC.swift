@@ -2,7 +2,6 @@ import Foundation
 import Compression
 
 func gzip(_ data: Data) -> Data {
-    guard !data.isEmpty else { return data }
     let source = [UInt8](data)
     let destinationCapacity = max(64, source.count + source.count / 4 + 128)
     var destination = [UInt8](repeating: 0, count: destinationCapacity)
@@ -13,13 +12,12 @@ func gzip(_ data: Data) -> Data {
                                       nil, COMPRESSION_ZLIB)
         }
     }
-    guard size > 6 else { return data }
-    let deflate = destination.dropFirst(2).dropLast(4)
+    guard size > 0 else { return Data() }
     var result = Data([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03])
-    result.append(contentsOf: deflate)
-    var checksum = crc32(source)
+    result.append(contentsOf: destination.prefix(size))
+    var checksum = crc32(source).littleEndian
     result.append(contentsOf: withUnsafeBytes(of: &checksum) { Array($0) })
-    var length = UInt32(truncatingIfNeeded: source.count)
+    var length = UInt32(truncatingIfNeeded: source.count).littleEndian
     result.append(contentsOf: withUnsafeBytes(of: &length) { Array($0) })
     return result
 }
