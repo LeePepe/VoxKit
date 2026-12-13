@@ -239,6 +239,7 @@ final class DualRailASRTests: XCTestCase {
             backupEndpoint: URL(string: "https://backup.invalid")!, backupApiKey: Credential(rawValue: "key"), backupDeployment: "backup")
         let pipeline = maker.makePipeline(config: config, onPartial: { _ in }, onFallback: { attempts.fallbacked() })
         await pipeline.start(language: Locale(identifier: "en"))
+        await attempts.waitUntilStarted(count: 2)
         pipeline.append(audio(frames: 4800))
         pipeline.append(audio(frames: 4800))
         _ = try await pipeline.finish()
@@ -275,14 +276,29 @@ private final class AttemptRegistry: @unchecked Sendable {
     private var sequences: [ASRProviderID: [UInt64: Int]] = [:]
     private var sequenceOrder: [ASRProviderID: [UInt64]] = [:]
     private var finishes: [ASRProviderID: Int] = [:]
+    private var startedWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
     private(set) var fallbackCount = 0
     func waitUntilStarted(count: Int) async {
-        for _ in 0..<10_000 where totalStarts() < count { await Task.yield() }
-        XCTAssertEqual(totalStarts(), count)
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            let ready = totalStartsLocked() >= count
+            if !ready { startedWaiters.append((count: count, continuation: continuation)) }
+            lock.unlock()
+            if ready { continuation.resume() }
+        }
     }
-    private func totalStarts() -> Int { lock.lock(); defer { lock.unlock() }; return starts.values.reduce(0, +) }
+    private func totalStarts() -> Int { lock.lock(); defer { lock.unlock() }; return totalStartsLocked() }
+    private func totalStartsLocked() -> Int { starts.values.reduce(0, +) }
     func sent(_ provider: ASRProviderID) { lock.lock(); sends[provider, default: 0] += 1; lock.unlock() }
-    func started(_ provider: ASRProviderID) { lock.lock(); starts[provider, default: 0] += 1; lock.unlock() }
+    func started(_ provider: ASRProviderID) {
+        lock.lock()
+        starts[provider, default: 0] += 1
+        let total = totalStartsLocked()
+        let waiters = startedWaiters.filter { $0.count <= total }
+        startedWaiters.removeAll { $0.count <= total }
+        lock.unlock()
+        waiters.forEach { $0.continuation.resume() }
+    }
     func cancelled(_ provider: ASRProviderID) { lock.lock(); cancels[provider, default: 0] += 1; lock.unlock() }
     func sequenced(_ provider: ASRProviderID, _ sequence: UInt64) { lock.lock(); sequences[provider, default: [:]][sequence, default: 0] += 1; sequenceOrder[provider, default: []].append(sequence); lock.unlock() }
     func finished(_ provider: ASRProviderID) { lock.lock(); finishes[provider, default: 0] += 1; lock.unlock() }
