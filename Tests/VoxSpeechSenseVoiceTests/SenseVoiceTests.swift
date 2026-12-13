@@ -190,6 +190,21 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: paths.1.tokensURL), secondTokens)
     }
 
+    func testPrepareQuickRecordingUsesOneReadinessTransitionForRailAndSource() throws {
+        let local = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let readiness = TransitioningModelLoadingState([.ready, .idle])
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple, localLoading: readiness)
+
+        try source.prepareQuickRecording()
+        _ = try source.freezeQuickRecordingRelease()
+
+        XCTAssertEqual(local.prepareCount, 1)
+        XCTAssertEqual(apple.prepareCount, 0)
+        XCTAssertEqual(local.freezeCount, 1)
+        XCTAssertEqual(apple.freezeCount, 0)
+    }
+
     func testCompletingQuickReleaseClearsPreparedRailBeforeNextSession() async throws {
         let local = FakeSpeechSource(state: .ready, failureAfterPartial: false)
         let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false)
@@ -423,6 +438,82 @@ final class SenseVoiceTests: XCTestCase {
         let values = (try? await consumer.value) ?? []
         XCTAssertTrue(values.contains { if case .final(let result) = $0 { return result.text == "stop final" }; return false })
         XCTAssertEqual(localSession.stopCount, 1)
+    }
+
+    func testFailedRecoveryClearsOwnershipForReadyLocalNewSession() async throws {
+        let local = FakeSpeechSource(state: .ready, failureAfterPartial: true, emitPreviewBeforeFailure: false)
+        let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false,
+                                     startError: NSError(domain: "recovery", code: 1))
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        do {
+            for try await _ in session.events() {}
+        } catch {
+            XCTAssertEqual((error as NSError).domain, "recovery")
+        }
+        local.failureAfterPartial = false
+        apple.startError = nil
+
+        let later = try await source.startSession(language: Locale(identifier: "en-US"))
+        for try await _ in later.events() {}
+
+        XCTAssertEqual(local.startCount, 2)
+        XCTAssertEqual(apple.startCount, 1)
+    }
+
+    func testCancelledRecoveryClearsOwnershipForReadyLocalNewSession() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = LifecycleSpeechSource(session: localSession)
+        let appleSession = LifecycleSpeechSession()
+        let apple = LifecycleSpeechSource(session: appleSession, blocksStart: true)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let consumer = Task { for try await _ in session.events() {} }
+        await localSession.waitForEvents()
+        localSession.fail()
+        await apple.waitForStart()
+        await session.cancel()
+        _ = try? await consumer.value
+
+        let later = try await source.startSession(language: Locale(identifier: "en-US"))
+        for try await _ in later.events() {}
+
+        XCTAssertEqual(local.startCount, 2)
+        XCTAssertEqual(apple.startCount, 1)
+    }
+
+    func testTeardownRejectsRecoveredSessionWithExactlyOneCancellation() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = LifecycleSpeechSource(session: localSession)
+        let appleSession = LifecycleSpeechSession()
+        let apple = LifecycleSpeechSource(session: appleSession, blocksStart: true, ignoresCancellation: true)
+        let hook = AsyncStream<Void>.makeStream()
+        let proceed = AsyncStream<Void>.makeStream()
+        let source = SenseVoiceAppleFallbackSource(
+            local: local,
+            apple: apple,
+            beforeRecoveryInstall: {
+                hook.continuation.yield(())
+                var iterator = proceed.stream.makeAsyncIterator()
+                _ = await iterator.next()
+            }
+        )
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let consumer = Task { for try await _ in session.events() {} }
+        await localSession.waitForEvents()
+        localSession.fail()
+        await apple.waitForStart()
+        apple.releaseBlockedStart()
+        var hookIterator = hook.stream.makeAsyncIterator()
+        _ = await hookIterator.next()
+
+        let stopper = Task { await session.stop() }
+        await Task.yield()
+        proceed.continuation.yield(())
+        await stopper.value
+        _ = try? await consumer.value
+
+        XCTAssertEqual(appleSession.cancelCount, 1)
     }
 
     func testFallbackStopDisposesLateRecoverySessionWhenStartIgnoresCancellation() async throws {

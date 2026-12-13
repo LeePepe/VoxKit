@@ -6,10 +6,12 @@ import VoxSpeech
 
 final class FakeSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, QuickRecordingReleaseControlling, @unchecked Sendable {
     private let loadingState: Mutex<ModelLoadingState>
-    let failureAfterPartial: Bool
+    var failureAfterPartial: Bool
     let emitPreviewBeforeFailure: Bool
-    let startError: Error?
+    var startError: Error?
     var quickReleaseCompletions = 0
+    var prepareCount = 0
+    var freezeCount = 0
     var startCount = 0
     init(state: ModelLoadingState, failureAfterPartial: Bool, emitPreviewBeforeFailure: Bool = true, startError: Error? = nil) {
         loadingState = Mutex(state)
@@ -37,8 +39,11 @@ final class FakeSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, Q
         let state = modelLoadingState
         return AsyncStream { $0.yield(state); $0.finish() }
     }
-    func prepareQuickRecording() throws {}
-    func freezeQuickRecordingRelease() throws -> QuickRecordingReleaseSnapshot { .init(sessionID: UUID(), hasRecognizedSpeech: true) }
+    func prepareQuickRecording() throws { prepareCount += 1 }
+    func freezeQuickRecordingRelease() throws -> QuickRecordingReleaseSnapshot {
+        freezeCount += 1
+        return .init(sessionID: UUID(), hasRecognizedSpeech: true)
+    }
     func completeQuickRecordingRelease(_ snapshot: QuickRecordingReleaseSnapshot) async throws { quickReleaseCompletions += 1 }
 }
 
@@ -153,6 +158,24 @@ final class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProvidi
     func completeQuickRecordingRelease(_ snapshot: QuickRecordingReleaseSnapshot) async throws { completeCount += 1 }
     var modelLoadingState: ModelLoadingState { .ready }
     func modelLoadingStates() -> AsyncStream<ModelLoadingState> { AsyncStream { $0.yield(.ready); $0.finish() } }
+}
+
+final class TransitioningModelLoadingState: ModelLoadingStateProviding, @unchecked Sendable {
+    private let states: Mutex<[ModelLoadingState]>
+
+    init(_ states: [ModelLoadingState]) { self.states = Mutex(states) }
+
+    var modelLoadingState: ModelLoadingState {
+        states.withLock { values in
+            if values.count > 1 { return values.removeFirst() }
+            return values.first ?? .idle
+        }
+    }
+
+    func modelLoadingStates() -> AsyncStream<ModelLoadingState> {
+        let state = modelLoadingState
+        return AsyncStream { $0.yield(state); $0.finish() }
+    }
 }
 
 final class LifecycleSpeechSession: SpeechSession, @unchecked Sendable {

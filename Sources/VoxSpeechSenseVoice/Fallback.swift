@@ -9,21 +9,26 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     private let local: any SpeechSessionSource
     private let apple: any SpeechSessionSource
     private let localLoading: any ModelLoadingStateProviding
+    private let beforeRecoveryInstall: (@Sendable () async -> Void)?
     private let rail = RailState()
 
-    public init(local: any SpeechSessionSource, apple: any SpeechSessionSource,
-                localLoading: (any ModelLoadingStateProviding)? = nil) {
+    public convenience init(local: any SpeechSessionSource, apple: any SpeechSessionSource,
+                             localLoading: (any ModelLoadingStateProviding)? = nil) {
+        self.init(local: local, apple: apple, localLoading: localLoading,
+                  beforeRecoveryInstall: nil)
+    }
+
+    package init(local: any SpeechSessionSource, apple: any SpeechSessionSource,
+                 localLoading: (any ModelLoadingStateProviding)? = nil,
+                 beforeRecoveryInstall: (@Sendable () async -> Void)? = nil) {
         self.local = local
         self.apple = apple
         self.localLoading = localLoading ?? (local as? any ModelLoadingStateProviding) ?? IdleModelLoadingState()
+        self.beforeRecoveryInstall = beforeRecoveryInstall
     }
 
     private var preferredRail: Rail {
         localLoading.modelLoadingState == .ready ? .local : .apple
-    }
-
-    private var preferredSource: any SpeechSessionSource {
-        preferredRail == .local ? local : apple
     }
 
     private var activeSource: any SpeechSessionSource {
@@ -53,7 +58,8 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         rail.activate(selected)
         do {
             let session = try await source.startSession(language: language)
-            return FallbackSpeechSession(primary: session, primaryRail: selected, language: language, apple: apple, rail: rail)
+            return FallbackSpeechSession(primary: session, primaryRail: selected, language: language, apple: apple,
+                                          rail: rail, beforeRecoveryInstall: beforeRecoveryInstall)
         } catch {
             guard localSourceFailed(error, selected: selected) else {
                 rail.clearCurrent()
@@ -64,7 +70,8 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             rail.activate(.apple)
             do {
                 let session = try await apple.startSession(language: language)
-                return FallbackSpeechSession(primary: session, primaryRail: .apple, language: language, apple: apple, rail: rail)
+                return FallbackSpeechSession(primary: session, primaryRail: .apple, language: language, apple: apple,
+                                              rail: rail, beforeRecoveryInstall: beforeRecoveryInstall)
             } catch {
                 rail.clearCurrent()
                 rail.clearPrepared()
@@ -74,8 +81,10 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     }
 
     public func prepareQuickRecording() throws {
-        let source = preferredSource as? any QuickRecordingReleaseControlling
         let selected = preferredRail
+        let source: (any QuickRecordingReleaseControlling)? = selected == .local
+            ? (local as? any QuickRecordingReleaseControlling)
+            : (apple as? any QuickRecordingReleaseControlling)
         do {
             try source?.prepareQuickRecording()
         } catch {
@@ -179,6 +188,12 @@ private final class RailState: Sendable {
     func recorded(_ id: UUID) -> SenseVoiceAppleFallbackSource.Rail? { state.withLock { $0.releases[id] } }
     func remove(_ id: UUID) { _ = state.withLock { $0.releases.removeValue(forKey: id) } }
     func clearCurrent() { state.withLock { $0.current = nil } }
+
+    func clearRecovery(_ rail: SenseVoiceAppleFallbackSource.Rail) {
+        state.withLock { state in
+            if state.recovering == rail { state.recovering = nil }
+        }
+    }
 }
 
 private final class IdleModelLoadingState: ModelLoadingStateProviding, Sendable {
@@ -261,18 +276,24 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
     private let task: Task<Void, Never>
     private let recoveryTask: RecoveryTaskState
     private let rail: RailState
+    private let beforeRecoveryInstall: (@Sendable () async -> Void)?
 
     init(primary: any SpeechSession, primaryRail: SenseVoiceAppleFallbackSource.Rail, language: Locale,
-         apple: any SpeechSessionSource, rail: RailState) {
+         apple: any SpeechSessionSource, rail: RailState,
+         beforeRecoveryInstall: (@Sendable () async -> Void)? = nil) {
         let pair = AsyncThrowingStream<TranscriptionEvent, Error>.makeStream()
         let active = ActiveSpeechSession(primary)
         self.stream = pair.stream
         self.active = active
         self.recoveryTask = RecoveryTaskState()
         self.rail = rail
+        self.beforeRecoveryInstall = beforeRecoveryInstall
         let recoveryTask = self.recoveryTask
         self.task = Task {
-            defer { rail.clearCurrent() }
+            defer {
+                rail.clearCurrent()
+                rail.clearRecovery(.apple)
+            }
             var latestPreview: TranscriptionResult?
             do {
                 for try await event in primary.events() {
@@ -315,8 +336,8 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
                     }
                     recoveryTask.clear(ifGeneration: generation)
                     if Task.isCancelled { await fallback.cancel(); throw CancellationError() }
+                    if let beforeRecoveryInstall { await beforeRecoveryInstall() }
                     guard await active.install(fallback) else {
-                        await fallback.cancel()
                         pair.continuation.finish()
                         return
                     }
