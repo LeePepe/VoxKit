@@ -280,7 +280,10 @@ private final class RailState: Sendable {
 
     func clearForwardingIfCurrent(_ owner: UUID? = nil) {
         state.withLock { state in
-            if owner == nil || state.forwardingOwner == owner { state.forwardingOwner = nil }
+            if let owner {
+                guard state.forwardingOwner == owner else { return }
+            }
+            state.forwardingOwner = nil
         }
     }
 
