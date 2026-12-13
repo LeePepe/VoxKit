@@ -373,21 +373,13 @@ final class SenseVoiceTests: XCTestCase {
         let appleSession = LifecycleSpeechSession()
         let apple = CaptureSwitchingSpeechSource(state: .idle, session: appleSession)
         let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
-        let subscriptions = Task {
-            await local.waitForSubscriptions(2)
-            await apple.waitForSubscriptions(2)
-        }
         var captureIterator = source.captureStates().makeAsyncIterator()
         var levelIterator = source.audioLevels().makeAsyncIterator()
-        _ = await subscriptions.value
 
         local.emit(.recording)
         local.emit(level: 0.25)
-        print("checkpoint1")
         let localCapture = await captureIterator.next()
-        print("checkpoint2")
         let localLevel = await levelIterator.next()
-        print("checkpoint3")
         XCTAssertEqual(localCapture, .recording)
         XCTAssertEqual(localLevel, 0.25)
 

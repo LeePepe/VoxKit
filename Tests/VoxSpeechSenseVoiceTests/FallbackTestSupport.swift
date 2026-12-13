@@ -191,14 +191,8 @@ final class CaptureSwitchingSpeechSource: SpeechSessionSource, ModelLoadingState
     var hasSpeechPermission: Bool { true }
     func requestMicrophonePermission() async -> Bool { true }
     func requestSpeechPermission() async -> Bool { true }
-    func captureStates() -> AsyncStream<AudioCaptureState> {
-        subscriptionSignal.yield(())
-        return captureStream
-    }
-    func audioLevels() -> AsyncStream<Float> {
-        subscriptionSignal.yield(())
-        return levelsStream
-    }
+    func captureStates() -> AsyncStream<AudioCaptureState> { captureStream }
+    func audioLevels() -> AsyncStream<Float> { levelsStream }
     func waitForSubscriptions(_ count: Int) async {
         var iterator = subscriptionStream.makeAsyncIterator()
         for _ in 0..<count { _ = await iterator.next() }
