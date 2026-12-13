@@ -212,10 +212,6 @@ final class CaptureSwitchingSpeechSource: SpeechSessionSource, ModelLoadingState
     }
     func emit(_ state: AudioCaptureState) { capture.yield(state) }
     func emit(level: Float) { levels.yield(level) }
-    func finishStreams() {
-        capture.finish()
-        levels.finish()
-    }
 }
 
 final class TransitioningModelLoadingState: ModelLoadingStateProviding, @unchecked Sendable {
