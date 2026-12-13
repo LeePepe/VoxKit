@@ -161,9 +161,10 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         guard let source else { throw QuickRecordingReleaseError.unsupported }
         defer {
             rail.remove(snapshot.sessionID)
-            if let owner = recorded?.owner {
-                rail.clearCurrent(owner: owner)
-                rail.clearPrepared(owner: owner)
+            if let recorded,
+               rail.matchesRelease(owner: recorded.owner, generation: recorded.generation) {
+                rail.clearCurrent(owner: recorded.owner)
+                rail.clearPrepared(owner: recorded.owner)
             }
         }
         try await source.completeQuickRecordingRelease(snapshot)
@@ -182,7 +183,7 @@ private final class RailState: Sendable {
         var forwardingOwner: UUID?
         var preparedOwner: UUID?
         var generation: UInt64 = 0
-        var releases: [UUID: (rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID?)] = [:]
+        var releases: [UUID: (rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID?, generation: UInt64)] = [:]
     }
     private let state = Mutex(State(current: nil, prepared: nil))
 
@@ -251,15 +252,15 @@ private final class RailState: Sendable {
             let source = selected == .local ? local : apple
             guard let source else { throw QuickRecordingReleaseError.unsupported }
             let snapshot = try source.freezeQuickRecordingRelease()
-            state.releases[snapshot.sessionID] = (selected, state.currentOwner ?? state.preparedOwner)
+            state.releases[snapshot.sessionID] = (selected, state.currentOwner ?? state.preparedOwner, state.generation)
             return snapshot
         }
     }
 
     func record(_ id: UUID, rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID? = nil) {
-        state.withLock { $0.releases[id] = (rail, owner) }
+        state.withLock { $0.releases[id] = (rail, owner, $0.generation) }
     }
-    func recorded(_ id: UUID) -> (rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID?)? {
+    func recorded(_ id: UUID) -> (rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID?, generation: UInt64)? {
         state.withLock { $0.releases[id] }
     }
     func remove(_ id: UUID) { _ = state.withLock { $0.releases.removeValue(forKey: id) } }
@@ -268,6 +269,12 @@ private final class RailState: Sendable {
             let owner = UUID()
             state.forwardingOwner = owner
             return owner
+        }
+    }
+
+    func matchesRelease(owner: UUID?, generation: UInt64) -> Bool {
+        state.withLock { state in
+            state.generation == generation && state.currentOwner == owner && state.preparedOwner == owner
         }
     }
 
