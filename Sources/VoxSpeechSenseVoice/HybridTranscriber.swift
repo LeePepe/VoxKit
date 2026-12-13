@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import VoxCore
 import VoxSpeech
 
@@ -8,6 +9,8 @@ public final class HybridLocalSenseVoiceTranscriber: SpeechAvailabilityProviding
     private let fallback: SenseVoiceAppleFallbackSource
     private let store: SenseVoiceModelStore
     private let engine: any SenseVoiceEngine
+    private let fallbackReadiness: SenseVoiceRuntimeReadiness
+    private let engineReadiness: any ModelLoadingStateProviding
     public let merger: (any TranscriptionMerger)?
 
     public init(
@@ -19,6 +22,8 @@ public final class HybridLocalSenseVoiceTranscriber: SpeechAvailabilityProviding
     ) {
         self.store = modelStore
         self.engine = engine
+        self.fallbackReadiness = SenseVoiceRuntimeReadiness()
+        self.engineReadiness = (engine as? any SenseVoiceRuntimeReadinessProviding)?.runtimeReadiness ?? fallbackReadiness
         self.merger = merger
         core = HybridWhisperTranscriber(
             recorder: MicrophoneRecorder(logger: logger, storageLocations: storageLocations),
@@ -34,7 +39,7 @@ public final class HybridLocalSenseVoiceTranscriber: SpeechAvailabilityProviding
             local: core,
             apple: AppleSpeechTranscriber(locale: Locale(identifier: "zh-Hans"), logger: logger,
                                           storageLocations: storageLocations),
-            localLoading: (engine as? any SenseVoiceRuntimeReadinessProviding)?.runtimeReadiness ?? modelStore
+            localLoading: engineReadiness
         )
     }
 
@@ -53,9 +58,9 @@ public final class HybridLocalSenseVoiceTranscriber: SpeechAvailabilityProviding
     private var runtimeReadiness: (any ModelLoadingStateProviding)? {
         (engine as? any SenseVoiceRuntimeReadinessProviding)?.runtimeReadiness
     }
-    public var modelLoadingState: ModelLoadingState { runtimeReadiness?.modelLoadingState ?? store.modelLoadingState }
+    public var modelLoadingState: ModelLoadingState { engineReadiness.modelLoadingState }
     public func modelLoadingStates() -> AsyncStream<ModelLoadingState> {
-        runtimeReadiness?.modelLoadingStates() ?? store.modelLoadingStates()
+        engineReadiness.modelLoadingStates()
     }
 
     public func prepareQuickRecording() throws { try fallback.prepareQuickRecording() }
@@ -66,6 +71,7 @@ public final class HybridLocalSenseVoiceTranscriber: SpeechAvailabilityProviding
 
     public func prepareModel() async throws {
         try await engine.prepare()
+        if runtimeReadiness == nil { fallbackReadiness.update(.ready) }
     }
 
     public func startModelPreloadIfNeeded() {

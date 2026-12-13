@@ -9,6 +9,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     private let local: any SpeechSessionSource
     private let apple: any SpeechSessionSource
     private let localLoading: any ModelLoadingStateProviding
+    private let beforeRecoveryStart: (@Sendable () async -> Void)?
     private let beforeRecoveryInstall: (@Sendable () async -> Void)?
     private let rail = RailState()
 
@@ -20,10 +21,12 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
 
     package init(local: any SpeechSessionSource, apple: any SpeechSessionSource,
                  localLoading: (any ModelLoadingStateProviding)? = nil,
+                 beforeRecoveryStart: (@Sendable () async -> Void)? = nil,
                  beforeRecoveryInstall: (@Sendable () async -> Void)? = nil) {
         self.local = local
         self.apple = apple
         self.localLoading = localLoading ?? (local as? any ModelLoadingStateProviding) ?? IdleModelLoadingState()
+        self.beforeRecoveryStart = beforeRecoveryStart
         self.beforeRecoveryInstall = beforeRecoveryInstall
     }
 
@@ -63,6 +66,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     ) -> AsyncStream<Element> {
         let pair = AsyncStream<Element>.makeStream()
         let rail = self.rail
+        let forwardingOwner = rail.beginForwarding()
         let localLoading = self.localLoading
         let preferred: @Sendable () -> Rail = {
             localLoading.modelLoadingState == .ready ? .local : .apple
@@ -86,6 +90,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                     }
                 }
             }
+            rail.clearForwardingIfCurrent(forwardingOwner)
             pair.continuation.finish()
         }
         pair.continuation.onTermination = { _ in task.cancel() }
@@ -93,13 +98,15 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     }
 
     public func startSession(language: Locale) async throws -> any SpeechSession {
+        let owner = UUID()
         let selected = rail.activeRail(preferred: preferredRail)
         let source: any SpeechSessionSource = selected == .local ? local : apple
-        rail.activate(selected)
+        rail.activate(selected, owner: owner)
         do {
             let session = try await source.startSession(language: language)
             return FallbackSpeechSession(primary: session, primaryRail: selected, language: language, apple: apple,
-                                          rail: rail, beforeRecoveryInstall: beforeRecoveryInstall)
+                                          rail: rail, owner: owner, beforeRecoveryStart: beforeRecoveryStart,
+                                          beforeRecoveryInstall: beforeRecoveryInstall)
         } catch {
             guard localSourceFailed(error, selected: selected) else {
                 rail.clearCurrent()
@@ -111,7 +118,8 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             do {
                 let session = try await apple.startSession(language: language)
                 return FallbackSpeechSession(primary: session, primaryRail: .apple, language: language, apple: apple,
-                                              rail: rail, beforeRecoveryInstall: beforeRecoveryInstall)
+                                              rail: rail, owner: owner, beforeRecoveryStart: beforeRecoveryStart,
+                                              beforeRecoveryInstall: beforeRecoveryInstall)
             } catch {
                 rail.clearCurrent()
                 rail.clearPrepared()
@@ -164,8 +172,10 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
 private final class RailState: Sendable {
     private struct State: Sendable {
         var current: SenseVoiceAppleFallbackSource.Rail?
+        var currentOwner: UUID?
         var prepared: SenseVoiceAppleFallbackSource.Rail?
         var recovering: SenseVoiceAppleFallbackSource.Rail?
+        var forwardingOwner: UUID?
         var releases: [UUID: SenseVoiceAppleFallbackSource.Rail] = [:]
     }
     private let state = Mutex(State(current: nil, prepared: nil))
@@ -174,8 +184,11 @@ private final class RailState: Sendable {
         state.withLock { state in state.current ?? state.prepared ?? state.recovering ?? preferred }
     }
 
-    func activate(_ rail: SenseVoiceAppleFallbackSource.Rail) {
-        state.withLock { $0.current = rail }
+    func activate(_ rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID? = nil) {
+        state.withLock { state in
+            state.current = rail
+            state.currentOwner = owner
+        }
     }
 
     func prepare(_ rail: SenseVoiceAppleFallbackSource.Rail) {
@@ -195,10 +208,11 @@ private final class RailState: Sendable {
         }
     }
 
-    func finishRecovery(_ rail: SenseVoiceAppleFallbackSource.Rail) {
+    func finishRecovery(_ rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID? = nil) {
         state.withLock { state in
             if state.recovering == rail { state.recovering = nil }
             state.current = rail
+            state.currentOwner = owner
         }
     }
 
@@ -227,7 +241,28 @@ private final class RailState: Sendable {
     func record(_ id: UUID, rail: SenseVoiceAppleFallbackSource.Rail) { state.withLock { $0.releases[id] = rail } }
     func recorded(_ id: UUID) -> SenseVoiceAppleFallbackSource.Rail? { state.withLock { $0.releases[id] } }
     func remove(_ id: UUID) { _ = state.withLock { $0.releases.removeValue(forKey: id) } }
-    func clearCurrent() { state.withLock { $0.current = nil } }
+    func beginForwarding() -> UUID {
+        state.withLock { state in
+            let owner = UUID()
+            state.forwardingOwner = owner
+            return owner
+        }
+    }
+
+    func clearForwardingIfCurrent(_ owner: UUID? = nil) {
+        state.withLock { state in
+            if owner == nil || state.forwardingOwner == owner { state.forwardingOwner = nil }
+        }
+    }
+
+    func clearCurrent(owner: UUID? = nil) {
+        state.withLock { state in
+            if owner == nil || state.currentOwner == owner {
+                state.current = nil
+                state.currentOwner = nil
+            }
+        }
+    }
 
     func clearRecovery(_ rail: SenseVoiceAppleFallbackSource.Rail) {
         state.withLock { state in
@@ -251,6 +286,7 @@ private final class ActiveSpeechSession: Sendable {
     init(_ session: any SpeechSession) { state = Mutex(State(session: session)) }
 
     func current() -> (any SpeechSession)? { state.withLock { $0.session } }
+    func isTearingDown() -> Bool { state.withLock { $0.tearingDown } }
 
     func install(_ session: any SpeechSession) async -> Bool {
         let accepted = state.withLock { state in
@@ -316,10 +352,13 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
     private let task: Task<Void, Never>
     private let recoveryTask: RecoveryTaskState
     private let rail: RailState
+    private let owner: UUID
+    private let beforeRecoveryStart: (@Sendable () async -> Void)?
     private let beforeRecoveryInstall: (@Sendable () async -> Void)?
 
     init(primary: any SpeechSession, primaryRail: SenseVoiceAppleFallbackSource.Rail, language: Locale,
-         apple: any SpeechSessionSource, rail: RailState,
+         apple: any SpeechSessionSource, rail: RailState, owner: UUID,
+         beforeRecoveryStart: (@Sendable () async -> Void)? = nil,
          beforeRecoveryInstall: (@Sendable () async -> Void)? = nil) {
         let pair = AsyncThrowingStream<TranscriptionEvent, Error>.makeStream()
         let active = ActiveSpeechSession(primary)
@@ -327,11 +366,13 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
         self.active = active
         self.recoveryTask = RecoveryTaskState()
         self.rail = rail
+        self.owner = owner
+        self.beforeRecoveryStart = beforeRecoveryStart
         self.beforeRecoveryInstall = beforeRecoveryInstall
         let recoveryTask = self.recoveryTask
         self.task = Task {
             defer {
-                rail.clearCurrent()
+                rail.clearCurrent(owner: owner)
                 rail.clearRecovery(.apple)
             }
             var latestPreview: TranscriptionResult?
@@ -349,6 +390,7 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
                     return
                 }
                 await primary.stop()
+                if Task.isCancelled { pair.continuation.finish(throwing: CancellationError()); return }
                 if let latestPreview, !latestPreview.text.isEmpty {
                     pair.continuation.yield(.final(TranscriptionResult(
                         text: latestPreview.text, type: .final, confidence: latestPreview.confidence,
@@ -358,6 +400,11 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
                 }
                 rail.beginRecovery(from: .local, to: .apple)
                 do {
+                    if let beforeRecoveryStart { await beforeRecoveryStart() }
+                    if Task.isCancelled || active.isTearingDown() {
+                        pair.continuation.finish(throwing: CancellationError())
+                        return
+                    }
                     var recoverySucceeded = false
                     defer {
                         if !recoverySucceeded { rail.clearPrepared() }
@@ -386,7 +433,7 @@ private final class FallbackSpeechSession: SpeechSession, Sendable {
                         return
                     }
                     recoverySucceeded = true
-                    rail.finishRecovery(.apple)
+                    rail.finishRecovery(.apple, owner: owner)
                     if let latestPreview, !latestPreview.text.isEmpty {
                         pair.continuation.yield(.partial(latestPreview))
                     }

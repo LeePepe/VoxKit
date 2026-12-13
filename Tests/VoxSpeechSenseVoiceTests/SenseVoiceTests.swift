@@ -495,6 +495,35 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(localSession.stopCount, 1)
     }
 
+    func testRecoveryDoesNotStartAfterStopBegins() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = LifecycleSpeechSource(session: localSession)
+        let appleSession = LifecycleSpeechSession()
+        let apple = LifecycleSpeechSource(session: appleSession, blocksStart: true)
+        let gate = AsyncStream<Void>.makeStream()
+        let source = SenseVoiceAppleFallbackSource(
+            local: local,
+            apple: apple,
+            beforeRecoveryStart: {
+                gate.continuation.yield(())
+                var iterator = gate.stream.makeAsyncIterator()
+                _ = await iterator.next()
+            }
+        )
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let consumer = Task { for try await _ in session.events() {} }
+        await localSession.waitForEvents()
+        localSession.fail()
+        var gateIterator = gate.stream.makeAsyncIterator()
+        _ = await gateIterator.next()
+        let stopper = Task { await session.stop() }
+        gate.continuation.yield(())
+        await stopper.value
+        _ = try? await consumer.value
+        XCTAssertEqual(apple.startCount, 0)
+        XCTAssertEqual(appleSession.cancelCount, 0)
+    }
+
     func testFailedRecoveryClearsOwnershipForReadyLocalNewSession() async throws {
         let local = FakeSpeechSource(state: .ready, failureAfterPartial: true, emitPreviewBeforeFailure: false)
         let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false,
