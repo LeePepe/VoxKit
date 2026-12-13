@@ -80,10 +80,32 @@ private actor StartupCoordinator {
         successes.removeAll { $0.0 == provider }
     }
 
+    func cancelAdditionalWaiter() {
+        additionalWaiter?.resume(throwing: RealtimeTranscriptionError.cancelled)
+        additionalWaiter = nil
+    }
+
     func waitForAdditional(excluding provider: ASRProviderID) async throws -> (ASRProviderID, any RealtimeASRAttempt) {
         if let result = successes.first(where: { $0.0 != provider && !retired.contains($0.0) }) { return result }
+        if cancelled { throw RealtimeTranscriptionError.cancelled }
         if completed == expected { throw RealtimeTranscriptionError.connectionFailed }
-        return try await withCheckedThrowingContinuation { additionalWaiter = $0 }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if let result = successes.first(where: { $0.0 != provider && !retired.contains($0.0) }) {
+                    continuation.resume(returning: result)
+                } else if cancelled {
+                    continuation.resume(throwing: RealtimeTranscriptionError.cancelled)
+                } else if completed == expected {
+                    continuation.resume(throwing: RealtimeTranscriptionError.connectionFailed)
+                } else if Task.isCancelled {
+                    continuation.resume(throwing: RealtimeTranscriptionError.cancelled)
+                } else {
+                    additionalWaiter = continuation
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelAdditionalWaiter() }
+        }
     }
 
     func isComplete() -> Bool { completed == expected }
@@ -247,7 +269,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                     var backupHealthy = false
                     func installBackup(_ secondary: (ASRProviderID, any RealtimeASRAttempt)) async throws {
                         guard !replay.hasUnrecoverableGap else { throw RealtimeTranscriptionError.replayGap }
-                        for replayChunk in replay.replay(from: replay.confirmedCursor, consumer: secondary.0.rawValue) {
+                        for replayChunk in replay.replay(consumer: secondary.0.rawValue) {
                             guard backupSequences.insert(replayChunk.sequence).inserted else { continue }
                             do { try await secondary.1.send(replayChunk.pcm, sequence: replayChunk.sequence) }
                             catch {
@@ -301,11 +323,11 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                                     activeFailed = true
                                     await health.recordFailure(for: activeID)
                                     fallback.call()
+                                    await transferWatchdog()
                                     if backup == nil {
                                         let secondary = try await coordinator.waitForAdditional(excluding: activeID)
                                         do {
                                             try await installBackup(secondary)
-                                            await transferWatchdog()
                                         }
                                         catch {
                                             await retireBackup(secondary.0, secondary.1)
@@ -332,6 +354,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
                                     activeFailed = true
                                     await health.recordFailure(for: activeID)
                                     fallback.call()
+                                    await transferWatchdog()
                                     if backup == nil {
                                         let secondary = try await coordinator.waitForAdditional(excluding: activeID)
                                         do { try await installBackup(secondary) }

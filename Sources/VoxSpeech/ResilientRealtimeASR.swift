@@ -179,6 +179,8 @@ public actor RotatingRealtimeSession {
     }
     private var reconnecting = false
     private var pendingSends: [PendingSend] = []
+    private var inFlightSends = 0
+    private var drainWaiters: [CheckedContinuation<Void, Never>] = []
     private var cancelled = false
 
     public init(replay: RingAudioReplayBuffer = RingAudioReplayBuffer(seconds: 165), clock: RealtimeClock = .init(),
@@ -212,7 +214,23 @@ public actor RotatingRealtimeSession {
             return
         }
         guard !cancelled else { throw RealtimeTranscriptionError.cancelled }
+        inFlightSends += 1
+        defer {
+            inFlightSends -= 1
+            if inFlightSends == 0 {
+                let waiters = drainWaiters
+                drainWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+            }
+        }
         try await active?.send(pcm, sequence: sequence)
+    }
+
+    private func drainInFlightSends() async {
+        guard inFlightSends > 0 else { return }
+        await withCheckedContinuation { continuation in
+            drainWaiters.append(continuation)
+        }
     }
 
     public func markRecognitionProgress() {
@@ -259,6 +277,7 @@ public actor RotatingRealtimeSession {
         let previous = active
         let previousConsumer = activeConsumer
         reconnecting = true
+        await drainInFlightSends()
         let bufferedAtHandoff = replay.replay(from: replay.confirmedCursor, consumer: previousConsumer)
         await previous?.cancel()
         let replacement = factory()
@@ -271,19 +290,21 @@ public actor RotatingRealtimeSession {
                 await replacement.cancel()
                 throw RealtimeTranscriptionError.cancelled
             }
+            while !pendingSends.isEmpty {
+                let pending = pendingSends
+                pendingSends.removeAll()
+                for item in pending {
+                    do {
+                        try await replacement.send(item.pcm, sequence: item.sequence)
+                        item.continuation.resume()
+                    } catch {
+                        item.continuation.resume(throwing: error)
+                    }
+                }
+            }
             active = replacement
             activeConsumer = previousConsumer
             reconnecting = false
-            let pending = pendingSends
-            pendingSends.removeAll()
-            for item in pending {
-                do {
-                    try await replacement.send(item.pcm, sequence: item.sequence)
-                    item.continuation.resume()
-                } catch {
-                    item.continuation.resume(throwing: error)
-                }
-            }
             let now = clock.now()
             startedAt = now
             lastRecognitionAt = now

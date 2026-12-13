@@ -50,6 +50,9 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertLessThanOrEqual(fallbackCalls.fallbackCount, 1)
         XCTAssertGreaterThanOrEqual(attempts.cancelCount(for: .openAIRealtime), 1)
         XCTAssertGreaterThanOrEqual(attempts.cancelCount(for: .azureRealtime), 1)
+        XCTAssertEqual(attempts.sequences(for: .azureRealtime), [0, 1])
+        XCTAssertEqual(attempts.finishCount(for: .azureRealtime), 1)
+        XCTAssertEqual(attempts.finishCount(for: .openAIRealtime), 0)
     }
 
     private func audio(frames: UInt32) -> AVAudioPCMBuffer {
@@ -239,8 +242,10 @@ final class DualRailASRTests: XCTestCase {
         pipeline.append(audio(frames: 4800))
         pipeline.append(audio(frames: 4800))
         _ = try await pipeline.finish()
-        XCTAssertLessThanOrEqual(attempts.sequenceCount(for: .azureRealtime, sequence: 0), 1)
-        XCTAssertLessThanOrEqual(attempts.fallbackCount, 1)
+        XCTAssertEqual(attempts.sequences(for: .azureRealtime), [0, 1, 2])
+        XCTAssertEqual(attempts.finishCount(for: .azureRealtime), 1)
+        XCTAssertEqual(attempts.finishCount(for: .openAIRealtime), 0)
+        XCTAssertEqual(attempts.fallbackCount, 1)
     }
 
     private struct FailingAttempt: RealtimeASRAttempt {
@@ -268,6 +273,8 @@ private final class AttemptRegistry: @unchecked Sendable {
     private var starts: [ASRProviderID: Int] = [:]
     private var cancels: [ASRProviderID: Int] = [:]
     private var sequences: [ASRProviderID: [UInt64: Int]] = [:]
+    private var sequenceOrder: [ASRProviderID: [UInt64]] = [:]
+    private var finishes: [ASRProviderID: Int] = [:]
     private(set) var fallbackCount = 0
     func waitUntilStarted(count: Int) async {
         for _ in 0..<10_000 where totalStarts() < count { await Task.yield() }
@@ -277,12 +284,15 @@ private final class AttemptRegistry: @unchecked Sendable {
     func sent(_ provider: ASRProviderID) { lock.lock(); sends[provider, default: 0] += 1; lock.unlock() }
     func started(_ provider: ASRProviderID) { lock.lock(); starts[provider, default: 0] += 1; lock.unlock() }
     func cancelled(_ provider: ASRProviderID) { lock.lock(); cancels[provider, default: 0] += 1; lock.unlock() }
-    func sequenced(_ provider: ASRProviderID, _ sequence: UInt64) { lock.lock(); sequences[provider, default: [:]][sequence, default: 0] += 1; lock.unlock() }
+    func sequenced(_ provider: ASRProviderID, _ sequence: UInt64) { lock.lock(); sequences[provider, default: [:]][sequence, default: 0] += 1; sequenceOrder[provider, default: []].append(sequence); lock.unlock() }
+    func finished(_ provider: ASRProviderID) { lock.lock(); finishes[provider, default: 0] += 1; lock.unlock() }
     func fallbacked() { lock.lock(); fallbackCount += 1; lock.unlock() }
     func sendCount(for provider: ASRProviderID) -> Int { lock.lock(); defer { lock.unlock() }; return sends[provider, default: 0] }
     func startCount(for provider: ASRProviderID) -> Int { lock.lock(); defer { lock.unlock() }; return starts[provider, default: 0] }
     func cancelCount(for provider: ASRProviderID) -> Int { lock.lock(); defer { lock.unlock() }; return cancels[provider, default: 0] }
     func sequenceCount(for provider: ASRProviderID, sequence: UInt64) -> Int { lock.lock(); defer { lock.unlock() }; return sequences[provider, default: [:]][sequence, default: 0] }
+    func sequences(for provider: ASRProviderID) -> [UInt64] { lock.lock(); defer { lock.unlock() }; return sequenceOrder[provider, default: []] }
+    func finishCount(for provider: ASRProviderID) -> Int { lock.lock(); defer { lock.unlock() }; return finishes[provider, default: 0] }
 }
 
 private final class OnceFallback: @unchecked Sendable {
@@ -348,7 +358,7 @@ private struct RecordingAttempt: RealtimeASRAttempt {
         registry.sequenced(provider, sequence); registry.sent(provider)
         if failSend { throw RealtimeTranscriptionError.connectionFailed }
     }
-    func finish() async throws -> String { result }
+    func finish() async throws -> String { registry.finished(provider); return result }
     func cancel() async { registry.cancelled(provider) }
 }
 
