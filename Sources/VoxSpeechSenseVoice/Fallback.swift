@@ -89,8 +89,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                         if rail.activeRail(preferred: preferred()) == .apple { continuation.yield(value) }
                     }
                 }
-                _ = await group.next()
-                group.cancelAll()
+                await group.waitForAll()
             }
             rail.clearForwardingIfCurrent(forwardingOwner)
             continuation.finish()
@@ -236,6 +235,7 @@ private final class RailState: Sendable {
             if let generation { guard state.generation == generation else { return } }
             state.prepared = nil
             state.preparedOwner = nil
+            if state.recovering != nil, state.currentOwner == owner { state.recovering = nil }
         }
     }
 
