@@ -114,7 +114,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                 throw error
             }
             rail.transfer(from: .local, to: .apple)
-            rail.activate(.apple)
+            rail.activate(.apple, owner: owner)
             do {
                 let session = try await apple.startSession(language: language)
                 return FallbackSpeechSession(primary: session, primaryRail: .apple, language: language, apple: apple,

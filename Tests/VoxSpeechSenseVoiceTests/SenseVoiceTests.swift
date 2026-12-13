@@ -500,13 +500,14 @@ final class SenseVoiceTests: XCTestCase {
         let local = LifecycleSpeechSource(session: localSession)
         let appleSession = LifecycleSpeechSession()
         let apple = LifecycleSpeechSource(session: appleSession, blocksStart: true)
-        let gate = AsyncStream<Void>.makeStream()
+        let arrival = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
         let source = SenseVoiceAppleFallbackSource(
             local: local,
             apple: apple,
             beforeRecoveryStart: {
-                gate.continuation.yield(())
-                var iterator = gate.stream.makeAsyncIterator()
+                arrival.continuation.yield(())
+                var iterator = release.stream.makeAsyncIterator()
                 _ = await iterator.next()
             }
         )
@@ -514,10 +515,11 @@ final class SenseVoiceTests: XCTestCase {
         let consumer = Task { for try await _ in session.events() {} }
         await localSession.waitForEvents()
         localSession.fail()
-        var gateIterator = gate.stream.makeAsyncIterator()
-        _ = await gateIterator.next()
+        var arrivalIterator = arrival.stream.makeAsyncIterator()
+        _ = await arrivalIterator.next()
         let stopper = Task { await session.stop() }
-        gate.continuation.yield(())
+        await localSession.waitForStopCount(1)
+        release.continuation.yield(())
         await stopper.value
         _ = try? await consumer.value
         XCTAssertEqual(apple.startCount, 0)
