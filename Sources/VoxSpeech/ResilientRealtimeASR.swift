@@ -95,6 +95,14 @@ public final class RingAudioReplayBuffer: @unchecked Sendable { // Sendable: all
 
     /// The next sequence accepted by the right rail. This cursor survives trimming.
     public var confirmedCursor: UInt64 { lock.lock(); defer { lock.unlock() }; return state.confirmed }
+
+    /// The next sequence accepted by one consumer. Consumers must not share an
+    /// acknowledgement cursor: a delayed backup still needs its own prefix.
+    public func confirmedCursor(consumer: String) -> UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        return state.confirmedByConsumer[consumer, default: 0]
+    }
+
     public var count: Int { lock.lock(); defer { lock.unlock() }; return state.chunks.count }
     public var bufferedBytes: Int { lock.lock(); defer { lock.unlock() }; return state.chunks.reduce(0) { $0 + $1.pcm.count } }
 
@@ -278,7 +286,7 @@ public actor RotatingRealtimeSession {
         let previousConsumer = activeConsumer
         reconnecting = true
         await drainInFlightSends()
-        let bufferedAtHandoff = replay.replay(from: replay.confirmedCursor, consumer: previousConsumer)
+        let bufferedAtHandoff = replay.replay(from: replay.confirmedCursor(consumer: previousConsumer), consumer: previousConsumer)
         await previous?.cancel()
         let replacement = factory()
         do {
@@ -361,7 +369,9 @@ public actor RotatingRealtimeSession {
     }
 
     public func finish() async throws -> String {
-        guard !replay.hasUnrecoverableGap, let active else { throw RealtimeTranscriptionError.replayGap }
+        // Finalization commits the provider's own stream and does not require
+        // replay history; only reconnect/promotion needs a gap-free prefix.
+        guard let active else { throw RealtimeTranscriptionError.cancelled }
         let result = try await active.finish()
         replay.confirmThroughLatest(consumer: activeConsumer)
         return result
@@ -503,6 +513,7 @@ public actor HybridRealtimeTranscriber {
                 return .init(text: result.text, source: source)
             } catch is CancellationError { return nil }
             catch {
+                guard !Task.isCancelled else { return nil }
                 if let fallback {
                     do { return .init(text: try await fallback.transcribe(audio: audio.reduce(into: Data(), { $0.append($1) }), language: language), source: .batchFallback) } catch { }
                 }

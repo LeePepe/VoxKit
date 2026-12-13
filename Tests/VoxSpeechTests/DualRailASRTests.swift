@@ -1,9 +1,37 @@
 import XCTest
 import AVFoundation
+import Synchronization
 import VoxCore
 @testable import VoxSpeech
 
 final class DualRailASRTests: XCTestCase {
+    func testImmediateStartupFailuresReturnConnectionFailedInsteadOfHanging() async throws {
+        let maker = DefaultRealtimeSessionMaker(cancellation: {}, attemptFactory: { _ in FailingAttempt() })
+        let config = try AzureRealtimeTranscriptionConfig(endpoint: URL(string: "https://primary.invalid")!,
+            apiKey: Credential(rawValue: "key"), deployment: "primary")
+        let pipeline = maker.makePipeline(config: config, onPartial: { _ in }, onFallback: {})
+        await pipeline.start(language: Locale(identifier: "en"))
+        do {
+            _ = try await pipeline.finish()
+            XCTFail("Expected startup failure")
+        } catch {
+            XCTAssertEqual(error as? RealtimeTranscriptionError, .connectionFailed)
+        }
+    }
+
+    func testCancelRightRailDoesNotPublishFallbackAfterCancellation() async throws {
+        let attempt = CancellationAwareAttempt()
+        let fallback = CountingFallback()
+        let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime], factory: { _ in attempt })
+        let transcriber = HybridRealtimeTranscriber(runner: runner, fallback: fallback)
+        let transcribing = Task { await transcriber.transcribe(language: .current, audio: [Data([1])]) }
+        await attempt.waitUntilFinishing()
+        await transcriber.cancelRightRail()
+        let result = await transcribing.value
+        XCTAssertNil(result)
+        XCTAssertEqual(fallback.calls, 0)
+    }
+
     func testDefaultMakerBuildsProductionSessionAttemptsThroughInjectedTransports() async throws {
         let attempts = AttemptRegistry()
         let transportFactory: @Sendable (ASRProviderID, AzureRealtimeTranscriptionConfig) -> any RealtimeTranscriptionTransport = { provider, config in
@@ -250,7 +278,36 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertEqual(attempts.fallbackCount, 1)
     }
 
-    private struct FailingAttempt: RealtimeASRAttempt {
+private actor CancellationAwareAttempt: RealtimeASRAttempt {
+    private var finishing: CheckedContinuation<String, Error>?
+    func start(language: String) async throws {}
+    func send(_ pcm: Data) async throws {}
+    func send(_ pcm: Data, sequence: UInt64) async throws {}
+    func finish() async throws -> String {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in finishing = continuation }
+        } onCancel: {
+            Task { await self.cancel() }
+        }
+    }
+    func cancel() async {
+        finishing?.resume(throwing: CancellationError())
+        finishing = nil
+    }
+    func waitUntilFinishing() async {
+        while finishing == nil { await Task.yield() }
+    }
+}
+
+private final class CountingFallback: HybridBatchFallback, @unchecked Sendable {
+    private(set) var calls = 0
+    func transcribe(audio: Data, language: Locale) async throws -> String {
+        calls += 1
+        return "fallback"
+    }
+}
+
+private struct FailingAttempt: RealtimeASRAttempt {
         func start(language: String) async throws { throw RealtimeTranscriptionError.connectionFailed }
         func send(_ pcm: Data) async throws {}
         func send(_ pcm: Data, sequence: UInt64) async throws {}
