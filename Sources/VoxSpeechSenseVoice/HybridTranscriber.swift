@@ -72,9 +72,17 @@ public final class HybridLocalSenseVoiceTranscriber: SpeechAvailabilityProviding
     }
 
     public func prepareModel() async throws {
-        try await engine.prepare()
-        preparationState.withLock { $0 = .ready }
-        if runtimeReadiness == nil { fallbackReadiness.update(.ready) }
+        do {
+            try await engine.prepare()
+            preparationState.withLock { $0 = .ready }
+            if runtimeReadiness == nil { fallbackReadiness.update(.ready) }
+        } catch is CancellationError {
+            preparationState.withLock { $0 = .idle }
+            throw CancellationError()
+        } catch {
+            preparationState.withLock { $0 = .idle }
+            throw error
+        }
     }
 
     public func startModelPreloadIfNeeded() {

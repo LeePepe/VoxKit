@@ -161,8 +161,10 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         guard let source else { throw QuickRecordingReleaseError.unsupported }
         defer {
             rail.remove(snapshot.sessionID)
-            rail.clearCurrent(owner: recorded?.owner)
-            rail.clearPrepared(owner: recorded?.owner)
+            if let owner = recorded?.owner {
+                rail.clearCurrent(owner: owner)
+                rail.clearPrepared(owner: owner)
+            }
         }
         try await source.completeQuickRecordingRelease(snapshot)
     }
@@ -208,10 +210,11 @@ private final class RailState: Sendable {
 
     func clearPrepared(owner: UUID? = nil) {
         state.withLock { state in
-            if owner == nil || state.preparedOwner == owner {
-                state.prepared = nil
-                state.preparedOwner = nil
+            if let owner {
+                guard state.preparedOwner == owner else { return }
             }
+            state.prepared = nil
+            state.preparedOwner = nil
         }
     }
 
@@ -276,10 +279,11 @@ private final class RailState: Sendable {
 
     func clearCurrent(owner: UUID? = nil) {
         state.withLock { state in
-            if owner == nil || state.currentOwner == owner {
-                state.current = nil
-                state.currentOwner = nil
+            if let owner {
+                guard state.currentOwner == owner else { return }
             }
+            state.current = nil
+            state.currentOwner = nil
         }
     }
 
