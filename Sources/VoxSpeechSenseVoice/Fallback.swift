@@ -193,7 +193,7 @@ private final class RailState: Sendable {
     private let state = Mutex(State(current: nil, prepared: nil))
 
     func activeRail(preferred: SenseVoiceAppleFallbackSource.Rail) -> SenseVoiceAppleFallbackSource.Rail {
-        state.withLock { state in state.current ?? state.prepared ?? state.recovering ?? preferred }
+        state.withLock { state in state.current ?? state.prepared ?? preferred }
     }
 
     func sessionToken(preferred: SenseVoiceAppleFallbackSource.Rail) -> (rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID, generation: UInt64) {
