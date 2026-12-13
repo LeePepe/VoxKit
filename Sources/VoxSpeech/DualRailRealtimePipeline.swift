@@ -467,7 +467,12 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
     package func finish() async throws -> String {
         continuation.finish()
         guard let task = worker.withLock({ $0.task }) else { throw RealtimeTranscriptionError.cancelled }
-        return try await task.value
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await task.value
+        } onCancel: {
+            Task { await self.cancel() }
+        }
     }
 
     package func cancel() async {

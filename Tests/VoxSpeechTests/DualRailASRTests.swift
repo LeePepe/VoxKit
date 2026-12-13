@@ -256,7 +256,13 @@ final class DualRailASRTests: XCTestCase {
 
     func testProductionPipelineDeduplicatesPromotionReplayAndFallbackPublication() async throws {
         let clock = RealtimeClock(now: Date.init, sleep: { _ in try Task.checkCancellation() })
-        let attempts = AttemptRegistry()
+        let started = expectation(description: "both production rails ready")
+        let fallback = expectation(description: "fallback published")
+        let attempts = AttemptRegistry(onStarted: { count in
+            if count >= 2 { started.fulfill() }
+        }, onFallback: {
+            fallback.fulfill()
+        })
         let maker = DefaultRealtimeSessionMaker(cancellation: {}, clock: clock,
             attemptFactory: { provider in
                 RecordingAttempt(provider: provider, registry: attempts,
@@ -267,10 +273,10 @@ final class DualRailASRTests: XCTestCase {
             backupEndpoint: URL(string: "https://backup.invalid")!, backupApiKey: Credential(rawValue: "key"), backupDeployment: "backup")
         let pipeline = maker.makePipeline(config: config, onPartial: { _ in }, onFallback: { attempts.fallbacked() })
         await pipeline.start(language: Locale(identifier: "en"))
-        await attempts.waitUntilStarted(count: 2)
+        await fulfillment(of: [started], timeout: 2)
         pipeline.append(audio(frames: 4800))
         pipeline.append(audio(frames: 4800))
-        await attempts.waitUntilFallback(count: 1)
+        await fulfillment(of: [fallback], timeout: 2)
         _ = try await pipeline.finish()
         XCTAssertEqual(attempts.sequences(for: .azureRealtime), [0, 1, 2])
         XCTAssertEqual(attempts.finishCount(for: .azureRealtime), 1)
@@ -337,6 +343,14 @@ private final class AttemptRegistry: @unchecked Sendable {
     private var startedWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
     private var fallbackWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
     private(set) var fallbackCount = 0
+    private let onStarted: (@Sendable (Int) -> Void)?
+    private let onFallback: (@Sendable () -> Void)?
+
+    init(onStarted: (@Sendable (Int) -> Void)? = nil, onFallback: (@Sendable () -> Void)? = nil) {
+        self.onStarted = onStarted
+        self.onFallback = onFallback
+    }
+
     func waitUntilStarted(count: Int) async {
         await withCheckedContinuation { continuation in
             lock.lock()
@@ -366,6 +380,7 @@ private final class AttemptRegistry: @unchecked Sendable {
         startedWaiters.removeAll { $0.count <= total }
         lock.unlock()
         waiters.forEach { $0.continuation.resume() }
+        onStarted?(total)
     }
     func cancelled(_ provider: ASRProviderID) { lock.lock(); cancels[provider, default: 0] += 1; lock.unlock() }
     func sequenced(_ provider: ASRProviderID, _ sequence: UInt64) { lock.lock(); sequences[provider, default: [:]][sequence, default: 0] += 1; sequenceOrder[provider, default: []].append(sequence); lock.unlock() }
@@ -377,6 +392,7 @@ private final class AttemptRegistry: @unchecked Sendable {
         fallbackWaiters.removeAll { $0.count <= fallbackCount }
         lock.unlock()
         waiters.forEach { $0.continuation.resume() }
+        onFallback?()
     }
     func sendCount(for provider: ASRProviderID) -> Int { lock.lock(); defer { lock.unlock() }; return sends[provider, default: 0] }
     func startCount(for provider: ASRProviderID) -> Int { lock.lock(); defer { lock.unlock() }; return starts[provider, default: 0] }
