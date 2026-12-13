@@ -325,11 +325,22 @@ private final class RailState: Sendable {
     }
 }
 
-private final class ForwardingTaskBox: Sendable {
-    private let task = Mutex<Task<Void, Never>?>(nil)
+private func finishForwardingIfNeeded<Element>(_ remaining: borrowing Mutex<Int>, rail: RailState, owner: UUID, continuation: AsyncStream<Element>.Continuation) {
+    let last = remaining.withLock { count in
+        count -= 1
+        return count == 0
+    }
+    if last {
+        rail.clearForwardingIfCurrent(owner)
+        continuation.finish()
+    }
+}
 
-    func store(_ value: Task<Void, Never>) { task.withLock { $0 = value } }
-    func cancel() { task.withLock { value in value?.cancel() } }
+private final class ForwardingTaskBox: Sendable {
+    private let task = Mutex<[Task<Void, Never>]>([])
+
+    func store(_ value: Task<Void, Never>) { task.withLock { $0.append(value) } }
+    func cancel() { task.withLock { values in values.forEach { $0.cancel() } } }
 }
 
 private final class IdleModelLoadingState: ModelLoadingStateProviding, Sendable {
