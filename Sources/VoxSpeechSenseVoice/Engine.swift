@@ -110,11 +110,12 @@ public actor SherpaOnnxSenseVoiceEngine: SenseVoiceEngine, SenseVoiceRuntimeRead
             readiness.update(.idle)
             throw CancellationError()
         } catch {
-            guard loadTask?.generation == generation else { throw error }
-            runtimeReady = false
-            loadTask = nil
-            readiness.update(.failed("runtime_load"))
-            throw error
+            if loadTask?.generation == generation {
+                runtimeReady = false
+                loadTask = nil
+                readiness.update(.failed("runtime_load"))
+            }
+            throw sanitizedSenseVoiceError(error)
         }
         guard loadTask?.generation == generation else {
             if runtimeReady {
@@ -133,7 +134,11 @@ public actor SherpaOnnxSenseVoiceEngine: SenseVoiceEngine, SenseVoiceRuntimeRead
         guard let runtime else { throw SenseVoiceEngineError.unavailable }
         guard runtimeReady else { throw SenseVoiceEngineError.modelNotReady }
         let audio = try SenseVoicePCM16(samples: pcm16, sampleRate: sampleRate)
-        return try await runtime.transcribe(pcm16: audio.samples, sampleRate: 16_000)
+        do {
+            return try await runtime.transcribe(pcm16: audio.samples, sampleRate: 16_000)
+        } catch {
+            throw sanitizedSenseVoiceError(error)
+        }
     }
 }
 
@@ -176,6 +181,14 @@ public struct SenseVoiceBatchTranscriber: Sendable {
     }
 
     public func transcribe(audioFile: URL) async throws -> String {
+        do {
+            return try await transcribeFile(audioFile)
+        } catch {
+            throw sanitizedSenseVoiceError(error)
+        }
+    }
+
+    private func transcribeFile(_ audioFile: URL) async throws -> String {
         let file = try AVAudioFile(forReading: audioFile)
         let format = file.processingFormat
         let fileLength = file.length

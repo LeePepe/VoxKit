@@ -458,7 +458,7 @@ final class SenseVoiceTests: XCTestCase {
         for try await _ in session.events() {}
         let snapshot = try source.freezeQuickRecordingRelease()
         try await source.completeQuickRecordingRelease(snapshot)
-        XCTAssertEqual(local.quickReleaseCompletions, 0)
+        XCTAssertEqual(local.quickReleaseCompletions, 1) // Discarded during handoff.
         XCTAssertEqual(apple.quickReleaseCompletions, 1)
         XCTAssertEqual(apple.startCount, 1)
     }
@@ -472,7 +472,7 @@ final class SenseVoiceTests: XCTestCase {
         for try await _ in session.events() {}
         let snapshot = try source.freezeQuickRecordingRelease()
         try await source.completeQuickRecordingRelease(snapshot)
-        XCTAssertEqual(local.quickReleaseCompletions, 0)
+        XCTAssertEqual(local.quickReleaseCompletions, 1) // Discarded during handoff.
         XCTAssertEqual(apple.quickReleaseCompletions, 1)
         XCTAssertEqual(local.startCount, 1)
         XCTAssertEqual(apple.startCount, 1)
@@ -504,6 +504,7 @@ final class SenseVoiceTests: XCTestCase {
         let apple = LifecycleSpeechSource(session: appleSession, blocksStart: true)
         let arrival = AsyncStream<Void>.makeStream()
         let release = AsyncStream<Void>.makeStream()
+        let teardown = TeardownBarrier()
         let source = SenseVoiceAppleFallbackSource(
             local: local,
             apple: apple,
@@ -511,7 +512,8 @@ final class SenseVoiceTests: XCTestCase {
                 arrival.continuation.yield(())
                 var iterator = release.stream.makeAsyncIterator()
                 _ = await iterator.next()
-            }
+            },
+            didBeginTeardown: { teardown.enter() }
         )
         let session = try await source.startSession(language: Locale(identifier: "en-US"))
         let consumer = Task { for try await _ in session.events() {} }
@@ -520,25 +522,38 @@ final class SenseVoiceTests: XCTestCase {
         var arrivalIterator = arrival.stream.makeAsyncIterator()
         _ = await arrivalIterator.next()
         let stopper = Task { await session.stop() }
-        await localSession.waitForStopCount(2)
+        await teardown.wait()
         release.continuation.yield(())
         await stopper.value
         _ = try? await consumer.value
         XCTAssertEqual(apple.startCount, 0)
         XCTAssertEqual(appleSession.cancelCount, 0)
+        XCTAssertEqual(localSession.stopCount, 1)
     }
 
     func testFailedRecoveryClearsOwnershipForReadyLocalNewSession() async throws {
         let local = FakeSpeechSource(state: .ready, failureAfterPartial: true, emitPreviewBeforeFailure: false)
+        let secretURL = "https://example.invalid/secret-canary"
+        let transcript = "private transcript canary"
         let apple = FakeSpeechSource(state: .idle, failureAfterPartial: false,
-                                     startError: NSError(domain: "recovery", code: 1))
+                                     startError: NSError(domain: "recovery", code: 1, userInfo: [
+                                         NSURLErrorKey: URL(string: secretURL)!,
+                                         NSLocalizedDescriptionKey: transcript
+                                     ]))
         let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
         try source.prepareQuickRecording()
         let session = try await source.startSession(language: Locale(identifier: "en-US"))
         do {
             for try await _ in session.events() {}
+            XCTFail("Expected recovery failure")
         } catch {
-            XCTAssertEqual((error as NSError).domain, "recovery")
+            guard case .unavailable? = error as? SenseVoiceEngineError else {
+                return XCTFail("Expected sanitized unavailable error")
+            }
+            XCTAssertNotEqual((error as NSError).domain, "recovery")
+            let rendered = String(reflecting: error) + error.localizedDescription + String(reflecting: (error as NSError).userInfo)
+            XCTAssertFalse(rendered.contains(secretURL))
+            XCTAssertFalse(rendered.contains(transcript))
         }
         local.failureAfterPartial = false
         apple.startError = nil
@@ -578,6 +593,7 @@ final class SenseVoiceTests: XCTestCase {
         let apple = LifecycleSpeechSource(session: appleSession, blocksStart: true, ignoresCancellation: true)
         let hook = AsyncStream<Void>.makeStream()
         let proceed = AsyncStream<Void>.makeStream()
+        let teardown = TeardownBarrier()
         let source = SenseVoiceAppleFallbackSource(
             local: local,
             apple: apple,
@@ -585,7 +601,8 @@ final class SenseVoiceTests: XCTestCase {
                 hook.continuation.yield(())
                 var iterator = proceed.stream.makeAsyncIterator()
                 _ = await iterator.next()
-            }
+            },
+            didBeginTeardown: { teardown.enter() }
         )
         let session = try await source.startSession(language: Locale(identifier: "en-US"))
         let consumer = Task { for try await _ in session.events() {} }
@@ -597,7 +614,7 @@ final class SenseVoiceTests: XCTestCase {
         _ = await hookIterator.next()
 
         let stopper = Task { await session.stop() }
-        await localSession.waitForStopCount(2)
+        await teardown.wait()
         proceed.continuation.yield(())
         await stopper.value
         _ = try? await consumer.value
@@ -656,7 +673,7 @@ final class SenseVoiceTests: XCTestCase {
         let localSession = LifecycleSpeechSession()
         let local = LifecycleSpeechSource(session: localSession)
         let appleSession = LifecycleSpeechSession()
-        let apple = LifecycleSpeechSource(session: appleSession, blocksStart: true, ignoresCancellation: true)
+        let apple = AppleLifecycleSpeechSource(session: appleSession, blocksStart: true, ignoresCancellation: true)
         let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
         try source.prepareQuickRecording()
         let session = try await source.startSession(language: Locale(identifier: "en-US"))
@@ -668,18 +685,62 @@ final class SenseVoiceTests: XCTestCase {
         localSession.fail()
         await apple.waitForStart()
 
+        // Handoff discards the local quick recording, before the user releases Apple.
+        XCTAssertEqual(local.freezeCount, 1)
+        XCTAssertEqual(local.completedEligibility, [false])
+        XCTAssertEqual(apple.prepareCount, 1)
         let snapshot = try source.freezeQuickRecordingRelease()
-        XCTAssertEqual(local.freezeCount, 0)
+        XCTAssertTrue(snapshot.hasRecognizedSpeech)
+        XCTAssertEqual(local.freezeCount, 1)
         XCTAssertEqual(apple.freezeCount, 1)
         try await source.completeQuickRecordingRelease(snapshot)
-        XCTAssertEqual(local.completeCount, 0)
-        XCTAssertEqual(apple.completeCount, 1)
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.completeCount, 1)
+        XCTAssertEqual(apple.completedEligibility, [true])
 
-        let cancellation = Task { await session.cancel() }
+        let next = try await source.startSession(language: Locale(identifier: "en-US"))
+        XCTAssertEqual(local.startCount, 2)
+        XCTAssertEqual(apple.startCount, 1)
         await apple.waitForStartCancellation()
         apple.releaseBlockedStart()
-        await cancellation.value
         _ = try? await consumer.value
+        XCTAssertEqual(appleSession.cancelCount, 1)
+        await next.cancel()
+    }
+
+    func testOldStartupFailureDoesNotEraseNewPrepare() async throws {
+        let local = FakeSpeechSource(state: .idle, failureAfterPartial: false)
+        let apple = LifecycleSpeechSource(session: LifecycleSpeechSession(), blocksStart: true)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        let oldStart = Task { try await source.startSession(language: Locale(identifier: "en-US")) }
+        await apple.waitForStart()
+        local.setLoadingState(.ready)
+        try source.prepareQuickRecording()
+        apple.releaseBlockedStart(throwing: SenseVoiceEngineError.unavailable)
+        do {
+            _ = try await oldStart.value
+            XCTFail("Expected old startup to fail")
+        } catch {
+            guard case .unavailable? = error as? SenseVoiceEngineError else {
+                return XCTFail("Expected unavailable error")
+            }
+        }
+        let snapshot = try source.freezeQuickRecordingRelease()
+        XCTAssertFalse(snapshot.hasRecognizedSpeech)
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.quickReleaseCompletions, 1)
+    }
+
+    func testStrictProviderRequiresPreparationAndNonAppleCannotSupplyEligibility() async throws {
+        let local = LifecycleSpeechSource(session: LifecycleSpeechSession())
+        let apple = AppleLifecycleSpeechSource(session: LifecycleSpeechSession())
+        XCTAssertThrowsError(try apple.freezeQuickRecordingRelease())
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        try source.prepareQuickRecording()
+        let snapshot = try source.freezeQuickRecordingRelease()
+        XCTAssertFalse(snapshot.hasRecognizedSpeech)
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.completedEligibility, [false])
     }
 
     func testFallbackDisposalCancelsLateRecoverySession() async throws {

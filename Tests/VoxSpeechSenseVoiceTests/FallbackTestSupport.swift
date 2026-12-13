@@ -74,7 +74,18 @@ private final class FakeSpeechSession: SpeechSession, @unchecked Sendable {
 
 private struct TestFailure: Error {}
 
-final class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, QuickRecordingReleaseControlling, @unchecked Sendable {
+struct TeardownBarrier: Sendable {
+    private let signal = AsyncStream<Void>.makeStream()
+
+    func enter() { signal.continuation.yield(()) }
+
+    func wait() async {
+        var iterator = signal.stream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+}
+
+class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, QuickRecordingReleaseControlling, @unchecked Sendable {
     let session: LifecycleSpeechSession
     private let counters = Mutex((starts: 0, cancellations: 0))
     var startCount: Int { counters.withLock { $0.starts } }
@@ -82,6 +93,8 @@ final class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProvidi
     private(set) var prepareCount = 0
     private(set) var freezeCount = 0
     private(set) var completeCount = 0
+    private(set) var completedEligibility: [Bool] = []
+    private var preparedID: UUID?
     private let gate: Mutex<CheckedContinuation<any SpeechSession, Error>?>
     private let startSignal: AsyncStream<Void>.Continuation
     private let startStream: AsyncStream<Void>
@@ -117,7 +130,12 @@ final class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProvidi
         if blocksStart {
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
-                    gate.withLock { $0 = continuation }
+                    let cancelled = gate.withLock { slot in
+                        if Task.isCancelled && !ignoresCancellation { return true }
+                        slot = continuation
+                        return false
+                    }
+                    if cancelled { continuation.resume(throwing: CancellationError()) }
                     startSignal.yield(())
                 }
             } onCancel: {
@@ -143,22 +161,34 @@ final class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProvidi
         _ = await iterator.next()
     }
 
-    func releaseBlockedStart() {
+    func releaseBlockedStart(throwing error: Error? = nil) {
         let continuation = gate.withLock { value in
             defer { value = nil }
             return value
         }
-        continuation?.resume(returning: session)
+        if let error { continuation?.resume(throwing: error) }
+        else { continuation?.resume(returning: session) }
     }
-    func prepareQuickRecording() throws { prepareCount += 1 }
+    func prepareQuickRecording() throws {
+        prepareCount += 1
+        preparedID = UUID()
+    }
     func freezeQuickRecordingRelease() throws -> QuickRecordingReleaseSnapshot {
+        guard let preparedID else { throw QuickRecordingReleaseError.noPreparedSession }
         freezeCount += 1
-        return .init(sessionID: UUID(), hasRecognizedSpeech: true)
+        return .init(sessionID: preparedID, hasRecognizedSpeech: true)
     }
-    func completeQuickRecordingRelease(_ snapshot: QuickRecordingReleaseSnapshot) async throws { completeCount += 1 }
+    func completeQuickRecordingRelease(_ snapshot: QuickRecordingReleaseSnapshot) async throws {
+        guard snapshot.sessionID == preparedID else { throw QuickRecordingReleaseError.noPreparedSession }
+        preparedID = nil
+        completeCount += 1
+        completedEligibility.append(snapshot.hasRecognizedSpeech)
+    }
     var modelLoadingState: ModelLoadingState { .ready }
     func modelLoadingStates() -> AsyncStream<ModelLoadingState> { AsyncStream { $0.yield(.ready); $0.finish() } }
 }
+
+final class AppleLifecycleSpeechSource: LifecycleSpeechSource, AppleCallbackReleaseSource, @unchecked Sendable {}
 
 final class CaptureSwitchingSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, @unchecked Sendable {
     private let loadingState: Mutex<ModelLoadingState>
@@ -244,8 +274,6 @@ final class LifecycleSpeechSession: SpeechSession, @unchecked Sendable {
     private let state: Mutex<State>
     private let eventsSignal: AsyncStream<Void>.Continuation
     private let eventsStream: AsyncStream<Void>
-    private let stopSignal: AsyncStream<Int>.Continuation
-    private let stopStream: AsyncStream<Int>
     private let cancellationSignal: AsyncStream<Void>.Continuation
     private let cancellationStream: AsyncStream<Void>
 
@@ -254,9 +282,6 @@ final class LifecycleSpeechSession: SpeechSession, @unchecked Sendable {
         let pair = AsyncStream<Void>.makeStream()
         eventsSignal = pair.continuation
         eventsStream = pair.stream
-        let stop = AsyncStream<Int>.makeStream()
-        stopSignal = stop.continuation
-        stopStream = stop.stream
         let cancellation = AsyncStream<Void>.makeStream()
         cancellationSignal = cancellation.continuation
         cancellationStream = cancellation.stream
@@ -299,7 +324,6 @@ final class LifecycleSpeechSession: SpeechSession, @unchecked Sendable {
             result.0?.yield(.final(.init(text: "stop final", type: .final)))
         }
         result.0?.finish()
-        stopSignal.yield(state.withLock { $0.stopCount })
     }
     func cancel() async {
         let continuation = state.withLock { state in
@@ -314,14 +338,6 @@ final class LifecycleSpeechSession: SpeechSession, @unchecked Sendable {
     func waitForCancellation() async {
         var iterator = cancellationStream.makeAsyncIterator()
         _ = await iterator.next()
-    }
-
-    func waitForStopCount(_ expected: Int) async {
-        guard stopCount < expected else { return }
-        var iterator = stopStream.makeAsyncIterator()
-        while stopCount < expected {
-            guard await iterator.next() != nil else { return }
-        }
     }
 
     var stopCount: Int { state.withLock { $0.stopCount } }

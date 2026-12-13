@@ -3,48 +3,82 @@ import Synchronization
 import VoxCore
 import VoxSpeech
 
+internal func sanitizedSenseVoiceError(_ error: Error) -> Error {
+    switch error {
+    case is CancellationError, is SenseVoiceModelStoreError, is SenseVoiceEngineError, is VoxKitError:
+        return error
+    default:
+        return SenseVoiceEngineError.unavailable
+    }
+}
+
+// Only these adapters derive eligibility from HybridRecordingLifecycle.receiveApple.
+// Neither a transcription event nor an arbitrary injected provider is Apple evidence.
+protocol AppleCallbackReleaseSource: QuickRecordingReleaseControlling {}
+extension HybridWhisperTranscriber: AppleCallbackReleaseSource {}
+extension AppleSpeechTranscriber: AppleCallbackReleaseSource {}
+
 public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoadingStateProviding,
     QuickRecordingReleaseControlling, Sendable {
-    fileprivate enum Rail: Sendable { case local, apple }
+    private enum Rail { case local, apple }
+    private enum Phase { case preparing, prepared, starting, running, recovering, ended }
+    private struct Recording: Sendable {
+        let token = UUID()
+        var rail: Rail
+        var phase: Phase
+        var quick: (any QuickRecordingReleaseControlling)?
+        var appleEvidence = false
+        var freezing = false
+        var frozen: QuickRecordingReleaseSnapshot?
+        var session: (any SpeechSession)?
+        // The stream pump itself performs recovery, including the suspended Apple start.
+        var pump: Task<Void, Never>?
+    }
+    private struct Release: Sendable {
+        let snapshot: QuickRecordingReleaseSnapshot
+        let source: any QuickRecordingReleaseControlling
+        let providerSnapshot: QuickRecordingReleaseSnapshot?
+    }
+    private struct State: Sendable {
+        var current: Recording?
+        var releases: [UUID: Release] = [:]
+
+        mutating func retire(_ token: UUID) -> Recording? {
+            guard current?.token == token else { return nil }
+            defer { current = nil }
+            return current
+        }
+    }
+    private let state = Mutex(State())
     private let local: any SpeechSessionSource
     private let apple: any SpeechSessionSource
     private let localLoading: any ModelLoadingStateProviding
     private let beforeRecoveryStart: (@Sendable () async -> Void)?
     private let beforeRecoveryInstall: (@Sendable () async -> Void)?
-    private let rail = RailState()
+    private let didBeginTeardown: (@Sendable () -> Void)?
 
     public convenience init(local: any SpeechSessionSource, apple: any SpeechSessionSource,
-                             localLoading: (any ModelLoadingStateProviding)? = nil) {
-        self.init(local: local, apple: apple, localLoading: localLoading,
-                  beforeRecoveryInstall: nil)
+                            localLoading: (any ModelLoadingStateProviding)? = nil) {
+        self.init(local: local, apple: apple, localLoading: localLoading, beforeRecoveryInstall: nil)
     }
 
     package init(local: any SpeechSessionSource, apple: any SpeechSessionSource,
                  localLoading: (any ModelLoadingStateProviding)? = nil,
                  beforeRecoveryStart: (@Sendable () async -> Void)? = nil,
-                 beforeRecoveryInstall: (@Sendable () async -> Void)? = nil) {
+                 beforeRecoveryInstall: (@Sendable () async -> Void)? = nil,
+                 didBeginTeardown: (@Sendable () -> Void)? = nil) {
         self.local = local
         self.apple = apple
         self.localLoading = localLoading ?? (local as? any ModelLoadingStateProviding) ?? IdleModelLoadingState()
         self.beforeRecoveryStart = beforeRecoveryStart
         self.beforeRecoveryInstall = beforeRecoveryInstall
+        self.didBeginTeardown = didBeginTeardown
     }
 
-    private var preferredRail: Rail {
-        localLoading.modelLoadingState == .ready ? .local : .apple
-    }
-
-    private var activeSource: any SpeechSessionSource {
-        switch rail.activeRail(preferred: preferredRail) {
-        case .local: return local
-        case .apple: return apple
-        }
-    }
-
-    private func localSourceFailed(_ error: Error, selected: Rail) -> Bool {
-        selected == .local && !(error is CancellationError)
-    }
-
+    private var preferredRail: Rail { localLoading.modelLoadingState == .ready ? .local : .apple }
+    private var activeRail: Rail { state.withLock { $0.current?.rail } ?? preferredRail }
+    private func provider(_ rail: Rail) -> any SpeechSessionSource { rail == .local ? local : apple }
+    private var activeSource: any SpeechSessionSource { provider(activeRail) }
     public var providerKind: ASRProviderType { activeSource.providerKind }
     public var supportedLanguages: [Locale] { activeSource.supportedLanguages }
     public var isActive: Bool { activeSource.isActive }
@@ -52,304 +86,293 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     public var hasSpeechPermission: Bool { activeSource.hasSpeechPermission }
     public func requestMicrophonePermission() async -> Bool { await activeSource.requestMicrophonePermission() }
     public func requestSpeechPermission() async -> Bool { await activeSource.requestSpeechPermission() }
+    public var modelLoadingState: ModelLoadingState { localLoading.modelLoadingState }
+    public func modelLoadingStates() -> AsyncStream<ModelLoadingState> { localLoading.modelLoadingStates() }
     public func captureStates() -> AsyncStream<AudioCaptureState> {
-        forwardingStream(local: { self.local.captureStates() }, apple: { self.apple.captureStates() })
+        forwardingStream(local.captureStates(), apple.captureStates())
     }
-
     public func audioLevels() -> AsyncStream<Float> {
-        forwardingStream(local: { self.local.audioLevels() }, apple: { self.apple.audioLevels() })
+        forwardingStream(local.audioLevels(), apple.audioLevels())
     }
 
-    private func forwardingStream<Element: Sendable>(
-        local: @escaping @Sendable () -> AsyncStream<Element>,
-        apple: @escaping @Sendable () -> AsyncStream<Element>
-    ) -> AsyncStream<Element> {
+    private func forwardingStream<Element: Sendable>(_ local: AsyncStream<Element>,
+                                                     _ apple: AsyncStream<Element>) -> AsyncStream<Element> {
         let pair = AsyncStream<Element>.makeStream()
-        let rail = self.rail
-        let forwardingOwner = rail.beginForwarding()
-        let localLoading = self.localLoading
-        let preferred: @Sendable () -> Rail = {
-            localLoading.modelLoadingState == .ready ? .local : .apple
-        }
-        let continuation = pair.continuation
-        let localStream = local()
-        let appleStream = apple()
-        let taskBox = ForwardingTaskBox()
-        let task = Task {
+        let task = Task { [weak self] in
             await withTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    for await value in localStream {
-                        guard !Task.isCancelled else { return }
-                        if rail.activeRail(preferred: preferred()) == .local { continuation.yield(value) }
+                for (rail, stream) in [(Rail.local, local), (.apple, apple)] {
+                    group.addTask { [weak self] in
+                        for await value in stream {
+                            guard !Task.isCancelled, let self else { return }
+                            if self.activeRail == rail { pair.continuation.yield(value) }
+                        }
                     }
                 }
-                group.addTask {
-                    for await value in appleStream {
-                        guard !Task.isCancelled else { return }
-                        if rail.activeRail(preferred: preferred()) == .apple { continuation.yield(value) }
-                    }
-                }
-                await group.waitForAll()
             }
-            rail.clearForwardingIfCurrent(forwardingOwner)
-            continuation.finish()
+            pair.continuation.finish()
         }
-        taskBox.store(task)
-        pair.continuation.onTermination = { _ in taskBox.cancel() }
+        pair.continuation.onTermination = { _ in task.cancel() }
         return pair.stream
     }
 
-    public func startSession(language: Locale) async throws -> any SpeechSession {
-        let token = rail.sessionToken(preferred: preferredRail)
-        let selected = token.rail
-        let owner = token.owner
-        let generation = token.generation
-        let source: any SpeechSessionSource = selected == .local ? local : apple
-        rail.activate(selected, owner: owner)
-        do {
-            let session = try await source.startSession(language: language)
-            return FallbackSpeechSession(primary: session, primaryRail: selected, language: language, apple: apple,
-                                          rail: rail, owner: owner, generation: generation, beforeRecoveryStart: beforeRecoveryStart,
-                                          beforeRecoveryInstall: beforeRecoveryInstall)
-        } catch {
-            guard localSourceFailed(error, selected: selected) else {
-                rail.clearCurrent(owner: owner)
-                rail.clearPrepared(owner: owner, generation: generation)
-                throw error
+    // Never call a provider, resume a waiter, or cancel a task while holding the lifecycle lock.
+    private func replace(with next: Recording) throws {
+        let previous = try state.withLock { state -> Recording? in
+            guard state.current?.freezing != true, state.current?.phase != .preparing else {
+                throw QuickRecordingReleaseError.noPreparedSession
             }
-            guard rail.canMutate(owner: owner, generation: generation) else { throw error }
-            rail.transfer(from: .local, to: .apple)
-            rail.activate(.apple, owner: owner)
-            do {
-                let session = try await apple.startSession(language: language)
-                return FallbackSpeechSession(primary: session, primaryRail: .apple, language: language, apple: apple,
-                                              rail: rail, owner: owner, generation: generation, beforeRecoveryStart: beforeRecoveryStart,
-                                              beforeRecoveryInstall: beforeRecoveryInstall)
-            } catch {
-                rail.clearCurrent()
-                rail.clearPrepared()
-                throw error
-            }
+            let previous = state.current.flatMap { state.retire($0.token) }
+            state.current = next
+            return previous
         }
+        dispose(previous)
+    }
+
+    private func dispose(_ recording: Recording?) {
+        guard let recording else { return }
+        recording.pump?.cancel()
+        if let session = recording.session { Task { await session.cancel() } }
     }
 
     public func prepareQuickRecording() throws {
-        let owner = UUID()
         let selected = preferredRail
-        let source: (any QuickRecordingReleaseControlling)? = selected == .local
-            ? (local as? any QuickRecordingReleaseControlling)
-            : (apple as? any QuickRecordingReleaseControlling)
-        do {
-            try source?.prepareQuickRecording()
-        } catch {
-            rail.clearCurrent()
-            rail.clearPrepared()
-            throw error
+        guard let source = provider(selected) as? any QuickRecordingReleaseControlling else {
+            throw QuickRecordingReleaseError.unsupported
         }
-        _ = rail.prepare(selected, owner: owner)
+        let recording = Recording(rail: selected, phase: .preparing, quick: source)
+        try replace(with: recording)
+        do {
+            try source.prepareQuickRecording()
+            state.withLock { state in
+                if state.current?.token == recording.token { state.current?.phase = .prepared }
+            }
+        } catch {
+            dispose(state.withLock { $0.retire(recording.token) })
+            throw sanitizedSenseVoiceError(error)
+        }
     }
 
     public func freezeQuickRecordingRelease() throws -> QuickRecordingReleaseSnapshot {
-        try rail.freeze(
-            preferred: preferredRail,
-            local: local as? any QuickRecordingReleaseControlling,
-            apple: apple as? any QuickRecordingReleaseControlling
-        )
+        let current = try state.withLock { state -> Recording in
+            guard let current = state.current, current.quick != nil, !current.freezing else {
+                throw QuickRecordingReleaseError.noPreparedSession
+            }
+            if current.frozen == nil { state.current?.freezing = true }
+            return current
+        }
+        if let frozen = current.frozen { return frozen }
+        guard let source = current.quick else { throw QuickRecordingReleaseError.noPreparedSession }
+        // A release racing the handoff cannot wait for Apple startup or infer speech
+        // from local text. Only evidence already captured for this token survives.
+        let underlying: QuickRecordingReleaseSnapshot?
+        do {
+            underlying = current.phase == .preparing ? nil : try source.freezeQuickRecordingRelease()
+        } catch {
+            state.withLock { state in
+                if state.current?.token == current.token { state.current?.freezing = false }
+            }
+            throw sanitizedSenseVoiceError(error)
+        }
+        let evidence = current.appleEvidence || (source is any AppleCallbackReleaseSource && underlying?.hasRecognizedSpeech == true)
+        let snapshot = QuickRecordingReleaseSnapshot(sessionID: current.token, hasRecognizedSpeech: evidence)
+        try state.withLock { state in
+            guard state.current?.token == current.token else { throw CancellationError() }
+            state.current?.freezing = false
+            state.current?.frozen = snapshot
+            state.releases[current.token] = Release(snapshot: snapshot, source: source, providerSnapshot: underlying)
+        }
+        return snapshot
     }
 
     public func completeQuickRecordingRelease(_ snapshot: QuickRecordingReleaseSnapshot) async throws {
-        let recorded = rail.recorded(snapshot.sessionID)
-        let selected = recorded?.rail ?? rail.activeRail(preferred: preferredRail)
-        let source: (any QuickRecordingReleaseControlling)? = selected == .local
-            ? (local as? any QuickRecordingReleaseControlling)
-            : (apple as? any QuickRecordingReleaseControlling)
-        guard let source else { throw QuickRecordingReleaseError.unsupported }
-        defer {
-            rail.remove(snapshot.sessionID)
-            if let recorded,
-               rail.matchesRelease(owner: recorded.owner, generation: recorded.generation) {
-                rail.clearCurrent(owner: recorded.owner)
-                rail.clearPrepared(owner: recorded.owner)
+        let claim = state.withLock { state -> (Release, Recording?)? in
+            guard let release = state.releases[snapshot.sessionID],
+                  !snapshot.hasRecognizedSpeech || release.snapshot.hasRecognizedSpeech else { return nil }
+            state.releases.removeValue(forKey: snapshot.sessionID)
+            return (release, state.retire(snapshot.sessionID))
+        }
+        guard let (release, recording) = claim else { return }
+        // An installed stream can still drain its final. A pending recovery cannot install.
+        if recording?.phase == .recovering || recording?.phase == .preparing { recording?.pump?.cancel() }
+        guard let frozen = release.providerSnapshot else { return }
+        do {
+            try await release.source.completeQuickRecordingRelease(.init(sessionID: frozen.sessionID,
+                hasRecognizedSpeech: snapshot.hasRecognizedSpeech && frozen.hasRecognizedSpeech))
+        } catch {
+            dispose(recording)
+            throw sanitizedSenseVoiceError(error)
+        }
+    }
+
+    private func begin() throws -> Recording {
+        if let prepared = state.withLock({ state -> Recording? in
+            guard state.current?.phase == .prepared, state.current?.frozen == nil,
+                  state.current?.freezing == false else { return nil }
+            state.current?.phase = .starting
+            return state.current
+        }) { return prepared }
+        let recording = Recording(rail: preferredRail, phase: .starting)
+        try replace(with: recording)
+        return recording
+    }
+
+    public func startSession(language: Locale) async throws -> any SpeechSession {
+        let recording = try begin()
+        let token = recording.token
+        do {
+            try Task.checkCancellation()
+            var rail = recording.rail
+            let candidate: any SpeechSession
+            do {
+                candidate = try await provider(rail).startSession(language: language)
+            } catch {
+                guard rail == .local, !(error is CancellationError), !Task.isCancelled else { throw error }
+                try await switchToApple(token, recovery: false)
+                rail = .apple
+                candidate = try await apple.startSession(language: language)
             }
-        }
-        try await source.completeQuickRecordingRelease(snapshot)
-    }
-
-    public var modelLoadingState: ModelLoadingState { localLoading.modelLoadingState }
-    public func modelLoadingStates() -> AsyncStream<ModelLoadingState> { localLoading.modelLoadingStates() }
-}
-
-private final class RailState: Sendable {
-    private struct State: Sendable {
-        var current: SenseVoiceAppleFallbackSource.Rail?
-        var currentOwner: UUID?
-        var prepared: SenseVoiceAppleFallbackSource.Rail?
-        var recovering: SenseVoiceAppleFallbackSource.Rail?
-        var forwardingOwner: UUID?
-        var preparedOwner: UUID?
-        var generation: UInt64 = 0
-        var releases: [UUID: (rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID?, generation: UInt64)] = [:]
-    }
-    private let state = Mutex(State(current: nil, prepared: nil))
-
-    func activeRail(preferred: SenseVoiceAppleFallbackSource.Rail) -> SenseVoiceAppleFallbackSource.Rail {
-        state.withLock { state in state.current ?? state.prepared ?? preferred }
-    }
-
-    func sessionToken(preferred: SenseVoiceAppleFallbackSource.Rail) -> (rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID, generation: UInt64) {
-        state.withLock { state in
-            let selected = state.current ?? state.prepared ?? state.recovering ?? preferred
-            let owner = state.preparedOwner ?? state.currentOwner ?? UUID()
-            if state.prepared == selected { state.preparedOwner = owner }
-            return (selected, owner, state.generation)
+            guard install(candidate, token: token, rail: rail, expected: .starting) else {
+                await candidate.cancel()
+                throw CancellationError()
+            }
+            let pair = AsyncThrowingStream<TranscriptionEvent, Error>.makeStream()
+            let selected = rail
+            let pump = Task {
+                await forward(candidate, rail: selected, token: token, language: language, output: pair.continuation)
+            }
+            let accepted = state.withLock { state in
+                guard state.current?.token == token else { return false }
+                state.current?.pump = pump
+                return true
+            }
+            if !accepted { pump.cancel() }
+            return FallbackSpeechSession(source: self, token: token, stream: pair.stream, pump: pump)
+        } catch {
+            dispose(state.withLock { $0.retire(token) })
+            throw sanitizedSenseVoiceError(error)
         }
     }
 
-    func canMutate(owner: UUID, generation: UInt64) -> Bool {
+    // A candidate belongs to its caller until this transaction succeeds. After
+    // that only the transaction retiring the recording may dispose the session.
+    private func install(_ candidate: any SpeechSession, token: UUID, rail: Rail, expected: Phase) -> Bool {
         state.withLock { state in
-            state.generation == generation && (state.currentOwner == owner || state.preparedOwner == owner)
-        }
-    }
-
-    func activate(_ rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID? = nil) {
-        state.withLock { state in
-            state.current = rail
-            state.currentOwner = owner
-        }
-    }
-
-    func prepare(_ rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID? = nil) -> UInt64 {
-        state.withLock { state in
-            state.generation &+= 1
-            state.prepared = rail
-            state.preparedOwner = owner
-            state.current = rail
-            state.currentOwner = owner
-            return state.generation
-        }
-    }
-
-    func clearPrepared(owner: UUID? = nil, generation: UInt64? = nil) {
-        state.withLock { state in
-            if let owner { guard state.preparedOwner == owner else { return } }
-            if let generation { guard state.generation == generation else { return } }
-            state.prepared = nil
-            state.preparedOwner = nil
-            if state.recovering != nil, state.currentOwner == owner { state.recovering = nil }
-        }
-    }
-
-    func beginRecovery(from source: SenseVoiceAppleFallbackSource.Rail, to target: SenseVoiceAppleFallbackSource.Rail, owner: UUID, generation: UInt64) -> Bool {
-        state.withLock { state in
-            guard state.generation == generation,
-                  state.currentOwner == owner || state.preparedOwner == owner else { return false }
-            state.recovering = target
-            if state.current == source { state.current = target }
-            if state.prepared == source { state.prepared = target }
+            guard !Task.isCancelled, let current = state.current, current.token == token,
+                  current.phase == expected, current.rail == rail, current.frozen == nil, !current.freezing else { return false }
+            state.current?.session = candidate
+            state.current?.phase = .running
             return true
         }
     }
 
-    func finishRecovery(_ rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID, generation: UInt64) -> Bool {
+    private func switchToApple(_ token: UUID, recovery: Bool) async throws {
+        let prior = try state.withLock { state -> Recording in
+            guard !Task.isCancelled, let current = state.current, current.token == token,
+                  current.rail == .local, !current.freezing, current.frozen == nil else { throw CancellationError() }
+            state.current?.session = nil
+            state.current?.phase = .preparing
+            return current
+        }
+        let previous = try? prior.quick?.freezeQuickRecordingRelease()
+        let sticky = prior.quick is any AppleCallbackReleaseSource && previous?.hasRecognizedSpeech == true
         state.withLock { state in
-            guard state.generation == generation,
-                  state.currentOwner == owner || state.preparedOwner == owner else { return false }
-            if state.recovering == rail { state.recovering = nil }
-            state.current = rail
-            state.currentOwner = owner
+            if state.current?.token == token { state.current?.appleEvidence = sticky }
+        }
+        if let previous {
+            try await prior.quick?.completeQuickRecordingRelease(.init(sessionID: previous.sessionID, hasRecognizedSpeech: false))
+        }
+        await prior.session?.stop()
+        try Task.checkCancellation()
+        let quick = apple as? any QuickRecordingReleaseControlling
+        guard state.withLock({ $0.current?.token == token && $0.current?.frozen == nil && $0.current?.freezing == false }) else {
+            throw CancellationError()
+        }
+        if prior.quick != nil {
+            guard let quick else { throw QuickRecordingReleaseError.unsupported }
+            try quick.prepareQuickRecording()
+        }
+        let accepted = state.withLock { state in
+            guard state.current?.token == token, state.current?.frozen == nil, state.current?.freezing == false else { return false }
+            state.current?.rail = .apple
+            state.current?.quick = prior.quick == nil ? nil : quick
+            state.current?.phase = recovery ? .recovering : .starting
             return true
         }
-    }
-
-    func transfer(from source: SenseVoiceAppleFallbackSource.Rail, to target: SenseVoiceAppleFallbackSource.Rail) {
-        state.withLock { state in
-            if state.prepared == source { state.prepared = target }
-            if state.current == source { state.current = target }
-        }
-    }
-
-    func freeze(
-        preferred: SenseVoiceAppleFallbackSource.Rail,
-        local: (any QuickRecordingReleaseControlling)?,
-        apple: (any QuickRecordingReleaseControlling)?
-    ) throws -> QuickRecordingReleaseSnapshot {
-        try state.withLock { state in
-            let selected = state.current ?? state.prepared ?? state.recovering ?? preferred
-            let source = selected == .local ? local : apple
-            guard let source else { throw QuickRecordingReleaseError.unsupported }
-            let snapshot = try source.freezeQuickRecordingRelease()
-            state.releases[snapshot.sessionID] = (selected, state.currentOwner ?? state.preparedOwner, state.generation)
-            return snapshot
-        }
-    }
-
-    func record(_ id: UUID, rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID? = nil) {
-        state.withLock { $0.releases[id] = (rail, owner, $0.generation) }
-    }
-    func recorded(_ id: UUID) -> (rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID?, generation: UInt64)? {
-        state.withLock { $0.releases[id] }
-    }
-    func remove(_ id: UUID) { _ = state.withLock { $0.releases.removeValue(forKey: id) } }
-    func beginForwarding() -> UUID {
-        state.withLock { state in
-            let owner = UUID()
-            state.forwardingOwner = owner
-            return owner
-        }
-    }
-
-    func matchesRelease(owner: UUID?, generation: UInt64) -> Bool {
-        state.withLock { state in
-            state.generation == generation && (state.preparedOwner == owner || state.currentOwner == owner)
-        }
-    }
-
-    func clearForwardingIfCurrent(_ owner: UUID? = nil) {
-        state.withLock { state in
-            if let owner {
-                guard state.forwardingOwner == owner else { return }
+        if !accepted {
+            if prior.quick != nil, let frozen = try? quick?.freezeQuickRecordingRelease() {
+                try? await quick?.completeQuickRecordingRelease(.init(sessionID: frozen.sessionID, hasRecognizedSpeech: false))
             }
-            state.forwardingOwner = nil
+            throw CancellationError()
         }
     }
 
-    func clearCurrent(owner: UUID? = nil) {
-        state.withLock { state in
-            if let owner {
-                guard state.currentOwner == owner else { return }
+    private typealias Output = AsyncThrowingStream<TranscriptionEvent, Error>.Continuation
+    private func forward(_ primary: any SpeechSession, rail: Rail, token: UUID, language: Locale, output: Output) async {
+        var preview: TranscriptionResult?
+        do {
+            do {
+                for try await event in primary.events() {
+                    try Task.checkCancellation()
+                    if case .partial(let result) = event { preview = result }
+                    output.yield(event)
+                }
+            } catch {
+                guard rail == .local, !(error is CancellationError), !Task.isCancelled else { throw error }
+                if let preview, !preview.text.isEmpty {
+                    let session = state.withLock { state -> (any SpeechSession)? in
+                        guard state.current?.token == token else { return nil }
+                        defer { state.current?.session = nil }
+                        return state.current?.session
+                    }
+                    await session?.stop()
+                    output.yield(.final(.init(text: preview.text, type: .final, confidence: preview.confidence,
+                                              timestamp: Date(), locale: preview.locale)))
+                } else {
+                    try await switchToApple(token, recovery: true)
+                    await beforeRecoveryStart?()
+                    try Task.checkCancellation()
+                    guard state.withLock({ $0.current?.token == token && $0.current?.frozen == nil }) else {
+                        throw CancellationError()
+                    }
+                    let candidate = try await apple.startSession(language: language)
+                    await beforeRecoveryInstall?()
+                    guard install(candidate, token: token, rail: .apple, expected: .recovering) else {
+                        await candidate.cancel()
+                        throw CancellationError()
+                    }
+                    for try await event in candidate.events() {
+                        try Task.checkCancellation()
+                        output.yield(event)
+                    }
+                }
             }
-            state.current = nil
-            state.currentOwner = nil
-        }
-    }
-
-    func clearRecovery(_ rail: SenseVoiceAppleFallbackSource.Rail, owner: UUID, generation: UInt64) {
-        state.withLock { state in
-            if state.recovering == rail,
-               state.generation == generation,
-               state.currentOwner == owner || state.preparedOwner == owner {
-                state.recovering = nil
+            state.withLock { state in
+                guard state.current?.token == token else { return }
+                if state.current?.quick == nil { _ = state.retire(token) }
+                else {
+                    state.current?.phase = .ended
+                    state.current?.session = nil
+                    state.current?.pump = nil
+                }
             }
+            output.finish()
+        } catch {
+            let failed = state.withLock { $0.retire(token) }
+            await failed?.session?.cancel()
+            output.finish(throwing: sanitizedSenseVoiceError(error))
         }
     }
-}
 
-private func finishForwardingIfNeeded<Element>(_ remaining: borrowing Mutex<Int>, rail: RailState, owner: UUID, continuation: AsyncStream<Element>.Continuation) {
-    let last = remaining.withLock { count in
-        count -= 1
-        return count == 0
+    fileprivate func session(for token: UUID) -> (any SpeechSession)? {
+        state.withLock { $0.current?.token == token ? $0.current?.session : nil }
     }
-    if last {
-        rail.clearForwardingIfCurrent(owner)
-        continuation.finish()
+    fileprivate func abandon(_ token: UUID) { dispose(state.withLock { $0.retire(token) }) }
+    fileprivate func teardown(_ token: UUID, cancel: Bool) async {
+        guard let recording = state.withLock({ $0.retire(token) }) else { return }
+        didBeginTeardown?()
+        if cancel || recording.session == nil { recording.pump?.cancel() }
+        if cancel { await recording.session?.cancel() } else { await recording.session?.stop() }
     }
-}
-
-private final class ForwardingTaskBox: Sendable {
-    private let task = Mutex<[Task<Void, Never>]>([])
-
-    func store(_ value: Task<Void, Never>) { task.withLock { $0.append(value) } }
-    func cancel() { task.withLock { values in values.forEach { $0.cancel() } } }
 }
 
 private final class IdleModelLoadingState: ModelLoadingStateProviding, Sendable {
@@ -357,208 +380,29 @@ private final class IdleModelLoadingState: ModelLoadingStateProviding, Sendable 
     func modelLoadingStates() -> AsyncStream<ModelLoadingState> { AsyncStream { $0.yield(.idle); $0.finish() } }
 }
 
-private final class ActiveSpeechSession: Sendable {
-    private struct State: Sendable {
-        var session: (any SpeechSession)?
-        var tearingDown = false
+private final class FallbackSpeechSession: SpeechSession {
+    let source: SenseVoiceAppleFallbackSource
+    let token: UUID
+    let stream: AsyncThrowingStream<TranscriptionEvent, Error>
+    let pump: Task<Void, Never>
+    init(source: SenseVoiceAppleFallbackSource, token: UUID,
+         stream: AsyncThrowingStream<TranscriptionEvent, Error>, pump: Task<Void, Never>) {
+        self.source = source
+        self.token = token
+        self.stream = stream
+        self.pump = pump
     }
-    private let state: Mutex<State>
-
-    init(_ session: any SpeechSession) { state = Mutex(State(session: session)) }
-
-    func current() -> (any SpeechSession)? { state.withLock { $0.session } }
-    func isTearingDown() -> Bool { state.withLock { $0.tearingDown } }
-
-    func install(_ session: any SpeechSession) async -> Bool {
-        let accepted = state.withLock { state in
-            guard !state.tearingDown else { return false }
-            state.session = session
-            return true
-        }
-        if !accepted { await session.cancel() }
-        return accepted
-    }
-
-    func beginTeardown() -> (any SpeechSession)? {
-        state.withLock { state in
-            state.tearingDown = true
-            return state.session
-        }
-    }
-
-    func clear() { state.withLock { $0.session = nil } }
-}
-
-private final class RecoveryTaskState: Sendable {
-    private struct State: Sendable {
-        var task: Task<any SpeechSession, Error>?
-        var generation: UInt64 = 0
-        var cancellationRequested = false
-    }
-    private let state = Mutex(State(task: nil))
-
-    @discardableResult
-    func install(_ task: Task<any SpeechSession, Error>) -> UInt64 {
-        let result = state.withLock { state in
-            state.generation &+= 1
-            state.task = task
-            return (state.generation, state.cancellationRequested)
-        }
-        if result.1 { task.cancel() }
-        return result.0
-    }
-
-    func clear(ifGeneration generation: UInt64) {
-        state.withLock { state in
-            if state.generation == generation { state.task = nil }
-        }
-    }
-
-    deinit { cancel() }
-
-    @discardableResult
-    func cancel() -> Bool {
-        let task = state.withLock { state in
-            state.cancellationRequested = true
-            return state.task
-        }
-        task?.cancel()
-        return task != nil
-    }
-}
-
-private final class FallbackSpeechSession: SpeechSession, Sendable {
-    private let stream: AsyncThrowingStream<TranscriptionEvent, Error>
-    private let active: ActiveSpeechSession
-    private let task: Task<Void, Never>
-    private let recoveryTask: RecoveryTaskState
-    private let rail: RailState
-    private let owner: UUID
-    private let generation: UInt64
-    private let beforeRecoveryStart: (@Sendable () async -> Void)?
-    private let beforeRecoveryInstall: (@Sendable () async -> Void)?
-
-    init(primary: any SpeechSession, primaryRail: SenseVoiceAppleFallbackSource.Rail, language: Locale,
-         apple: any SpeechSessionSource, rail: RailState, owner: UUID, generation: UInt64,
-         beforeRecoveryStart: (@Sendable () async -> Void)? = nil,
-         beforeRecoveryInstall: (@Sendable () async -> Void)? = nil) {
-        let pair = AsyncThrowingStream<TranscriptionEvent, Error>.makeStream()
-        let active = ActiveSpeechSession(primary)
-        self.stream = pair.stream
-        self.active = active
-        self.recoveryTask = RecoveryTaskState()
-        self.rail = rail
-        self.owner = owner
-        self.generation = generation
-        self.beforeRecoveryStart = beforeRecoveryStart
-        self.beforeRecoveryInstall = beforeRecoveryInstall
-        let recoveryTask = self.recoveryTask
-        self.task = Task {
-            defer {
-                rail.clearRecovery(.apple, owner: owner, generation: generation)
-                rail.clearCurrent(owner: owner)
-            }
-            var latestPreview: TranscriptionResult?
-            do {
-                for try await event in primary.events() {
-                    if case .partial(let result) = event { latestPreview = result }
-                    pair.continuation.yield(event)
-                }
-                pair.continuation.finish()
-            } catch is CancellationError {
-                pair.continuation.finish(throwing: CancellationError())
-            } catch {
-                guard primaryRail == .local else {
-                    pair.continuation.finish(throwing: error)
-                    return
-                }
-                await primary.stop()
-                if Task.isCancelled { pair.continuation.finish(throwing: CancellationError()); return }
-                if let latestPreview, !latestPreview.text.isEmpty {
-                    pair.continuation.yield(.final(TranscriptionResult(
-                        text: latestPreview.text, type: .final, confidence: latestPreview.confidence,
-                        timestamp: Date(), locale: latestPreview.locale)))
-                    pair.continuation.finish()
-                    return
-                }
-                guard rail.beginRecovery(from: .local, to: .apple, owner: owner, generation: generation) else {
-                    pair.continuation.finish(throwing: CancellationError())
-                    return
-                }
-                do {
-                    if let beforeRecoveryStart { await beforeRecoveryStart() }
-                    if Task.isCancelled || active.isTearingDown() {
-                        pair.continuation.finish(throwing: CancellationError())
-                        return
-                    }
-                    var recoverySucceeded = false
-                    defer {
-                        if !recoverySucceeded { rail.clearPrepared(owner: owner, generation: generation) }
-                    }
-                    let recovery = Task { () throws -> any SpeechSession in
-                        let session = try await apple.startSession(language: language)
-                        if Task.isCancelled {
-                            await session.cancel()
-                            throw CancellationError()
-                        }
-                        return session
-                    }
-                    let recoveryGeneration = recoveryTask.install(recovery)
-                    let fallback: any SpeechSession
-                    do {
-                        fallback = try await recovery.value
-                    } catch {
-                        recoveryTask.clear(ifGeneration: recoveryGeneration)
-                        throw error
-                    }
-                    recoveryTask.clear(ifGeneration: recoveryGeneration)
-                    if Task.isCancelled { await fallback.cancel(); throw CancellationError() }
-                    if let beforeRecoveryInstall { await beforeRecoveryInstall() }
-                    guard await active.install(fallback) else {
-                        pair.continuation.finish()
-                        return
-                    }
-                    guard rail.finishRecovery(.apple, owner: owner, generation: generation) else {
-                        await fallback.cancel()
-                        pair.continuation.finish(throwing: CancellationError())
-                        return
-                    }
-                    recoverySucceeded = true
-                    if let latestPreview, !latestPreview.text.isEmpty {
-                        pair.continuation.yield(.partial(latestPreview))
-                    }
-                    for try await event in fallback.events() { pair.continuation.yield(event) }
-                    pair.continuation.finish()
-                } catch is CancellationError {
-                    pair.continuation.finish(throwing: CancellationError())
-                } catch { pair.continuation.finish(throwing: error) }
-            }
-        }
-    }
-
-    deinit {
-        recoveryTask.cancel()
-        task.cancel()
-    }
+    deinit { source.abandon(token); pump.cancel() }
     func events() -> AsyncThrowingStream<TranscriptionEvent, Error> { stream }
-    func pause() async { await active.current()?.pause() }
-    func resume() async { await active.current()?.resume() }
+    func pause() async { await source.session(for: token)?.pause() }
+    func resume() async { await source.session(for: token)?.resume() }
     func stop() async {
-        let session = active.beginTeardown()
-        await session?.stop()
-        let recoveryInFlight = recoveryTask.cancel()
-        if recoveryInFlight { task.cancel() }
-        await task.value
-        rail.clearPrepared(owner: owner, generation: generation)
-        active.clear()
+        await source.teardown(token, cancel: false)
+        await pump.value
     }
     func cancel() async {
-        let session = active.beginTeardown()
-        await session?.cancel()
-        recoveryTask.cancel()
-        task.cancel()
-        await task.value
-        rail.clearPrepared(owner: owner, generation: generation)
-        active.clear()
+        await source.teardown(token, cancel: true)
+        pump.cancel()
+        await pump.value
     }
 }

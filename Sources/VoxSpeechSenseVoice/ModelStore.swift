@@ -258,7 +258,7 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
             throw CancellationError()
         } catch {
             if owner { publishState(.failed("model_preparation")) }
-            throw error
+            throw sanitizedSenseVoiceError(error)
         }
     }
 
