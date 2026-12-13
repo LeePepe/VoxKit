@@ -46,7 +46,7 @@ package final class SpeechSessionRelay: Sendable {
 
 package protocol SessionDriving: SpeechSessionSource {
     var sessionRelay: SpeechSessionRelay { get }
-    var sessionFinalizationPolicy: SpeechFinalizationPolicy { get }
+    func sessionFinalizationPolicy(for id: UUID) -> SpeechFinalizationPolicy
     func bindSessionID(_ id: UUID)
     func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID)
     var finishesRelayOnStopReturn: Bool { get }
@@ -59,8 +59,8 @@ package protocol SessionDriving: SpeechSessionSource {
 }
 
 extension SessionDriving {
+    package func sessionFinalizationPolicy(for id: UUID) -> SpeechFinalizationPolicy { .directAppleFallback }
     package func bindSessionID(_ id: UUID) {}
-    package var sessionFinalizationPolicy: SpeechFinalizationPolicy { .directAppleFallback }
     package func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) {}
     package var finishesRelayOnStopReturn: Bool { false }
     package func captureDeviceStates() -> AsyncStream<AudioCaptureState> { captureStates() }
@@ -118,7 +118,7 @@ private final class DrivenSpeechSession: SpeechSession {
         }
     }
     deinit { levels.cancel(); interruptions.cancel() }
-    var finalizationPolicy: SpeechFinalizationPolicy { source.sessionFinalizationPolicy }
+    var finalizationPolicy: SpeechFinalizationPolicy { source.sessionFinalizationPolicy(for: id) }
     func updateFinalizationPolicy(_ policy: SpeechFinalizationPolicy) { source.setSessionFinalizationPolicy(policy, id: id) }
     func events() -> AsyncThrowingStream<TranscriptionEvent, Error> { stream }
     func pause() async { if source.sessionRelay.isCurrent(id) { await source.pause() } }

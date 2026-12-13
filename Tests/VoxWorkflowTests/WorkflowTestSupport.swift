@@ -67,6 +67,21 @@ struct WorkflowSession: SpeechSession {
     func cancel() async {}
 }
 
+final class CountingWorkflowSession: SpeechSession, Sendable {
+    private let policyUpdates = Mutex(0)
+
+    var updateCount: Int { policyUpdates.withLock { $0 } }
+    var finalizationPolicy: SpeechFinalizationPolicy { .directAppleFallback }
+    func updateFinalizationPolicy(_ policy: SpeechFinalizationPolicy) {
+        policyUpdates.withLock { $0 += 1 }
+    }
+    func events() -> AsyncThrowingStream<TranscriptionEvent, Error> { AsyncThrowingStream { $0.finish() } }
+    func pause() async {}
+    func resume() async {}
+    func stop() async {}
+    func cancel() async {}
+}
+
 final class WorkflowSource: SpeechSessionSource, Sendable {
     let text: String
     let fails: Bool

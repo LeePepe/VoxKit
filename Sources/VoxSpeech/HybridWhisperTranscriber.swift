@@ -27,7 +27,6 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
     private let stateMutex = Mutex(State())
     private struct RelayBindingState: Sendable { var relayID: UUID? }
     private let relayBindingMutex = Mutex(RelayBindingState())
-    private let finalizationPolicyMutex = Mutex(SpeechFinalizationPolicy.directAppleFallback)
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest? {
         get { stateMutex.withLock { $0.recognitionRequest } }
         set { stateMutex.withLock { $0.recognitionRequest = newValue } }
@@ -122,22 +121,18 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
 
 extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving, MultiRecognizerSpeechSource {
 
-    package var sessionFinalizationPolicy: SpeechFinalizationPolicy { finalizationPolicyMutex.withLock { $0 } }
+    package func sessionFinalizationPolicy(for id: UUID) -> SpeechFinalizationPolicy {
+        recording.session(forRelay: id)?.finalizationPolicy ?? .directAppleFallback
+    }
     package func bindSessionID(_ id: UUID) { relayBindingMutex.withLock { $0.relayID = id } }
     public func updateFinalizationPolicy(_ policy: SpeechFinalizationPolicy) {
         let relayID = relayBindingMutex.withLock { $0.relayID }
-        guard let relayID, recording.setFinalizationPolicyForRelay(policy, relayID: relayID) else { return }
-        finalizationPolicyMutex.withLock { $0 = policy }
+        guard let relayID else { return }
+        _ = recording.setFinalizationPolicyForRelay(policy, relayID: relayID)
     }
     package func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) {
-        guard recording.setFinalizationPolicyForRelay(policy, relayID: id) else { return }
-        relayBindingMutex.withLock { state in
-            guard state.relayID == id else { return }
-            finalizationPolicyMutex.withLock { $0 = policy }
-        }
+        _ = recording.setFinalizationPolicyForRelay(policy, relayID: id)
     }
-    package func setCurrentFinalizationPolicy(_ policy: SpeechFinalizationPolicy) { recording.setCurrentFinalizationPolicy(policy) }
-
     public var isSpeechAvailable: Bool { hasSpeechPermission && speechRecognizerProvider.isAvailable }
     public var providerKind: ASRProviderType { .whisper }
     public var supportedLanguages: [Locale] { SFSpeechRecognizer.supportedLocales().map { $0 } }
@@ -181,7 +176,6 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
         catch {
             if let snapshot = recording.session(id) { try? await discardRecording(snapshot) }
             recording.complete(id)
-            finalizationPolicyMutex.withLock { $0 = .directAppleFallback }
             throw error
         }
     }
@@ -268,24 +262,21 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
         defer { sessionRelay.finish() }
 
         switch recording.requestStop() {
-        case .none: finalizationPolicyMutex.withLock { $0 = .directAppleFallback }; return
+        case .none: return
         case .cancelStart(let session):
             await session.realtime?.cancel()
             await recording.waitForCleanup(session.id)
-            finalizationPolicyMutex.withLock { $0 = .directAppleFallback }
         case .finish(let session):
             await finishRecording(session)
         case .discard(let session):
             try? await discardRecording(session)
             recording.complete(session.id)
-            finalizationPolicyMutex.withLock { $0 = .directAppleFallback }
         }
     }
 
     private func finishRecording(_ snapshot: HybridRecordingLifecycle.Session) async {
         defer {
             recording.complete(snapshot.id)
-            finalizationPolicyMutex.withLock { $0 = .directAppleFallback }
         }
         if let sessionEffects { sessionEffects.endAppleAudio() }
         else { recognitionRequest?.endAudio() }

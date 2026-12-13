@@ -122,6 +122,18 @@ final class SpeechSessionContractTests: XCTestCase {
         XCTAssertFalse(source.isActive)
     }
 
+    func testSupersededSessionReadsDirectFinalizationPolicyInsteadOfGlobalPolicy() async throws {
+        let source = SessionContractSource()
+        let first = try await source.startSession(language: .current)
+        first.updateFinalizationPolicy(.workflowBatchOwned)
+        XCTAssertEqual(first.finalizationPolicy, .workflowBatchOwned)
+
+        let second = try await source.startSession(language: .current)
+        XCTAssertEqual(first.finalizationPolicy, .directAppleFallback)
+        XCTAssertEqual(second.finalizationPolicy, .directAppleFallback)
+        await second.cancel()
+    }
+
     func testDeniedMicrophonePermissionFailsBeforeAudioSessionOrDiskSetup() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let recorder = MicrophoneRecorder(authorizationProvider: DeniedMicrophoneAuthorization(),
@@ -151,11 +163,28 @@ private final class SessionContractSource: SessionDriving {
     let levels = AsyncValueRelay<Float>(0)
     let deviceStates = AsyncValueRelay<AudioCaptureState>(.idle)
     let operations = Mutex<[String]>([])
+    private struct PolicyState {
+        var currentID: UUID?
+        var policy = SpeechFinalizationPolicy.directAppleFallback
+    }
+    private let policyState = Mutex(PolicyState())
     private let capture = AsyncValueRelay<AudioCaptureState>(.idle)
     var providerKind: ASRProviderType { .custom }
     var finishesRelayOnStopReturn: Bool { true }
     var supportedLanguages: [Locale] { [.current] }
     var isActive: Bool { capture.value == .recording }
+    func sessionFinalizationPolicy(for id: UUID) -> SpeechFinalizationPolicy {
+        policyState.withLock { $0.currentID == id ? $0.policy : .directAppleFallback }
+    }
+    func bindSessionID(_ id: UUID) {
+        policyState.withLock { $0.currentID = id; $0.policy = .directAppleFallback }
+    }
+    func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) {
+        policyState.withLock {
+            guard $0.currentID == id else { return }
+            $0.policy = policy
+        }
+    }
     var hasMicrophonePermission: Bool { true }
     var hasSpeechPermission: Bool { true }
     func requestMicrophonePermission() async -> Bool { true }
