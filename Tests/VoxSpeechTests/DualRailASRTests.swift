@@ -107,9 +107,43 @@ final class DualRailASRTests: XCTestCase {
         let openAI = OpenAIRealtimeAdapter(configuration: config)
         XCTAssertEqual(openAI.targetSampleRate, 24_000)
         XCTAssertTrue(try openAI.openFrames(language: "en", hints: .init(hotwords: ["VoxKit"])).first!.isText)
-        let volc = VolcengineSeedASRAdapter(appKey: "app", accessToken: "token")
+        if case let .text(appendData) = openAI.audioFrame(Data([1, 2, 3, 4]), sequence: 7) {
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: appendData) as? [String: Any])
+            XCTAssertEqual(Set(object.keys), ["type", "audio"])
+            XCTAssertEqual(object["type"] as? String, "input_audio_buffer.append")
+            XCTAssertNil(object["sequence"])
+        } else {
+            XCTFail("Expected text frame for OpenAI audio append")
+        }
+
+        let volc = VolcengineSeedASRAdapter(appKey: "app", accessToken: "token", useGzip: true)
         XCTAssertEqual(volc.targetSampleRate, 16_000)
-        XCTAssertEqual(try volc.openFrames(language: "zh", hints: .init(recentContext: "ctx")).count, 1)
+        let volcOpen = try volc.openFrames(language: "zh", hints: .init(recentContext: "ctx"))
+        XCTAssertEqual(volcOpen.count, 1)
+        if case let .binary(openPacket) = volcOpen[0] {
+            XCTAssertGreaterThanOrEqual(openPacket.count, 8)
+            XCTAssertEqual(Array(openPacket.prefix(4)), [0x11, 0x10, 0x11, 0x00])
+            let payloadLength = openPacket[4..<8].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            XCTAssertEqual(Int(payloadLength), openPacket.count - 8)
+        } else {
+            XCTFail("Expected binary SAUC open frame")
+        }
+        if case let .binary(audioPacket) = volc.audioFrame(Data([1, 2, 3, 4]), sequence: 1) {
+            XCTAssertGreaterThanOrEqual(audioPacket.count, 8)
+            XCTAssertEqual(Array(audioPacket.prefix(4)), [0x11, 0x20, 0x01, 0x00])
+            let payloadLength = audioPacket[4..<8].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            XCTAssertEqual(Int(payloadLength), audioPacket.count - 8)
+        } else {
+            XCTFail("Expected binary SAUC audio frame")
+        }
+        let volcCommit = volc.commitFrames()
+        XCTAssertEqual(volcCommit.count, 1)
+        if case let .binary(commitPacket) = volcCommit[0] {
+            XCTAssertEqual(Array(commitPacket), [0x11, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        } else {
+            XCTFail("Expected binary SAUC commit frame")
+        }
+
         let qwen = Qwen3RealtimeASRAdapter()
         XCTAssertEqual(qwen.targetSampleRate, 16_000)
         let eleven = ElevenLabsScribeAdapter(version: "scribe_v3_realtime")
@@ -400,6 +434,59 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertEqual(attempts.cancelCount(for: .azureRealtime), 0)
     }
 
+    func testHybridTranscriberClearsStaleAppleEvidenceBetweenCalls() async throws {
+        let attempts = AttemptRegistry()
+        let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime], health: ProviderHealthTracker(),
+                                             hedgeDelay: .seconds(5)) { provider in
+            RecordingAttempt(provider: provider, registry: attempts, result: "cloud transcript")
+        }
+        let fallback = CountingFallback()
+        let transcriber = HybridRealtimeTranscriber(runner: runner, fallback: fallback)
+
+        await transcriber.receiveApple(.init(text: "hello", type: .partial))
+        let first = await transcriber.transcribe(language: .current, audio: [Data([1, 2])])
+        XCTAssertEqual(first, .init(text: "cloud transcript", source: .primaryRealtime))
+        XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 1)
+        XCTAssertEqual(fallback.calls, 0)
+
+        let second = await transcriber.transcribe(language: .current, audio: [Data([3, 4])])
+        XCTAssertNil(second)
+        XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 1)
+        XCTAssertEqual(fallback.calls, 0)
+    }
+
+    func testHedgeRunnerIsolatesProviderLocalCancellationError() async throws {
+        let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime, .azureRealtime],
+                                             health: ProviderHealthTracker(),
+                                             hedgeDelay: .zero) { provider in
+            if provider == .openAIRealtime {
+                return LocalCancellingAttempt()
+            }
+            return RecordingAttempt(provider: provider, registry: AttemptRegistry(), result: "healthy-backup")
+        }
+        let result = try await runner.runResult(language: "en", audio: [Data([1, 2])])
+        XCTAssertEqual(result, .init(provider: .azureRealtime, text: "healthy-backup"))
+    }
+
+    func testReplayBufferIgnoresEmptyChunks() {
+        let replay = RingAudioReplayBuffer(seconds: 1, sampleRate: 10, channels: 1)
+        for _ in 0..<5 {
+            XCTAssertEqual(replay.append(Data()), 0)
+        }
+        XCTAssertEqual(replay.count, 0)
+        XCTAssertEqual(replay.bufferedBytes, 0)
+        XCTAssertEqual(replay.nextSequence, 0)
+    }
+}
+
+private struct LocalCancellingAttempt: RealtimeASRAttempt {
+    func start(language: String) async throws { throw CancellationError() }
+    func send(_ pcm: Data) async throws {}
+    func send(_ pcm: Data, sequence: UInt64) async throws {}
+    func finish() async throws -> String { throw CancellationError() }
+    func cancel() async {}
+}
+
 private struct CancellationAwareAttempt: RealtimeASRAttempt {
     let entered = RailBarrier(), blocked = RailBarrier()
     func start(language: String) async throws {}
@@ -421,12 +508,11 @@ private final class CountingFallback: HybridBatchFallback, @unchecked Sendable {
 }
 
 private struct FailingAttempt: RealtimeASRAttempt {
-        func start(language: String) async throws { throw RealtimeTranscriptionError.connectionFailed }
-        func send(_ pcm: Data) async throws {}
-        func send(_ pcm: Data, sequence: UInt64) async throws {}
-        func finish() async throws -> String { throw RealtimeTranscriptionError.connectionFailed }
-        func cancel() async {}
-    }
+    func start(language: String) async throws { throw RealtimeTranscriptionError.connectionFailed }
+    func send(_ pcm: Data) async throws {}
+    func send(_ pcm: Data, sequence: UInt64) async throws {}
+    func finish() async throws -> String { throw RealtimeTranscriptionError.connectionFailed }
+    func cancel() async {}
 }
 
 private final class TestDate: @unchecked Sendable {

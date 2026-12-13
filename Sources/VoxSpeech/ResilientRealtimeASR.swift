@@ -36,6 +36,7 @@ public final class RingAudioReplayBuffer: Sendable {
     @discardableResult
     public func append(_ pcm: Data) -> UInt64 {
         state.withLock { s in
+            guard !pcm.isEmpty else { return s.next }
             let sequence = s.next
             s.next += 1
             s.chunks.append(.init(sequence: sequence, pcm: pcm))
@@ -256,7 +257,7 @@ public actor RotatingRealtimeSession {
     private func deliver(_ chunk: ReplayAudioChunk, to id: UUID) async throws {
         try checkLive()
         guard let attempt = attempts[id], attempt.liveHealthy, attempt.nextToSend == chunk.sequence else {
-            throw RealtimeTranscriptionError.replayGap
+            throw RealtimeTranscriptionError.protocolRejected
         }
         try await attempt.transport.send(chunk.pcm, sequence: chunk.sequence)
         try checkLive()
@@ -266,12 +267,12 @@ public actor RotatingRealtimeSession {
 
     private func catchUp(_ id: UUID, through watermark: UInt64) async throws {
         guard let cursor = attempts[id]?.nextToSend, replay.canResumeFrom(cursor) else {
-            throw RealtimeTranscriptionError.replayGap
+            throw RealtimeTranscriptionError.protocolRejected
         }
         for chunk in replay.replay(from: cursor) where chunk.sequence < watermark {
             try await deliver(chunk, to: id)
         }
-        guard attempts[id]?.nextToSend == watermark else { throw RealtimeTranscriptionError.replayGap }
+        guard attempts[id]?.nextToSend == watermark else { throw RealtimeTranscriptionError.protocolRejected }
     }
 
     // The standby has one cursor and at most one writer. A slow standby never gates a healthy finish.
@@ -527,9 +528,11 @@ public struct HedgedRealtimeASRRunner: Sendable {
         try Task.checkCancellation()
         let attempts = providers.map(factory)
         let cleanup = HedgeCleanup()
-        for pcm in audio { replay.append(pcm) }
+        let nonEmptyAudio = audio.filter { !$0.isEmpty }
+        for pcm in nonEmptyAudio { replay.append(pcm) }
+        enum Outcome: Sendable { case win(HedgedRealtimeResult), cancelled, failed }
         return try await withTaskCancellationHandler {
-            try await withThrowingTaskGroup(of: HedgedRealtimeResult?.self) { group in
+            try await withThrowingTaskGroup(of: Outcome.self) { group in
                 for (index, provider) in providers.enumerated() {
                     let attempt = attempts[index]
                     group.addTask {
@@ -537,29 +540,38 @@ public struct HedgedRealtimeASRRunner: Sendable {
                             if index > 0, hedgeDelay > .zero { try await clock.sleep(hedgeDelay) }
                             try Task.checkCancellation()
                             try await attempt.start(language: language)
-                            for (sequence, pcm) in audio.enumerated() {
+                            for (sequence, pcm) in nonEmptyAudio.enumerated() {
                                 try Task.checkCancellation()
                                 try await attempt.send(pcm, sequence: UInt64(sequence))
                             }
                             try Task.checkCancellation()
-                            return .init(provider: provider, text: try await attempt.finish())
+                            return .win(.init(provider: provider, text: try await attempt.finish()))
                         } catch {
-                            if isASRCancellation(error) { throw CancellationError() }
+                            if Task.isCancelled { throw CancellationError() }
                             await health.recordFailure(for: provider)
-                            return nil
+                            return isASRCancellation(error) ? .cancelled : .failed
                         }
                     }
                 }
                 do {
+                    var sawCancellation = false
+                    var sawNonCancellationFailure = false
                     while let outcome = try await group.next() {
-                        guard let winner = outcome else { continue }
-                        group.cancelAll()
-                        await cleanup.close(attempts)
-                        try Task.checkCancellation()
-                        replay.confirmThroughLatest()
-                        await health.recordSuccess(for: winner.provider)
-                        return winner
+                        switch outcome {
+                        case .win(let winner):
+                            group.cancelAll()
+                            await cleanup.close(attempts)
+                            try Task.checkCancellation()
+                            replay.confirmThroughLatest()
+                            await health.recordSuccess(for: winner.provider)
+                            return winner
+                        case .cancelled:
+                            sawCancellation = true
+                        case .failed:
+                            sawNonCancellationFailure = true
+                        }
                     }
+                    if sawCancellation && !sawNonCancellationFailure { throw CancellationError() }
                     throw RealtimeTranscriptionError.connectionFailed
                 } catch {
                     group.cancelAll()
@@ -599,7 +611,10 @@ public actor HybridRealtimeTranscriber {
     }
     public func transcribe(language: Locale, audio: [Data]) async -> HybridRealtimeTranscriptionResult? {
         guard hasRecognizedSpeech, !rightRailCancelled, !Task.isCancelled, inFlight == nil else { return nil }
-        let task = Task { [runner, fallback, appleText] () -> HybridRealtimeTranscriptionResult? in
+        let capturedApple = appleText
+        appleText = ""
+        cloudText = ""
+        let task = Task { [runner, fallback, capturedApple] () -> HybridRealtimeTranscriptionResult? in
             do {
                 let result = try await runner.runResult(language: language.identifier, audio: audio)
                 let source: HybridRealtimeTranscriptionResult.Source = result.provider == .openAIRealtime ? .primaryRealtime : .secondaryRealtime
@@ -614,7 +629,7 @@ public actor HybridRealtimeTranscriber {
                     } catch { if isASRCancellation(error) { return nil } }
                 }
                 guard !Task.isCancelled else { return nil }
-                return .init(text: appleText, source: .appleFinal)
+                return .init(text: capturedApple, source: .appleFinal)
             }
         }
         inFlight = task

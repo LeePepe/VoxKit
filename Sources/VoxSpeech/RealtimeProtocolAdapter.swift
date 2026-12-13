@@ -119,7 +119,7 @@ public struct OpenAIRealtimeAdapter: RealtimeProtocolAdapter {
     }
 
     public func audioFrame(_ pcm16: Data, sequence: UInt64) -> RealtimeWireFrame {
-        .text((try? jsonData(["type": "input_audio_buffer.append", "audio": pcm16.base64EncodedString(), "sequence": sequence])) ?? Data())
+        .text((try? jsonData(["type": "input_audio_buffer.append", "audio": pcm16.base64EncodedString()])) ?? Data())
     }
 
     public func commitFrames() -> [RealtimeWireFrame] {
@@ -141,16 +141,34 @@ public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter {
     }
     public func openFrames(language: String, hints: RealtimeProviderHints = .init()) throws -> [RealtimeWireFrame] {
         let context = hints.recentContext.map { ["corpus.context": $0] } ?? [:]
-        return [.text(try jsonData(["type": "start", "language": language, "format": "pcm", "codec": useGzip ? "gzip" : "raw", "app": ["app_key": appKey, "access_token": accessToken], "context": context]))]
+        let json = try jsonData(["type": "start", "language": language, "format": "pcm", "codec": useGzip ? "gzip" : "raw", "app": ["app_key": appKey, "access_token": accessToken], "context": context])
+        let payload = useGzip ? gzip(json) : json
+        return [.binary(saucPacket(messageType: 0x1, flags: 0x0, serialization: 0x1, compression: useGzip ? 0x1 : 0x0, payload: payload))]
     }
     public func audioFrame(_ pcm16: Data) -> RealtimeWireFrame {
         audioFrame(pcm16, sequence: 0)
     }
     public func audioFrame(_ pcm16: Data, sequence: UInt64) -> RealtimeWireFrame {
-        .binary(useGzip ? gzip(pcm16) : pcm16)
+        let payload = useGzip ? gzip(pcm16) : pcm16
+        return .binary(saucPacket(messageType: 0x2, flags: 0x0, serialization: 0x0, compression: useGzip ? 0x1 : 0x0, payload: payload))
     }
-    public func commitFrames() -> [RealtimeWireFrame] { [.text(Data(#"{"type":"finish"}"#.utf8))] }
+    public func commitFrames() -> [RealtimeWireFrame] {
+        [.binary(saucPacket(messageType: 0x2, flags: 0x2, serialization: 0x0, compression: 0x0, payload: Data()))]
+    }
     public func parse(_ frame: Data) throws -> RealtimeProtocolEvent? { try parseGeneric(frame) }
+
+    private func saucPacket(messageType: UInt8, flags: UInt8, serialization: UInt8, compression: UInt8, payload: Data) -> Data {
+        var packet = Data([
+            0x11,
+            (messageType << 4) | (flags & 0x0F),
+            (serialization << 4) | (compression & 0x0F),
+            0x00
+        ])
+        var length = UInt32(payload.count).bigEndian
+        withUnsafeBytes(of: &length) { packet.append(contentsOf: $0) }
+        packet.append(payload)
+        return packet
+    }
 }
 
 public struct Qwen3RealtimeASRAdapter: RealtimeProtocolAdapter {
