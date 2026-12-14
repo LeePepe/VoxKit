@@ -942,6 +942,109 @@ final class SenseVoiceTests: XCTestCase {
         }
         XCTAssertEqual(localSession.stopCount + localSession.cancelCount, 1)
         XCTAssertEqual(apple.startCount, 0)
+        XCTAssertEqual(apple.prepareCount, apple.completeCount)
+    }
+
+    func testFreezeConcurrentWithSwitchToAppleRejectsInsteadOfDroppingEvidence() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = AppleLifecycleSpeechSource(session: localSession)
+        local.freezeHasRecognizedSpeech = true
+        let appleSession = LifecycleSpeechSession()
+        let apple = AppleLifecycleSpeechSource(session: appleSession)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        let freezeRejectedDuringSwitch = Mutex(false)
+        local.onFreeze = { [weak source] in
+            guard let source else { return }
+            do {
+                _ = try source.freezeQuickRecordingRelease()
+            } catch QuickRecordingReleaseError.noPreparedSession {
+                freezeRejectedDuringSwitch.withLock { $0 = true }
+            } catch {}
+        }
+
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let consumer = Task {
+            for try await _ in session.events() {}
+        }
+        await localSession.waitForEvents()
+        localSession.fail()
+        await appleSession.waitForEvents()
+
+        XCTAssertTrue(freezeRejectedDuringSwitch.withLock { $0 })
+        let snapshot = try source.freezeQuickRecordingRelease()
+        XCTAssertTrue(snapshot.hasRecognizedSpeech)
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.completeCount, 1)
+        XCTAssertEqual(apple.completeCount, 1)
+        await session.cancel()
+        _ = try? await consumer.value
+    }
+
+    func testTeardownDuringSwitchToAppleCompletesPendingSwitchRelease() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = AppleLifecycleSpeechSource(session: localSession)
+        let appleSession = LifecycleSpeechSession()
+        let apple = AppleLifecycleSpeechSource(session: appleSession)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        let stopEntered = AsyncStream<Void>.makeStream()
+        localSession.setOnStop { stopEntered.continuation.yield(()) }
+
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let consumer = Task {
+            for try await _ in session.events() {}
+        }
+        await localSession.waitForEvents()
+        localSession.fail()
+
+        var stopIterator = stopEntered.stream.makeAsyncIterator()
+        _ = await stopIterator.next()
+        await session.cancel()
+        _ = try? await consumer.value
+
+        XCTAssertEqual(local.completeCount, 1)
+        XCTAssertEqual(local.completedEligibility, [false])
+    }
+
+    func testSystemSenseVoiceFileSystemRejectsTraversalFilenamesBeforeCreatingStaging() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sv-fs-validate-\(UUID().uuidString)")
+        let modelSrc = root.appendingPathComponent("src-model.onnx")
+        let tokensSrc = root.appendingPathComponent("src-tokens.txt")
+        let installDir = root.appendingPathComponent("install-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("model".utf8).write(to: modelSrc)
+        try Data("tokens".utf8).write(to: tokensSrc)
+
+        let fs = SystemSenseVoiceFileSystem()
+        let badPairs: [(String, String)] = [
+            ("../escape.onnx", "tokens.txt"),
+            ("model.onnx", "../escape.txt"),
+            ("sub/model.onnx", "tokens.txt"),
+            ("model.onnx", "sub\\tokens.txt"),
+            ("", "tokens.txt"),
+            (".", "tokens.txt"),
+            ("..", "tokens.txt"),
+            ("same.bin", "same.bin"),
+            ("bad\0.onnx", "tokens.txt")
+        ]
+        for (modelName, tokensName) in badPairs {
+            XCTAssertThrowsError(
+                try fs.atomicallyInstallImmutable(
+                    model: modelSrc,
+                    tokens: tokensSrc,
+                    in: installDir,
+                    modelFileName: modelName,
+                    tokensFileName: tokensName,
+                    modelSHA256: "0",
+                    tokensSHA256: "0"
+                )
+            ) { error in
+                XCTAssertEqual(error as? SenseVoiceModelStoreError, .invalidManifest)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: installDir.path))
+        }
     }
 
     func testFreezeConcurrentWithInitialPrepareRejectsAndPreservesOwnership() async throws {

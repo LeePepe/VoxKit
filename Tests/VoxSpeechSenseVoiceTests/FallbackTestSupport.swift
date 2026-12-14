@@ -105,6 +105,7 @@ class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, Qu
     var completeError: Error?
     var freezeHasRecognizedSpeech = true
     var onPrepare: (@Sendable () -> Void)?
+    var onFreeze: (@Sendable () -> Void)?
 
     init(session: LifecycleSpeechSession, blocksStart: Bool = false, ignoresCancellation: Bool = false) {
         self.session = session
@@ -178,6 +179,7 @@ class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, Qu
         preparedID = UUID()
     }
     func freezeQuickRecordingRelease() throws -> QuickRecordingReleaseSnapshot {
+        onFreeze?()
         guard let preparedID else { throw QuickRecordingReleaseError.noPreparedSession }
         freezeCount += 1
         return .init(sessionID: preparedID, hasRecognizedSpeech: freezeHasRecognizedSpeech)

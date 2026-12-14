@@ -114,8 +114,28 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
         return result
     }
 
+    private static func isValidInstallFileName(_ name: String, in directory: URL) -> Bool {
+        guard !name.isEmpty,
+              name != ".",
+              name != "..",
+              !name.contains("/"),
+              !name.contains("\\"),
+              !name.contains("\0") else {
+            return false
+        }
+        let probe = directory.appendingPathComponent(".probe", isDirectory: true)
+        let candidate = probe.appendingPathComponent(name)
+        return candidate.lastPathComponent == name &&
+            candidate.standardizedFileURL.deletingLastPathComponent() == probe.standardizedFileURL
+    }
+
     public func atomicallyInstallImmutable(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String,
                                            modelSHA256: String, tokensSHA256: String) throws -> URL {
+        guard modelFileName != tokensFileName,
+              Self.isValidInstallFileName(modelFileName, in: directory),
+              Self.isValidInstallFileName(tokensFileName, in: directory) else {
+            throw SenseVoiceModelStoreError.invalidManifest
+        }
         do {
             return try Self.activationLock.withLock { _ in
                 try createDirectory(at: directory)
@@ -128,6 +148,10 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
                 }
                 let generation = directory.appendingPathComponent("generation-\(UUID().uuidString)", isDirectory: true)
                 let staging = directory.appendingPathComponent(".generation-staging-\(UUID().uuidString)", isDirectory: true)
+                guard staging.appendingPathComponent(modelFileName).standardizedFileURL.deletingLastPathComponent() == staging.standardizedFileURL,
+                      staging.appendingPathComponent(tokensFileName).standardizedFileURL.deletingLastPathComponent() == staging.standardizedFileURL else {
+                    throw SenseVoiceModelStoreError.invalidManifest
+                }
                 do {
                     try createDirectory(at: staging)
                     try FileManager.default.copyItem(at: model, to: staging.appendingPathComponent(modelFileName))
