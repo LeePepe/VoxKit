@@ -105,7 +105,6 @@ extension SessionDriving {
         if isActive { await stop() }
         if isBusyStarting { throw RealtimeTranscriptionError.protocolRejected }
         let staged = sessionRelay.stage()
-        let session = DrivenSpeechSession(source: self, id: staged.id, stream: staged.stream, levels: audioLevels())
         do {
             try await start(language: language, staged: staged)
             try Task.checkCancellation()
@@ -118,7 +117,7 @@ extension SessionDriving {
             }
             throw error
         }
-        return session
+        return DrivenSpeechSession(source: self, id: staged.id, stream: staged.stream, levels: audioLevels())
     }
 }
 

@@ -271,16 +271,17 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
     }
 
     public func stop() async {
-        defer { sessionRelay.finish() }
-
         switch recording.requestStop() {
         case .none: return
         case .cancelStart(let session):
+            defer { sessionRelay.finish(id: session.relayID) }
             await session.realtime?.cancel()
             await recording.waitForCleanup(session.id)
         case .finish(let session):
+            defer { sessionRelay.finish(id: session.relayID) }
             await finishRecording(session)
         case .discard(let session):
+            defer { sessionRelay.finish(id: session.relayID) }
             try? await discardRecording(session)
             recording.complete(session.id)
         }
