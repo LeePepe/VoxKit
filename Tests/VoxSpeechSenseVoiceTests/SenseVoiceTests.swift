@@ -1438,6 +1438,71 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertTrue(resolvedModel.path.hasPrefix(resolvedGen.path + "/"))
     }
 
+    func testAtomicallyInstallImmutableRejectsSymlinkSourceInputs() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sensevoice-symlink-src-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let outside = root.appendingPathComponent("outside", isDirectory: true)
+        let installDir = root.appendingPathComponent("install", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+
+        let modelBytes = Data("model-data".utf8)
+        let tokensBytes = Data("tokens-data".utf8)
+        let realModel = outside.appendingPathComponent("real-model.onnx")
+        let linkModel = root.appendingPathComponent("link-model.onnx")
+        let realTokens = root.appendingPathComponent("tokens.txt")
+        try modelBytes.write(to: realModel)
+        try tokensBytes.write(to: realTokens)
+        try FileManager.default.createSymbolicLink(at: linkModel, withDestinationURL: realModel)
+
+        let fs = SystemSenseVoiceFileSystem()
+        XCTAssertThrowsError(try fs.atomicallyInstallImmutable(
+            model: linkModel,
+            tokens: realTokens,
+            in: installDir,
+            modelFileName: "model.onnx",
+            tokensFileName: "tokens.txt",
+            modelSHA256: sha256(modelBytes),
+            tokensSHA256: sha256(tokensBytes)
+        )) { error in
+            XCTAssertEqual(error as? SenseVoiceModelStoreError, .missingInstalledFile(file: .model))
+        }
+        XCTAssertTrue(fs.subdirectories(at: installDir).filter { !$0.lastPathComponent.hasPrefix(".") }.isEmpty)
+    }
+
+    func testStartupFallbackDoesNotStartAppleIfReleasedDuringPriorCleanup() async throws {
+        let local = LifecycleSpeechSource(session: LifecycleSpeechSession(), blocksStart: true)
+        local.freezeHasRecognizedSpeech = false
+        let apple = AppleLifecycleSpeechSource(session: LifecycleSpeechSession())
+        apple.freezeHasRecognizedSpeech = false
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+
+        let released = DispatchSemaphore(value: 0)
+        local.onComplete = { [weak source] in
+            guard let source else { return }
+            if let snap = try? source.freezeQuickRecordingRelease() {
+                Task {
+                    try? await source.completeQuickRecordingRelease(snap)
+                    released.signal()
+                }
+                _ = released.wait(timeout: .now() + 2)
+            }
+        }
+
+        try source.prepareQuickRecording()
+        let starting = Task { try await source.startSession(language: Locale(identifier: "en-US")) }
+        await local.waitForStart()
+        local.releaseBlockedStart(throwing: SenseVoiceEngineError.unavailable)
+        do {
+            _ = try await starting.value
+            XCTFail("Expected CancellationError after release during startup fallback cleanup")
+        } catch is CancellationError {
+            // expected
+        }
+        XCTAssertEqual(apple.startCount, 0)
+    }
+
     private var manifest: SenseVoiceModelManifest {
         SenseVoiceModelManifest(modelURL: URL(string: "https://example.invalid/model")!, tokensURL: URL(string: "https://example.invalid/tokens")!, modelSHA256: TestFileSystem.modelHash, tokensSHA256: TestFileSystem.tokensHash)
     }

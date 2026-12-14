@@ -129,7 +129,12 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
             candidate.standardizedFileURL.deletingLastPathComponent() == probe.standardizedFileURL
     }
 
-    private static func isContained(_ child: URL, in directory: URL) -> Bool {
+    private static func isContainedRegularFile(_ child: URL, in directory: URL) -> Bool {
+        guard let values = try? child.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey]),
+              values.isSymbolicLink != true,
+              values.isRegularFile == true else {
+            return false
+        }
         let root = directory.standardizedFileURL.resolvingSymlinksInPath()
         let candidate = child.standardizedFileURL.resolvingSymlinksInPath()
         let rootPath = root.path.hasSuffix("/") ? root.path : root.path + "/"
@@ -149,8 +154,8 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
                 for generation in subdirectories(at: directory) where !generation.lastPathComponent.hasPrefix(".") {
                     let installedModel = generation.appendingPathComponent(modelFileName)
                     let installedTokens = generation.appendingPathComponent(tokensFileName)
-                    if Self.isContained(installedModel, in: generation),
-                       Self.isContained(installedTokens, in: generation),
+                    if Self.isContainedRegularFile(installedModel, in: generation),
+                       Self.isContainedRegularFile(installedTokens, in: generation),
                        fileExists(at: installedModel), fileExists(at: installedTokens),
                        (try? sha256(of: installedModel)) == modelSHA256,
                        (try? sha256(of: installedTokens)) == tokensSHA256 { return generation }
@@ -167,6 +172,12 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
                     let stagedTokens = staging.appendingPathComponent(tokensFileName)
                     try FileManager.default.copyItem(at: model, to: stagedModel)
                     try FileManager.default.copyItem(at: tokens, to: stagedTokens)
+                    guard Self.isContainedRegularFile(stagedModel, in: staging) else {
+                        throw SenseVoiceModelStoreError.missingInstalledFile(file: .model)
+                    }
+                    guard Self.isContainedRegularFile(stagedTokens, in: staging) else {
+                        throw SenseVoiceModelStoreError.missingInstalledFile(file: .tokens)
+                    }
                     guard try sha256(of: stagedModel) == modelSHA256 else {
                         throw SenseVoiceModelStoreError.invalidChecksum(file: .model)
                     }
