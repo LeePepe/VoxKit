@@ -330,11 +330,20 @@ public actor RotatingRealtimeSession {
         try checkLive()
         // A late startup may already occupy the vacant active slot. It still owes the prefix.
         guard let candidate = backup ?? active, attempts[candidate]?.liveHealthy == true else {
-            throw isASRCancellation(error) ? CancellationError() : error
+            try checkLive()
+            throw isASRCancellation(error) ? RealtimeTranscriptionError.connectionFailed : error
         }
         backup = nil
         active = candidate
-        try await catchUp(candidate, through: replay.nextSequence)
+        do {
+            try await catchUp(candidate, through: replay.nextSequence)
+        } catch let catchUpError {
+            try checkLive()
+            if isASRCancellation(catchUpError) {
+                throw isASRCancellation(error) ? RealtimeTranscriptionError.connectionFailed : error
+            }
+            throw catchUpError
+        }
         armWatchdog(candidate)
     }
 

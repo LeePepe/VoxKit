@@ -192,6 +192,9 @@ final class HybridRecordingLifecycle: Sendable {
     func setFinalizationPolicyIfCurrent(_ policy: SpeechFinalizationPolicy, id: UUID) -> Bool {
         state.withLock { state in
             guard state.session?.id == id else { return false }
+            if state.session?.finalizationPolicy == .workflowBatchOwned, policy != .workflowBatchOwned {
+                return false
+            }
             state.session?.finalizationPolicy = policy
             return true
         }
@@ -201,6 +204,9 @@ final class HybridRecordingLifecycle: Sendable {
     func setFinalizationPolicyForRelay(_ policy: SpeechFinalizationPolicy, relayID: UUID) -> Bool {
         state.withLock { state in
             guard state.session?.relayID == relayID else { return false }
+            if state.session?.finalizationPolicy == .workflowBatchOwned, policy != .workflowBatchOwned {
+                return false
+            }
             state.session?.finalizationPolicy = policy
             return true
         }
