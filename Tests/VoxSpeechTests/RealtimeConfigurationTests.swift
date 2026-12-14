@@ -1,5 +1,6 @@
 import VoxCore
 import Foundation
+import Speech
 import XCTest
 @testable import VoxSpeech
 
@@ -27,5 +28,25 @@ final class RealtimeConfigurationTests: XCTestCase {
             XCTAssertThrowsError(try AzureRealtimeTranscriptionConfig(endpoint: URL(string: "https://example.invalid")!,
                 apiKey: Credential(rawValue: "key"), deployment: name))
         }
+    }
+
+    func testThreeArgumentInitializerFunctionValueRemainsSourceCompatible() throws {
+        let inferredConfigInit = AzureRealtimeTranscriptionConfig.init
+        let config = try inferredConfigInit(
+            URL(string: "https://example.invalid")!,
+            Credential(rawValue: "synthetic-secret"),
+            "speech-live"
+        )
+        XCTAssertEqual(config.deployment, "speech-live")
+        XCTAssertEqual(config.endpoint.absoluteString, "https://example.invalid")
+
+        let inferredWhisperInit = AzureWhisperConfig.init
+        let whisper = inferredWhisperInit(URL(string: "https://example.invalid")!, Credential(rawValue: "synthetic-secret"), 2.5, 0.02)
+        XCTAssertTrue(whisper.hotwords.isEmpty)
+        XCTAssertEqual(whisper.withHotwords(["VoxKit"]).hotwords, ["VoxKit"])
+
+        let inferredFactory = DefaultAppleSpeechRequestFactory.makeRequest
+        XCTAssertTrue(inferredFactory().contextualStrings.isEmpty)
+        XCTAssertEqual(DefaultAppleSpeechRequestFactory.makeRequestWithHotwords(["VoxKit"]).contextualStrings, ["VoxKit"])
     }
 }

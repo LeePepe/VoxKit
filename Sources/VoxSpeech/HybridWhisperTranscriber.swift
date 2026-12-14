@@ -25,6 +25,8 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
         var recognitionTask: (any SpeechRecognitionTasking)?
     }
     private let stateMutex = Mutex(State())
+    private struct RelayBindingState: Sendable { var relayID: UUID? }
+    private let relayBindingMutex = Mutex(RelayBindingState())
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest? {
         get { stateMutex.withLock { $0.recognitionRequest } }
         set { stateMutex.withLock { $0.recognitionRequest = newValue } }
@@ -119,11 +121,23 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
 
 extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving, MultiRecognizerSpeechSource {
 
-
+    package func sessionFinalizationPolicy(for id: UUID) -> SpeechFinalizationPolicy {
+        recording.session(forRelay: id)?.finalizationPolicy ?? .directAppleFallback
+    }
+    package func bindSessionID(_ id: UUID) { relayBindingMutex.withLock { $0.relayID = id } }
+    public func updateFinalizationPolicy(_ policy: SpeechFinalizationPolicy) {
+        let relayID = relayBindingMutex.withLock { $0.relayID }
+        guard let relayID else { return }
+        _ = recording.setFinalizationPolicyForRelay(policy, relayID: relayID)
+    }
+    package func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) {
+        _ = recording.setFinalizationPolicyForRelay(policy, relayID: id)
+    }
     public var isSpeechAvailable: Bool { hasSpeechPermission && speechRecognizerProvider.isAvailable }
     public var providerKind: ASRProviderType { .whisper }
     public var supportedLanguages: [Locale] { SFSpeechRecognizer.supportedLocales().map { $0 } }
     public var isActive: Bool { isTranscribing }
+    package var isBusyStarting: Bool { recording.isStartingAny }
     public var hasMicrophonePermission: Bool { recorder.hasPermission }
     public var hasSpeechPermission: Bool { speechAuthorizationProvider.speechAuthorizationStatus == .authorized }
     public func requestMicrophonePermission() async -> Bool { await recorder.requestPermission() }
@@ -143,9 +157,23 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
     }
 
     public func start(language: Locale) async throws {
+        try await startInternal(language: language, relayID: nil, stagedRelay: nil)
+    }
+
+    package func start(language: Locale, relayID: UUID) async throws {
+        try await startInternal(language: language, relayID: relayID, stagedRelay: nil)
+    }
+
+    package func start(language: Locale, staged: SpeechSessionRelay.StagedRelay) async throws {
+        try await startInternal(language: language, relayID: staged.id, stagedRelay: staged)
+    }
+
+    private func startInternal(language: Locale, relayID: UUID?, stagedRelay: SpeechSessionRelay.StagedRelay?) async throws {
         logger.info("start()", fields: [.label("language", .source("locale"))])
 
-        let id = try recording.begin(locale: language)
+        let id = try recording.begin(locale: language, relayID: relayID)
+        if let stagedRelay { sessionRelay.commit(stagedRelay) }
+        if let relayID { bindSessionID(relayID) }
         do {
             if let sessionEffects {
                 try await sessionEffects.start(id, language) { [weak self] result in
@@ -217,7 +245,10 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
             self.sessionRelay.send(.partial(TranscriptionResult(text: text, type: .partial, confidence: nil,
                                                            timestamp: Date(), locale: language)))
         })
-        return (pipeline, { await pipeline.cancelQuickRecording() })
+        return (pipeline, { [realtimeSessionMaker] in
+            await realtimeSessionMaker.cancelRightRail()
+            await pipeline.cancelQuickRecording()
+        })
     }
 
     private func startAppleTask(request: SFSpeechAudioBufferRecognitionRequest,
@@ -240,23 +271,40 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
     }
 
     public func stop() async {
-        defer { sessionRelay.finish() }
-
         switch recording.requestStop() {
+        case .none: return
+        case .cancelStart(let session):
+            defer { if let relayID = session.relayID { sessionRelay.finish(id: relayID) } }
+            await session.realtime?.cancel()
+            await recording.waitForCleanup(session.id)
+        case .finish(let session):
+            defer { if let relayID = session.relayID { sessionRelay.finish(id: relayID) } }
+            await finishRecording(session)
+        case .discard(let session):
+            defer { if let relayID = session.relayID { sessionRelay.finish(id: relayID) } }
+            try? await discardRecording(session)
+            recording.complete(session.id)
+        }
+    }
+
+    package func cancel(relayID: UUID) async {
+        defer { sessionRelay.finish(id: relayID, throwing: CancellationError()) }
+
+        switch recording.requestCancel(forRelay: relayID) {
         case .none: return
         case .cancelStart(let session):
             await session.realtime?.cancel()
             await recording.waitForCleanup(session.id)
-        case .finish(let session):
-            await finishRecording(session)
-        case .discard(let session):
+        case .discard(let session), .finish(let session):
             try? await discardRecording(session)
             recording.complete(session.id)
         }
     }
 
     private func finishRecording(_ snapshot: HybridRecordingLifecycle.Session) async {
-        defer { recording.complete(snapshot.id) }
+        defer {
+            recording.complete(snapshot.id)
+        }
         if let sessionEffects { sessionEffects.endAppleAudio() }
         else { recognitionRequest?.endAudio() }
         let fileURL = await stopCapture()
@@ -277,7 +325,9 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
         }
 
         do {
+            try Task.checkCancellation()
             let whisperText = try await transcribe(snapshot, fileURL: fileURL)
+            try Task.checkCancellation()
             let useMerger = merger != nil && !appleSpeechText.isEmpty && appleSpeechText != whisperText
             if useMerger { logger.info("Merging Apple Speech + Whisper via LLM") }
 
@@ -286,6 +336,7 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
                 whisper: whisperText,
                 merger: merger
             )
+            try Task.checkCancellation()
             let result = TranscriptionResult(
                 text: finalText, type: .final,
                 confidence: nil, timestamp: Date(), locale: snapshot.locale
@@ -293,7 +344,26 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
             if !useMerger { sessionRelay.send(.partial(result)) }
             sessionRelay.send(.final(result))
         } catch {
-            sessionRelay.finish(throwing: error)
+            if isASRCancellation(error) {
+                await snapshot.realtime?.cancel()
+                sessionRelay.finish(throwing: CancellationError())
+                try? await removeAudio(fileURL)
+                return
+            }
+            if snapshot.finalizationPolicy == .directAppleFallback, snapshot.isQuick {
+                let appleFinal = appleSpeechText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !appleFinal.isEmpty {
+                    let result = TranscriptionResult(
+                        text: appleSpeechText, type: .final,
+                        confidence: nil, timestamp: Date(), locale: snapshot.locale
+                    )
+                    sessionRelay.send(.final(result))
+                } else {
+                    sessionRelay.finish(throwing: error)
+                }
+            } else {
+                sessionRelay.finish(throwing: error)
+            }
             logger.error("ASR finalization failed")
         }
 
@@ -302,17 +372,18 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
 
     private func transcribe(_ snapshot: HybridRecordingLifecycle.Session, fileURL: URL) async throws -> String {
         if let sessionEffects { return try await sessionEffects.finalize(snapshot.locale) }
-        guard let realtime = snapshot.realtime else {
-            return try await whisperEngine.transcribe(fileURL: fileURL, language: snapshot.locale)
+        if let realtime = snapshot.realtime {
+            do {
+                let text = try await realtime.finish()
+                self.logger.info("ASR completed", fields: [.label("path", .source("realtime")), .int("text_length", text.count)])
+                return text
+            } catch {
+                if isASRCancellation(error) { throw CancellationError() }
+                self.logger.warning("Realtime ASR unavailable; actual_path=batch_fallback")
+            }
         }
-        return try await RealtimeASRFinalizer.resolve {
-            let text = try await realtime.finish()
-            self.logger.info("ASR completed", fields: [.label("path", .source("realtime")), .int("text_length", text.count)])
-            return text
-        } fallback: {
-            self.logger.warning("Realtime ASR unavailable; actual_path=batch_fallback")
-            return try await self.whisperEngine.transcribe(fileURL: fileURL, language: snapshot.locale)
-        }
+        try Task.checkCancellation()
+        return try await whisperEngine.transcribe(fileURL: fileURL, language: snapshot.locale)
     }
 
     private func stopCapture() async -> URL? {

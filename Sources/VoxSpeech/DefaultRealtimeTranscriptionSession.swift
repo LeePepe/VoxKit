@@ -6,9 +6,13 @@ actor DefaultRealtimeTranscriptionSession {
     static let minimumAudioBytes = 4800
     private enum Phase { case idle, configuring, streaming, finishing, completed, failed }
     private let config: AzureRealtimeTranscriptionConfig
+    private let adapter: any RealtimeProtocolAdapter
     private let transport: any RealtimeTranscriptionTransport
-    private let onPartial: @Sendable (String) -> Void
+    private let onPartial: @Sendable (String) async -> Void
     private let timeout: Duration
+    private let onAcknowledgement: @Sendable (UInt64) async -> Void
+    private let onProgress: @Sendable () async -> Void
+    private let onFinalWaiterRegistered: (@Sendable () -> Void)?
     private var phase: Phase = .idle
     private var failure: RealtimeTranscriptionError?
     private var receiver: Task<Void, Never>?
@@ -21,11 +25,20 @@ actor DefaultRealtimeTranscriptionSession {
 
     init(config: AzureRealtimeTranscriptionConfig,
          transport: any RealtimeTranscriptionTransport = DefaultRealtimeTranscriptionTransport(),
-         timeout: Duration = .seconds(8), onPartial: @escaping @Sendable (String) -> Void) {
+         adapter: (any RealtimeProtocolAdapter)? = nil,
+         timeout: Duration = .seconds(8),
+         onPartial: @escaping @Sendable (String) async -> Void,
+         onAcknowledgement: @escaping @Sendable (UInt64) async -> Void = { _ in },
+         onProgress: @escaping @Sendable () async -> Void = {},
+         onFinalWaiterRegistered: (@Sendable () -> Void)? = nil) {
         self.config = config
+        self.adapter = adapter ?? OpenAIRealtimeAdapter(configuration: config)
         self.transport = transport
         self.timeout = timeout
         self.onPartial = onPartial
+        self.onAcknowledgement = onAcknowledgement
+        self.onProgress = onProgress
+        self.onFinalWaiterRegistered = onFinalWaiterRegistered
     }
 
     func open(language: String) async throws {
@@ -34,16 +47,15 @@ actor DefaultRealtimeTranscriptionSession {
         armDeadline()
         do {
             try await transport.connect(request: config.request())
+            guard phase == .configuring else { throw failure ?? RealtimeTranscriptionError.cancelled }
             startReceiver()
-            try await send([
-                "type": "session.update",
-                "session": ["type": "transcription", "audio": ["input": [
-                    "format": ["type": "audio/pcm", "rate": 24000],
-                    "turn_detection": NSNull(),
-                    "transcription": ["model": config.deployment, "language": language]
-                ]]]
-            ])
+            for frame in try adapter.openFrames(language: language, hints: .init()) {
+                try await send(frame)
+            }
             try await waitUntilReady()
+        } catch let error as CancellationError {
+            await fail(.cancelled)
+            throw error
         } catch {
             let safeError = failure ?? (error as? RealtimeTranscriptionError) ?? .connectionFailed
             await fail(safeError)
@@ -52,13 +64,22 @@ actor DefaultRealtimeTranscriptionSession {
     }
 
     func append(_ pcm: Data) async throws {
+        try await append(pcm, sequence: nil)
+    }
+
+    func append(_ pcm: Data, sequence: UInt64?) async throws {
         guard phase == .streaming else { throw failure ?? RealtimeTranscriptionError.protocolRejected }
         guard !pcm.isEmpty, pcm.count.isMultiple(of: 2), pcm.count <= 65_536 else {
             throw RealtimeTranscriptionError.unsupportedAudio
         }
         audioBytes += pcm.count
-        do { try await send(["type": "input_audio_buffer.append", "audio": pcm.base64EncodedString()]) }
-        catch { await fail(.connectionFailed); throw failure ?? RealtimeTranscriptionError.connectionFailed }
+        do {
+            let frame = sequence.map { adapter.audioFrame(pcm, sequence: $0) } ?? adapter.audioFrame(pcm)
+            try await send(frame)
+        } catch let error as CancellationError {
+            await fail(.cancelled)
+            throw error
+        } catch { await fail(.connectionFailed); throw failure ?? RealtimeTranscriptionError.connectionFailed }
     }
 
     func finish() async throws -> String {
@@ -69,23 +90,24 @@ actor DefaultRealtimeTranscriptionSession {
             guard audioBytes >= Self.minimumAudioBytes else { await fail(.emptyTranscript); throw RealtimeTranscriptionError.emptyTranscript }
             phase = .finishing
             armDeadline()
-            do { try await send(["type": "input_audio_buffer.commit"]) }
-            catch { await fail(.connectionFailed) }
+            do {
+                for frame in adapter.commitFrames() { try await send(frame) }
+            } catch let error as CancellationError {
+                await fail(.cancelled)
+                throw error
+            } catch { await fail(.connectionFailed) }
         }
         return try await withCheckedThrowingContinuation { continuation in
             if let output { continuation.resume(returning: output) }
             else if let failure { continuation.resume(throwing: failure) }
-            else { finalWaiters.append(continuation) }
+            else { finalWaiters.append(continuation); onFinalWaiterRegistered?() }
         }
     }
 
     func cancel() async { await fail(.cancelled) }
 
-    private func send(_ object: [String: Any]) async throws {
-        let data: Data
-        do { data = try JSONSerialization.data(withJSONObject: object) }
-        catch { throw RealtimeTranscriptionError.invalidEvent }
-        try await transport.send(data)
+    private func send(_ frame: RealtimeWireFrame) async throws {
+        try await transport.send(frame)
     }
 
     private func startReceiver() {
@@ -97,42 +119,54 @@ actor DefaultRealtimeTranscriptionSession {
                     guard let self else { return }
                     try await self.receive(data)
                 }
+            } catch is CancellationError {
+                await self?.fail(.cancelled)
             } catch { await self?.fail((error as? RealtimeTranscriptionError) ?? .connectionFailed) }
         }
     }
 
-    private func receive(_ data: Data) async throws {
+    func receive(_ data: Data) async throws {
         guard phase != .completed, phase != .failed else { return }
-        guard data.count <= 1_048_576,
-              let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let type = event["type"] as? String else { throw RealtimeTranscriptionError.invalidEvent }
-        switch type {
-        case "session.updated":
+        guard data.count <= 1_048_576 else { throw RealtimeTranscriptionError.invalidEvent }
+        let parsed: RealtimeProtocolEvent?
+        do {
+            parsed = try adapter.parse(data)
+        } catch {
+            throw RealtimeTranscriptionError.invalidEvent
+        }
+        guard let event = parsed else { return }
+        switch event.kind {
+        case .ready:
             guard phase == .configuring else { return }
             phase = .streaming
             deadline?.cancel(); deadline = nil
             let waiters = readyWaiters; readyWaiters.removeAll()
             waiters.forEach { $0.resume() }
-        case "error", "conversation.item.input_audio_transcription.failed":
+        case .failure:
             throw RealtimeTranscriptionError.protocolRejected
-        case "input_audio_buffer.committed":
-            guard phase == .finishing, let id = event["item_id"] as? String else {
-                throw RealtimeTranscriptionError.invalidEvent
-            }
+        case .completed:
+            guard phase == .finishing, let id = event.itemID, !event.hasInvalidSequence else { throw RealtimeTranscriptionError.invalidEvent }
+            await onProgress()
+            if let sequence = adapter.acknowledgementSequence(from: event) { await onAcknowledgement(sequence) }
+            guard phase == .finishing else { return }
             try transcript.commit(itemID: id)
-        case "conversation.item.input_audio_transcription.delta":
-            guard let id = event["item_id"] as? String, let delta = event["delta"] as? String else {
-                throw RealtimeTranscriptionError.invalidEvent
+            if let text = event.text {
+                try transcript.complete(itemID: id, text: text)
+                await onPartial(transcript.partialText)
             }
-            try transcript.append(itemID: id, delta: delta)
-            onPartial(transcript.partialText)
-        case "conversation.item.input_audio_transcription.completed":
-            guard let id = event["item_id"] as? String, let text = event["transcript"] as? String else {
-                throw RealtimeTranscriptionError.invalidEvent
-            }
+        case .partial:
+            guard let id = event.itemID, let text = event.text else { throw RealtimeTranscriptionError.invalidEvent }
+            await onProgress()
+            guard phase != .completed, phase != .failed else { return }
+            try transcript.append(itemID: id, delta: text)
+            await onPartial(transcript.partialText)
+        case .final:
+            guard let id = event.itemID, let text = event.text, !event.hasInvalidSequence else { throw RealtimeTranscriptionError.invalidEvent }
+            await onProgress()
+            if let sequence = adapter.acknowledgementSequence(from: event) { await onAcknowledgement(sequence) }
+            guard phase != .completed, phase != .failed else { return }
             try transcript.complete(itemID: id, text: text)
-            onPartial(transcript.partialText)
-        default: break
+            await onPartial(transcript.partialText)
         }
         await finishIfComplete()
     }
@@ -145,8 +179,8 @@ actor DefaultRealtimeTranscriptionSession {
         deadline?.cancel(); deadline = nil
         receiver?.cancel(); receiver = nil
         let waiters = finalWaiters; finalWaiters.removeAll()
-        waiters.forEach { $0.resume(returning: final) }
         await transport.close()
+        waiters.forEach { $0.resume(returning: final) }
     }
 
     private func waitUntilReady() async throws {
@@ -173,8 +207,8 @@ actor DefaultRealtimeTranscriptionSession {
         receiver?.cancel(); receiver = nil
         let ready = readyWaiters; readyWaiters.removeAll()
         let final = finalWaiters; finalWaiters.removeAll()
+        await transport.close()
         ready.forEach { $0.resume(throwing: error) }
         final.forEach { $0.resume(throwing: error) }
-        await transport.close()
     }
 }

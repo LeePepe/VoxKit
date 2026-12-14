@@ -6,11 +6,13 @@ import Synchronization
 final class HybridRecordingLifecycle: Sendable {
     struct Session: Sendable {
         let id: UUID
+        var relayID: UUID?
         var locale: Locale
         var appleText = ""
         var cloudText = ""
         var realtime: (any RealtimePipelining)?
         var cancelRealtime: (@Sendable () async -> Void)?
+        var finalizationPolicy: SpeechFinalizationPolicy = .directAppleFallback
         var isQuick = false
         var hasRecognizedSpeech = false
         var release: QuickRecordingReleaseSnapshot?
@@ -34,26 +36,28 @@ final class HybridRecordingLifecycle: Sendable {
     private let state = Mutex(State())
 
     var isRecording: Bool { state.withLock { $0.phase == .recording } }
+    var isStartingAny: Bool { state.withLock { $0.phase == .starting || $0.phase == .cancelling || $0.phase == .finishing } }
 
     func prepareQuickRecording() throws {
         try state.withLock { state in
             guard state.phase == .idle else { throw RealtimeTranscriptionError.protocolRejected }
-            state.session = Session(id: UUID(), locale: Locale(identifier: "zh-Hans"), isQuick: true)
+            state.session = Session(id: UUID(), relayID: nil, locale: Locale(identifier: "zh-Hans"), isQuick: true)
             state.phase = .prepared
         }
     }
 
-    func begin(locale: Locale) throws -> UUID {
+    func begin(locale: Locale, relayID: UUID? = nil) throws -> UUID {
         try state.withLock { state in
             if state.phase == .prepared, let session = state.session {
                 guard session.release?.hasRecognizedSpeech != false else { throw CancellationError() }
                 state.session?.locale = locale
+                state.session?.relayID = relayID
                 state.phase = .starting
                 return session.id
             }
             guard state.phase == .idle else { throw RealtimeTranscriptionError.protocolRejected }
             let id = UUID()
-            state.session = Session(id: id, locale: locale)
+            state.session = Session(id: id, relayID: relayID, locale: locale)
             state.phase = .starting
             return id
         }
@@ -140,6 +144,21 @@ final class HybridRecordingLifecycle: Sendable {
         }
     }
 
+    func requestCancel(forRelay relayID: UUID) -> StopAction {
+        state.withLock { state in
+            guard let session = state.session, session.relayID == relayID else { return .none }
+            switch state.phase {
+            case .prepared, .recording:
+                state.phase = .finishing
+                return .discard(session)
+            case .starting, .cancelling:
+                state.phase = .cancelling
+                return .cancelStart(session)
+            case .idle, .finishing: return .none
+            }
+        }
+    }
+
     func freezeQuickRecordingRelease() throws -> QuickRecordingReleaseSnapshot {
         try state.withLock { state in
             guard let session = state.session, session.isQuick else {
@@ -178,8 +197,47 @@ final class HybridRecordingLifecycle: Sendable {
         }
     }
 
+    func bindRelayID(_ relayID: UUID, to sessionID: UUID) {
+        state.withLock { state in
+            guard state.session?.id == sessionID else { return }
+            state.session?.relayID = relayID
+        }
+    }
+
+    @discardableResult
+    func setFinalizationPolicyIfCurrent(_ policy: SpeechFinalizationPolicy, id: UUID) -> Bool {
+        state.withLock { state in
+            guard state.session?.id == id else { return false }
+            if state.session?.finalizationPolicy == .workflowBatchOwned, policy != .workflowBatchOwned {
+                return false
+            }
+            state.session?.finalizationPolicy = policy
+            return true
+        }
+    }
+
+    @discardableResult
+    func setFinalizationPolicyForRelay(_ policy: SpeechFinalizationPolicy, relayID: UUID) -> Bool {
+        state.withLock { state in
+            guard state.session?.relayID == relayID else { return false }
+            if state.session?.finalizationPolicy == .workflowBatchOwned, policy != .workflowBatchOwned {
+                return false
+            }
+            state.session?.finalizationPolicy = policy
+            return true
+        }
+    }
+
+    func setFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) {
+        _ = setFinalizationPolicyIfCurrent(policy, id: id)
+    }
+
     func session(_ id: UUID) -> Session? {
         state.withLock { $0.session?.id == id ? $0.session : nil }
+    }
+
+    func session(forRelay relayID: UUID) -> Session? {
+        state.withLock { $0.session?.relayID == relayID ? $0.session : nil }
     }
 
     func waitForStartup(_ id: UUID) async {

@@ -169,14 +169,39 @@ package protocol RealtimeSessionMaking: Sendable {
     func makePipeline(config: AzureRealtimeTranscriptionConfig,
                       onPartial: @escaping @Sendable (String) -> Void,
                       onFallback: @escaping @Sendable () -> Void) -> any RealtimePipelining
+    func cancelRightRail() async
+}
+
+package extension RealtimeSessionMaking {
+    func cancelRightRail() async {}
 }
 
 package struct DefaultRealtimeSessionMaker: RealtimeSessionMaking, Sendable {
-    package init() {}
+    private let cancellation: @Sendable () async -> Void
+    private let health: ProviderHealthTracker
+    private let clock: RealtimeClock
+    private let attemptFactory: (@Sendable (ASRProviderID) -> any RealtimeASRAttempt)?
+    private let transportFactory: (@Sendable (ASRProviderID, AzureRealtimeTranscriptionConfig) -> any RealtimeTranscriptionTransport)?
+    package init() {
+        cancellation = {}; health = ProviderHealthTracker(); clock = .init(); attemptFactory = nil; transportFactory = nil
+    }
+    init(cancellation: @escaping @Sendable () async -> Void,
+                 health: ProviderHealthTracker = ProviderHealthTracker(),
+                 clock: RealtimeClock = .init(),
+                 attemptFactory: (@Sendable (ASRProviderID) -> any RealtimeASRAttempt)? = nil,
+                 transportFactory: (@Sendable (ASRProviderID, AzureRealtimeTranscriptionConfig) -> any RealtimeTranscriptionTransport)? = nil) {
+        self.cancellation = cancellation
+        self.health = health
+        self.clock = clock
+        self.attemptFactory = attemptFactory
+        self.transportFactory = transportFactory
+    }
     package func makePipeline(config: AzureRealtimeTranscriptionConfig,
                               onPartial: @escaping @Sendable (String) -> Void,
                               onFallback: @escaping @Sendable () -> Void) -> any RealtimePipelining {
-        let session = DefaultRealtimeTranscriptionSession(config: config, onPartial: onPartial)
-        return RealtimePipelineAdapter(pipeline: RealtimeAudioPipeline(session: session, onFailure: onFallback), session: session)
+        return DualRailRealtimePipeline(config: config, onPartial: onPartial, onFallback: onFallback,
+                                        health: health, clock: clock, attemptFactory: attemptFactory,
+                                        transportFactory: transportFactory)
     }
+    package func cancelRightRail() async { await cancellation() }
 }

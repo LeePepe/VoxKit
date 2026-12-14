@@ -13,6 +13,8 @@ public struct AzureWhisperConfig: Sendable {
     public let autoStopSilenceDuration: TimeInterval
     /// RMS 低于此值视为静音（0.0 – 1.0 归一化）；仅 AzureWhisperTranscriber 使用
     public let silenceThreshold: Float
+    /// Optional vocabulary hints sent as a safe form field, never logged.
+    public let hotwords: [String]
 
     public init(
         endpoint: URL,
@@ -20,10 +22,37 @@ public struct AzureWhisperConfig: Sendable {
         autoStopSilenceDuration: TimeInterval = 2.5,
         silenceThreshold: Float = 0.02
     ) {
+        self.init(
+            validatedEndpoint: endpoint,
+            apiKey: apiKey,
+            autoStopSilenceDuration: autoStopSilenceDuration,
+            silenceThreshold: silenceThreshold,
+            hotwords: []
+        )
+    }
+
+    public func withHotwords(_ hotwords: [String]) -> AzureWhisperConfig {
+        AzureWhisperConfig(
+            validatedEndpoint: endpoint,
+            apiKey: apiKey,
+            autoStopSilenceDuration: autoStopSilenceDuration,
+            silenceThreshold: silenceThreshold,
+            hotwords: hotwords
+        )
+    }
+
+    private init(
+        validatedEndpoint endpoint: URL,
+        apiKey: Credential,
+        autoStopSilenceDuration: TimeInterval,
+        silenceThreshold: Float,
+        hotwords: [String]
+    ) {
         self.endpoint = endpoint
         self.apiKey = apiKey
         self.autoStopSilenceDuration = autoStopSilenceDuration
         self.silenceThreshold = silenceThreshold
+        self.hotwords = hotwords
     }
 }
 
@@ -85,6 +114,9 @@ public struct WhisperEngine: Sendable {
             name: "file", filename: "audio.wav",
             contentType: "audio/wav", data: audioData, boundary: boundary
         )
+        if !config.hotwords.isEmpty {
+            body.appendTextField(name: "prompt", value: config.hotwords.joined(separator: ", "), boundary: boundary)
+        }
         // 使用默认 JSON 响应，保持与新旧模型的最小请求契约一致。
         body.append("--\(boundary)--\r\n".utf8Data)
 
@@ -95,7 +127,19 @@ public struct WhisperEngine: Sendable {
         request.httpBody = body
 
         let started = Date()
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let error as CancellationError {
+            throw error
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            logger.error("Cloud transcription transport failed")
+            throw NSError(domain: "WhisperEngine", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "云端转写网络请求失败"])
+        }
 
         guard let http = response as? HTTPURLResponse else {
             throw NSError(domain: "WhisperEngine", code: -1,

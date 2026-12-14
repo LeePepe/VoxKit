@@ -9,18 +9,44 @@ package final class SpeechSessionRelay: Sendable {
     }
     private let state = Mutex(State())
     package init() {}
-    package func open() -> (UUID, AsyncThrowingStream<TranscriptionEvent, Error>) {
+    package struct StagedRelay: Sendable {
+        package let id: UUID
+        package let stream: AsyncThrowingStream<TranscriptionEvent, Error>
+        fileprivate let continuation: AsyncThrowingStream<TranscriptionEvent, Error>.Continuation
+    }
+
+    package func stage() -> StagedRelay {
         let pair = AsyncThrowingStream<TranscriptionEvent, Error>.makeStream()
-        let id = UUID()
+        return StagedRelay(id: UUID(), stream: pair.stream, continuation: pair.continuation)
+    }
+
+    package func commit(_ staged: StagedRelay) {
         let old = state.withLock { state in
             let old = state.continuation
-            state = State(id: id, continuation: pair.continuation)
+            state = State(id: staged.id, continuation: staged.continuation)
             return old
         }
         old?.finish()
-        return (id, pair.stream)
+    }
+
+    package func abort(_ staged: StagedRelay, throwing error: (any Error)? = nil) {
+        staged.continuation.finish(throwing: error)
+    }
+
+    package func open() -> (UUID, AsyncThrowingStream<TranscriptionEvent, Error>) {
+        let staged = stage()
+        commit(staged)
+        return (staged.id, staged.stream)
     }
     package func isCurrent(_ id: UUID) -> Bool { state.withLock { $0.id == id && $0.continuation != nil } }
+    @discardableResult
+    package func withCurrent(_ id: UUID, _ action: () -> Void) -> Bool {
+        state.withLock {
+            guard $0.id == id, $0.continuation != nil else { return false }
+            action()
+            return true
+        }
+    }
     package func send(_ event: TranscriptionEvent) { state.withLock { $0.continuation }?.yield(event) }
     package func send(_ event: TranscriptionEvent, id: UUID) {
         let current = state.withLock { state in state.id == id ? state.continuation : nil }
@@ -38,9 +64,16 @@ package final class SpeechSessionRelay: Sendable {
 
 package protocol SessionDriving: SpeechSessionSource {
     var sessionRelay: SpeechSessionRelay { get }
+    func sessionFinalizationPolicy(for id: UUID) -> SpeechFinalizationPolicy
+    func bindSessionID(_ id: UUID)
+    func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID)
     var finishesRelayOnStopReturn: Bool { get }
+    var isBusyStarting: Bool { get }
     func start(language: Locale) async throws
+    func start(language: Locale, relayID: UUID) async throws
+    func start(language: Locale, staged: SpeechSessionRelay.StagedRelay) async throws
     func stop() async
+    func cancel(relayID: UUID) async
     func pause() async
     func resume() async
     func captureDeviceStates() -> AsyncStream<AudioCaptureState>
@@ -48,25 +81,43 @@ package protocol SessionDriving: SpeechSessionSource {
 }
 
 extension SessionDriving {
+    package func sessionFinalizationPolicy(for id: UUID) -> SpeechFinalizationPolicy { .directAppleFallback }
+    package func bindSessionID(_ id: UUID) {}
+    package func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) {}
     package var finishesRelayOnStopReturn: Bool { false }
+    package var isBusyStarting: Bool { false }
+    package func start(language: Locale, relayID: UUID) async throws {
+        bindSessionID(relayID)
+        try await start(language: language)
+    }
+    package func start(language: Locale, staged: SpeechSessionRelay.StagedRelay) async throws {
+        sessionRelay.commit(staged)
+        try await start(language: language, relayID: staged.id)
+    }
+    package func cancel(relayID: UUID) async { await stop() }
     package func captureDeviceStates() -> AsyncStream<AudioCaptureState> { captureStates() }
     package func interruptCapture() async {
         await stop()
         sessionRelay.send(.state(.interrupted))
     }
     public func startSession(language: Locale) async throws -> any SpeechSession {
+        if isBusyStarting { throw RealtimeTranscriptionError.protocolRejected }
         if isActive { await stop() }
-        let (id, stream) = sessionRelay.open()
-        let session = DrivenSpeechSession(source: self, id: id, stream: stream, levels: audioLevels())
+        if isBusyStarting { throw RealtimeTranscriptionError.protocolRejected }
+        let staged = sessionRelay.stage()
         do {
-            try await start(language: language)
+            try await start(language: language, staged: staged)
             try Task.checkCancellation()
         } catch {
-            if Task.isCancelled { await stop() }
-            sessionRelay.finish(throwing: error)
+            if Task.isCancelled { await cancel(relayID: staged.id) }
+            if sessionRelay.isCurrent(staged.id) {
+                sessionRelay.finish(id: staged.id, throwing: error)
+            } else {
+                sessionRelay.abort(staged, throwing: error)
+            }
             throw error
         }
-        return session
+        return DrivenSpeechSession(source: self, id: staged.id, stream: staged.stream, levels: audioLevels())
     }
 }
 
@@ -103,6 +154,8 @@ private final class DrivenSpeechSession: SpeechSession {
         }
     }
     deinit { levels.cancel(); interruptions.cancel() }
+    var finalizationPolicy: SpeechFinalizationPolicy { source.sessionFinalizationPolicy(for: id) }
+    func updateFinalizationPolicy(_ policy: SpeechFinalizationPolicy) { source.setSessionFinalizationPolicy(policy, id: id) }
     func events() -> AsyncThrowingStream<TranscriptionEvent, Error> { stream }
     func pause() async { if source.sessionRelay.isCurrent(id) { await source.pause() } }
     func resume() async { if source.sessionRelay.isCurrent(id) { await source.resume() } }
@@ -117,7 +170,7 @@ private final class DrivenSpeechSession: SpeechSession {
         guard source.sessionRelay.isCurrent(id) else { return }
         levels.cancel()
         interruptions.cancel()
-        source.sessionRelay.finish(throwing: CancellationError())
-        await source.stop()
+        source.sessionRelay.finish(id: id, throwing: CancellationError())
+        await source.cancel(relayID: id)
     }
 }
