@@ -165,7 +165,7 @@ public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter {
             "language": language
         ]
         let json = try jsonData([
-            "user": ["uid": appKey],
+            "user": ["uid": "voxkit-client"],
             "audio": audioObj,
             "request": requestObj
         ])

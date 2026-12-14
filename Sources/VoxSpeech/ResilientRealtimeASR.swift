@@ -569,7 +569,11 @@ public struct HedgedRealtimeASRRunner: Sendable {
                                 try await attempt.send(pcm, sequence: UInt64(sequence))
                             }
                             try Task.checkCancellation()
-                            return .win(.init(provider: provider, text: try await attempt.finish()))
+                            let finished = try await attempt.finish()
+                            guard !finished.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                                throw RealtimeTranscriptionError.emptyTranscript
+                            }
+                            return .win(.init(provider: provider, text: finished))
                         } catch {
                             if Task.isCancelled { throw CancellationError() }
                             await health.recordFailure(for: provider)
@@ -697,7 +701,9 @@ public actor HybridRealtimeTranscriber {
                     do {
                         let text = try await fallback.transcribe(audio: audio.reduce(into: Data(), { $0.append($1) }), language: language)
                         try Task.checkCancellation()
-                        return .init(text: text, source: .batchFallback)
+                        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            return .init(text: text, source: .batchFallback)
+                        }
                     } catch { if isASRCancellation(error) { return nil } }
                 }
                 guard !Task.isCancelled else { return nil }

@@ -10,8 +10,8 @@ package final class WorkflowOwnedSpeechSession: SpeechSession, Sendable {
     }
     package var finalizationPolicy: SpeechFinalizationPolicy { .workflowBatchOwned }
     package func updateFinalizationPolicy(_ policy: SpeechFinalizationPolicy) {
-        guard policy != .workflowBatchOwned else { applyWorkflowPolicyOnce(); return }
-        base.updateFinalizationPolicy(policy)
+        _ = policy
+        applyWorkflowPolicyOnce()
     }
 
     private func applyWorkflowPolicyOnce() {
