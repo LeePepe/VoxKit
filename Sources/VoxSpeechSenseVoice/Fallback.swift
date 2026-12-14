@@ -84,6 +84,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             }
             let preparedCleanup: (UUID, any QuickRecordingReleaseControlling)?
             if let quick = retired.quick,
+               !retired.freezing,
                retired.frozen == nil,
                retired.session == nil,
                retired.phase != .initialPreparing,
@@ -170,10 +171,14 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     // Never call a provider, resume a waiter, or cancel a task while holding the lifecycle lock.
     private func replace(with next: Recording) throws {
         let previous = try state.withLock { state -> (Recording, [(UUID, PendingSwitchRelease)], (UUID, any QuickRecordingReleaseControlling)?)? in
+            let needsSameRailPreparedCleanup = state.current.map { current in
+                current.rail == next.rail && current.quick != nil && current.frozen == nil && current.session == nil
+            } ?? false
             guard state.current?.freezing != true,
                   state.current?.phase != .initialPreparing,
                   state.current?.phase != .switchingToApple,
                   state.applePreparationOwner == nil,
+                  !needsSameRailPreparedCleanup,
                   !state.isRailReserved(next.rail) else {
                 throw QuickRecordingReleaseError.noPreparedSession
             }
@@ -697,7 +702,9 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             }
         } else {
             let accepted = state.withLock { state -> Bool in
-                guard state.current?.token == token, state.current?.frozen == nil, state.current?.freezing == false else { return false }
+                guard state.current?.token == token, state.current?.frozen == nil,
+                      state.current?.freezing == false, state.applePreparationOwner == nil,
+                      !state.isRailReserved(.apple) else { return false }
                 state.current?.rail = .apple
                 state.current?.quick = nil
                 state.current?.phase = recovery ? .recovering : .starting
