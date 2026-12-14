@@ -711,7 +711,7 @@ final class SenseVoiceTests: XCTestCase {
 
     func testOldStartupFailureDoesNotEraseNewPrepare() async throws {
         let local = FakeSpeechSource(state: .idle, failureAfterPartial: false)
-        let apple = LifecycleSpeechSource(session: LifecycleSpeechSession(), blocksStart: true)
+        let apple = LifecycleSpeechSource(session: LifecycleSpeechSession(), blocksStart: true, ignoresCancellation: true)
         let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
         let oldStart = Task { try await source.startSession(language: Locale(identifier: "en-US")) }
         await apple.waitForStart()
@@ -1501,6 +1501,83 @@ final class SenseVoiceTests: XCTestCase {
             // expected
         }
         XCTAssertEqual(apple.startCount, 0)
+    }
+
+    func testNonAppleReplacementCannotStealEligibilityFromPreservedPrior() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = AppleLifecycleSpeechSource(session: localSession)
+        local.freezeHasRecognizedSpeech = true
+        let replacement = LifecycleSpeechSource(session: LifecycleSpeechSession(), blocksStart: true, ignoresCancellation: true)
+        replacement.freezeHasRecognizedSpeech = true
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: replacement)
+
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let consumer = Task { for try await _ in session.events() {} }
+        await localSession.waitForEvents()
+        localSession.fail()
+        await replacement.waitForStart()
+
+        let snapshot = try source.freezeQuickRecordingRelease()
+        XCTAssertTrue(snapshot.hasRecognizedSpeech)
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(replacement.completedEligibility, [false])
+        XCTAssertEqual(local.completedEligibility, [true])
+
+        await replacement.waitForStartCancellation()
+        replacement.releaseBlockedStart()
+        _ = try? await consumer.value
+    }
+
+    func testQuickReleaseCancelsSuspendedInitialStartSession() async throws {
+        let local = AppleLifecycleSpeechSource(session: LifecycleSpeechSession(), blocksStart: true)
+        local.freezeHasRecognizedSpeech = false
+        let apple = AppleLifecycleSpeechSource(session: LifecycleSpeechSession())
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+
+        try source.prepareQuickRecording()
+        let starting = Task { try await source.startSession(language: Locale(identifier: "en-US")) }
+        await local.waitForStart()
+
+        let snapshot = try source.freezeQuickRecordingRelease()
+        XCTAssertFalse(snapshot.hasRecognizedSpeech)
+        try await source.completeQuickRecordingRelease(snapshot)
+        await local.waitForStartCancellation()
+        do {
+            _ = try await starting.value
+            XCTFail("Expected CancellationError when quick release retires suspended initial start")
+        } catch is CancellationError {
+            // expected
+        }
+    }
+
+    func testModelStoreFastPathRejectsInGenerationSymlink() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sensevoice-fastpath-symlink-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let modelBytes = Data("fastpath-model".utf8)
+        let tokensBytes = Data("fastpath-tokens".utf8)
+        let testManifest = SenseVoiceModelManifest(
+            modelURL: URL(string: "https://example.invalid/model.onnx")!,
+            tokensURL: URL(string: "https://example.invalid/tokens.txt")!,
+            modelSHA256: sha256(modelBytes),
+            tokensSHA256: sha256(tokensBytes)
+        )
+        let downloader = RealTemporaryDownloader(modelBytes: modelBytes, tokensBytes: tokensBytes)
+        let store = SenseVoiceModelStore(manifest: testManifest, cacheDirectory: root, downloader: downloader)
+
+        let firstPaths = try await store.prepare()
+        XCTAssertEqual(downloader.downloadCount, 2)
+        let genDir = firstPaths.modelURL.deletingLastPathComponent()
+        let backupModel = genDir.appendingPathComponent("real-model.bin")
+        try FileManager.default.moveItem(at: firstPaths.modelURL, to: backupModel)
+        try FileManager.default.createSymbolicLink(at: firstPaths.modelURL, withDestinationURL: backupModel)
+
+        let freshStore = SenseVoiceModelStore(manifest: testManifest, cacheDirectory: root, downloader: downloader)
+        let secondPaths = try await freshStore.prepare()
+        XCTAssertEqual(downloader.downloadCount, 4)
+        XCTAssertNotEqual(secondPaths.modelURL.deletingLastPathComponent(), genDir)
     }
 
     private var manifest: SenseVoiceModelManifest {

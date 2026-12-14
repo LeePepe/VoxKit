@@ -333,7 +333,9 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         }
         defer { state.withLock { _ = $0.releases.removeValue(forKey: snapshot.sessionID) } }
         do {
-            let appleEligible = snapshot.hasRecognizedSpeech && frozen.hasRecognizedSpeech
+            let appleEligible = snapshot.hasRecognizedSpeech
+                && (release.source is any AppleCallbackReleaseSource)
+                && frozen.hasRecognizedSpeech
             try await release.source.completeQuickRecordingRelease(.init(sessionID: frozen.sessionID,
                 hasRecognizedSpeech: appleEligible))
             if let prior = release.preservedEligiblePrior {
@@ -362,6 +364,40 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         return recording
     }
 
+    private func startTrackedSession(on rail: Rail, token: UUID, language: Locale) async throws -> any SpeechSession {
+        let selectedSource = provider(rail)
+        let (gateStream, gateSignal) = AsyncStream<Void>.makeStream()
+        let startTask = Task<any SpeechSession, Error> {
+            var iterator = gateStream.makeAsyncIterator()
+            _ = await iterator.next()
+            try Task.checkCancellation()
+            return try await selectedSource.startSession(language: language)
+        }
+        let registered = state.withLock { state -> Bool in
+            guard !Task.isCancelled, let current = state.current, current.token == token,
+                  current.phase == .starting, current.rail == rail,
+                  current.frozen == nil, !current.freezing else { return false }
+            state.current?.startupTask = startTask
+            return true
+        }
+        guard registered else {
+            startTask.cancel()
+            gateSignal.finish()
+            if let late = try? await startTask.value { await late.cancel() }
+            throw CancellationError()
+        }
+        gateSignal.yield(())
+        gateSignal.finish()
+        defer {
+            state.withLock { if $0.current?.token == token { $0.current?.startupTask = nil } }
+        }
+        return try await withTaskCancellationHandler {
+            try await startTask.value
+        } onCancel: {
+            startTask.cancel()
+        }
+    }
+
     public func startSession(language: Locale) async throws -> any SpeechSession {
         let recording = try begin()
         let token = recording.token
@@ -370,42 +406,12 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             var rail = recording.rail
             let candidate: any SpeechSession
             do {
-                candidate = try await provider(rail).startSession(language: language)
+                candidate = try await startTrackedSession(on: rail, token: token, language: language)
             } catch {
                 guard rail == .local, !(error is CancellationError), !Task.isCancelled else { throw error }
                 try await switchToApple(token, recovery: false)
                 rail = .apple
-                let appleSource = apple
-                let (gateStream, gateSignal) = AsyncStream<Void>.makeStream()
-                let appleStart = Task<any SpeechSession, Error> {
-                    var iterator = gateStream.makeAsyncIterator()
-                    _ = await iterator.next()
-                    try Task.checkCancellation()
-                    return try await appleSource.startSession(language: language)
-                }
-                let registered = state.withLock { state -> Bool in
-                    guard !Task.isCancelled, let current = state.current, current.token == token,
-                          current.phase == .starting, current.rail == .apple,
-                          current.frozen == nil, !current.freezing else { return false }
-                    state.current?.startupTask = appleStart
-                    return true
-                }
-                guard registered else {
-                    appleStart.cancel()
-                    gateSignal.finish()
-                    if let late = try? await appleStart.value { await late.cancel() }
-                    throw CancellationError()
-                }
-                gateSignal.yield(())
-                gateSignal.finish()
-                defer {
-                    state.withLock { if $0.current?.token == token { $0.current?.startupTask = nil } }
-                }
-                candidate = try await withTaskCancellationHandler {
-                    try await appleStart.value
-                } onCancel: {
-                    appleStart.cancel()
-                }
+                candidate = try await startTrackedSession(on: .apple, token: token, language: language)
             }
             guard install(candidate, token: token, rail: rail, expected: .starting) else {
                 await candidate.cancel()

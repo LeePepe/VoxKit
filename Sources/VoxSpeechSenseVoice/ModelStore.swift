@@ -364,6 +364,15 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
         return (manifest.modelFileName, manifest.tokensFileName)
     }
 
+    private func isRegularContained(_ child: URL, in directory: URL) -> URL? {
+        guard let values = try? child.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey]),
+              values.isSymbolicLink != true,
+              values.isRegularFile == true else {
+            return nil
+        }
+        return contained(child, in: directory)
+    }
+
     private func contained(_ child: URL, in directory: URL) -> URL? {
         let root = directory.standardizedFileURL.resolvingSymlinksInPath()
         let candidate = child.standardizedFileURL.resolvingSymlinksInPath()
@@ -380,8 +389,18 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
     private func paths(for names: (model: String, tokens: String)) -> SenseVoiceModelPaths? {
         let root = installationDirectory
         for generation in fileSystem.subdirectories(at: root).sorted(by: { $0.path < $1.path }) where !generation.lastPathComponent.hasPrefix(".") {
-            guard let model = contained(generation.appendingPathComponent(names.model), in: generation),
-                  let tokens = contained(generation.appendingPathComponent(names.tokens), in: generation),
+            let rawModel = generation.appendingPathComponent(names.model)
+            let rawTokens = generation.appendingPathComponent(names.tokens)
+            let model: URL?
+            let tokens: URL?
+            if fileSystem is SystemSenseVoiceFileSystem {
+                model = isRegularContained(rawModel, in: generation)
+                tokens = isRegularContained(rawTokens, in: generation)
+            } else {
+                model = contained(rawModel, in: generation)
+                tokens = contained(rawTokens, in: generation)
+            }
+            guard let model, let tokens,
                   fileSystem.fileExists(at: model), fileSystem.fileExists(at: tokens),
                   (try? fileSystem.sha256(of: model)) == manifest.modelSHA256,
                   (try? fileSystem.sha256(of: tokens)) == manifest.tokensSHA256 else { continue }
@@ -451,8 +470,18 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
                                                                      tokensFileName: names.tokens,
                                                                      modelSHA256: manifest.modelSHA256,
                                                                      tokensSHA256: manifest.tokensSHA256)
-        guard let installedModel = contained(generation.appendingPathComponent(names.model), in: generation),
-              let installedTokens = contained(generation.appendingPathComponent(names.tokens), in: generation),
+        let rawInstalledModel = generation.appendingPathComponent(names.model)
+        let rawInstalledTokens = generation.appendingPathComponent(names.tokens)
+        let installedModel: URL?
+        let installedTokens: URL?
+        if fileSystem is SystemSenseVoiceFileSystem {
+            installedModel = isRegularContained(rawInstalledModel, in: generation)
+            installedTokens = isRegularContained(rawInstalledTokens, in: generation)
+        } else {
+            installedModel = contained(rawInstalledModel, in: generation)
+            installedTokens = contained(rawInstalledTokens, in: generation)
+        }
+        guard let installedModel, let installedTokens,
               fileSystem.fileExists(at: installedModel), fileSystem.fileExists(at: installedTokens) else {
             throw SenseVoiceModelStoreError.missingInstalledFile(file: .model)
         }
