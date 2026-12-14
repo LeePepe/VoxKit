@@ -154,8 +154,16 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
                 }
                 do {
                     try createDirectory(at: staging)
-                    try FileManager.default.copyItem(at: model, to: staging.appendingPathComponent(modelFileName))
-                    try FileManager.default.copyItem(at: tokens, to: staging.appendingPathComponent(tokensFileName))
+                    let stagedModel = staging.appendingPathComponent(modelFileName)
+                    let stagedTokens = staging.appendingPathComponent(tokensFileName)
+                    try FileManager.default.copyItem(at: model, to: stagedModel)
+                    try FileManager.default.copyItem(at: tokens, to: stagedTokens)
+                    guard try sha256(of: stagedModel) == modelSHA256 else {
+                        throw SenseVoiceModelStoreError.invalidChecksum(file: .model)
+                    }
+                    guard try sha256(of: stagedTokens) == tokensSHA256 else {
+                        throw SenseVoiceModelStoreError.invalidChecksum(file: .tokens)
+                    }
                     try FileManager.default.moveItem(at: staging, to: generation)
                     return generation
                 } catch {
@@ -242,6 +250,10 @@ public struct URLSessionSenseVoiceModelDownloader: SenseVoiceModelDownloading, S
             _ = error.domain
             throw SenseVoiceModelStoreError.downloadFailed
         } catch {
+            throw SenseVoiceModelStoreError.downloadFailed
+        }
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            try? FileManager.default.removeItem(at: temporary)
             throw SenseVoiceModelStoreError.downloadFailed
         }
         let total = response.expectedContentLength

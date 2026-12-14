@@ -36,6 +36,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         var freezing = false
         var frozen: QuickRecordingReleaseSnapshot?
         var pendingSwitchRelease: PendingSwitchRelease?
+        var preservedEligiblePrior: PendingSwitchRelease?
         var session: (any SpeechSession)?
         // The stream pump itself performs recovery, including the suspended Apple start.
         var pump: Task<Void, Never>?
@@ -45,6 +46,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         let snapshot: QuickRecordingReleaseSnapshot
         let source: any QuickRecordingReleaseControlling
         let providerSnapshot: QuickRecordingReleaseSnapshot?
+        var preservedEligiblePrior: PendingSwitchRelease? = nil
         var completing = false
     }
     private struct State: Sendable {
@@ -52,6 +54,13 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         var releases: [UUID: Release] = [:]
         var applePreparationOwner: UUID?
         var lastRail: Rail?
+
+        func isRailReserved(_ rail: Rail) -> Bool {
+            if current?.preservedEligiblePrior?.rail == rail { return true }
+            return releases.values.contains {
+                ($0.rail == rail && $0.providerSnapshot != nil) || $0.preservedEligiblePrior?.rail == rail
+            }
+        }
 
         mutating func retire(_ token: UUID) -> Recording? {
             guard current?.token == token else { return nil }
@@ -133,7 +142,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                   state.current?.phase != .initialPreparing,
                   state.current?.phase != .switchingToApple,
                   state.applePreparationOwner == nil,
-                  !state.releases.values.contains(where: { $0.rail == next.rail && $0.providerSnapshot != nil }) else {
+                  !state.isRailReserved(next.rail) else {
                 throw QuickRecordingReleaseError.noPreparedSession
             }
             let previous = state.current.flatMap { state.retire($0.token) }
@@ -148,7 +157,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         guard let recording else { return }
         recording.pump?.cancel()
         if let session = recording.session { Task { await session.cancel() } }
-        if let pending = recording.pendingSwitchRelease {
+        for pending in [recording.pendingSwitchRelease, recording.preservedEligiblePrior].compactMap({ $0 }) {
             let cleanupID = UUID()
             state.withLock { state in
                 state.releases[cleanupID] = Release(rail: pending.rail, snapshot: pending.snapshot,
@@ -236,11 +245,31 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         }
         let evidence = underlying != nil && (current.appleEvidence || (releaseSource is any AppleCallbackReleaseSource && underlying?.hasRecognizedSpeech == true))
         let snapshot = QuickRecordingReleaseSnapshot(sessionID: current.token, hasRecognizedSpeech: evidence)
-        try state.withLock { state in
-            guard state.current?.token == current.token else { throw CancellationError() }
+        let (committed, lostRaceCleanupID) = state.withLock { state -> (Bool, UUID?) in
+            guard state.current?.token == current.token else {
+                guard let underlying else { return (false, nil) }
+                let cleanupID = UUID()
+                state.releases[cleanupID] = Release(rail: releaseRail, snapshot: underlying,
+                                                    source: releaseSource, providerSnapshot: underlying,
+                                                    completing: true)
+                return (false, cleanupID)
+            }
+            let preserved = state.current?.preservedEligiblePrior
+            state.current?.preservedEligiblePrior = nil
             state.current?.freezing = false
             state.current?.frozen = snapshot
-            state.releases[current.token] = Release(rail: releaseRail, snapshot: snapshot, source: releaseSource, providerSnapshot: underlying)
+            state.releases[current.token] = Release(rail: releaseRail, snapshot: snapshot, source: releaseSource,
+                                                    providerSnapshot: underlying, preservedEligiblePrior: preserved)
+            return (true, nil)
+        }
+        guard committed else {
+            if let lostRaceCleanupID, let underlying {
+                Task {
+                    defer { state.withLock { _ = $0.releases.removeValue(forKey: lostRaceCleanupID) } }
+                    try? await releaseSource.completeQuickRecordingRelease(.init(sessionID: underlying.sessionID, hasRecognizedSpeech: false))
+                }
+            }
+            throw CancellationError()
         }
         return snapshot
     }
@@ -266,9 +295,18 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         guard let frozen = release.providerSnapshot else { return }
         defer { state.withLock { _ = $0.releases.removeValue(forKey: snapshot.sessionID) } }
         do {
+            let appleEligible = snapshot.hasRecognizedSpeech && frozen.hasRecognizedSpeech
             try await release.source.completeQuickRecordingRelease(.init(sessionID: frozen.sessionID,
-                hasRecognizedSpeech: snapshot.hasRecognizedSpeech && frozen.hasRecognizedSpeech))
+                hasRecognizedSpeech: appleEligible))
+            if let prior = release.preservedEligiblePrior {
+                let priorEligible = snapshot.hasRecognizedSpeech && !appleEligible
+                try await prior.source.completeQuickRecordingRelease(.init(sessionID: prior.snapshot.sessionID,
+                    hasRecognizedSpeech: priorEligible))
+            }
         } catch {
+            if let prior = release.preservedEligiblePrior {
+                try? await prior.source.completeQuickRecordingRelease(.init(sessionID: prior.snapshot.sessionID, hasRecognizedSpeech: false))
+            }
             dispose(recording)
             throw sanitizedSenseVoiceError(error)
         }
@@ -391,7 +429,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             let reserved = state.withLock { state -> Bool in
                 guard state.current?.token == token, state.current?.frozen == nil,
                       state.current?.freezing == false, state.applePreparationOwner == nil,
-                      !state.releases.values.contains(where: { $0.rail == .apple && $0.providerSnapshot != nil }) else { return false }
+                      !state.isRailReserved(.apple) else { return false }
                 state.applePreparationOwner = token
                 return true
             }
@@ -418,12 +456,15 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                 }
                 let unclaimed = state.current?.pendingSwitchRelease
                 state.current?.pendingSwitchRelease = nil
+                if sticky, let unclaimed {
+                    state.current?.preservedEligiblePrior = unclaimed
+                }
                 state.current?.rail = .apple
                 state.current?.quick = quick
                 state.current?.phase = recovery ? .recovering : .starting
                 state.lastRail = .apple
                 state.applePreparationOwner = nil
-                return (true, unclaimed)
+                return (true, sticky ? nil : unclaimed)
             }
             if !accepted {
                 if let frozen = try? quick.freezeQuickRecordingRelease() {
@@ -439,14 +480,22 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                 do {
                     try await unclaimedPrior.source.completeQuickRecordingRelease(.init(sessionID: unclaimedPrior.snapshot.sessionID, hasRecognizedSpeech: false))
                 } catch {
-                    let stillOwnsApple = state.withLock { state -> Bool in
+                    let appleCleanupID = state.withLock { state -> UUID? in
                         guard let current = state.current, current.token == token,
-                              current.frozen == nil, !current.freezing else { return false }
+                              current.frozen == nil, !current.freezing else { return nil }
                         _ = state.retire(token)
-                        return true
+                        let id = UUID()
+                        let placeholder = QuickRecordingReleaseSnapshot(sessionID: token, hasRecognizedSpeech: false)
+                        state.releases[id] = Release(rail: .apple, snapshot: placeholder,
+                                                     source: quick, providerSnapshot: placeholder,
+                                                     completing: true)
+                        return id
                     }
-                    if stillOwnsApple, let appleFrozen = try? quick.freezeQuickRecordingRelease() {
-                        try? await quick.completeQuickRecordingRelease(.init(sessionID: appleFrozen.sessionID, hasRecognizedSpeech: false))
+                    if let appleCleanupID {
+                        defer { state.withLock { _ = $0.releases.removeValue(forKey: appleCleanupID) } }
+                        if let appleFrozen = try? quick.freezeQuickRecordingRelease() {
+                            try? await quick.completeQuickRecordingRelease(.init(sessionID: appleFrozen.sessionID, hasRecognizedSpeech: false))
+                        }
                     }
                     throw sanitizedSenseVoiceError(error)
                 }
@@ -517,7 +566,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         } catch {
             let failed = state.withLock { $0.retire(token) }
             await failed?.session?.cancel()
-            if let pending = failed?.pendingSwitchRelease {
+            for pending in [failed?.pendingSwitchRelease, failed?.preservedEligiblePrior].compactMap({ $0 }) {
                 let cleanupID = UUID()
                 state.withLock { state in
                     state.releases[cleanupID] = Release(rail: pending.rail, snapshot: pending.snapshot,
@@ -536,28 +585,24 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     }
     fileprivate func abandon(_ token: UUID) { dispose(state.withLock { $0.retire(token) }) }
     fileprivate func teardown(_ token: UUID, cancel: Bool) async {
-        guard let (recording, cleanupID) = state.withLock({ state -> (Recording, UUID?)? in
+        guard let (recording, cleanups) = state.withLock({ state -> (Recording, [(UUID, PendingSwitchRelease)])? in
             guard let retired = state.retire(token) else { return nil }
             state.lastRail = retired.rail
-            let cleanupID: UUID?
-            if let pending = retired.pendingSwitchRelease {
+            var cleanups: [(UUID, PendingSwitchRelease)] = []
+            for pending in [retired.pendingSwitchRelease, retired.preservedEligiblePrior].compactMap({ $0 }) {
                 let id = UUID()
                 state.releases[id] = Release(rail: pending.rail, snapshot: pending.snapshot,
                                              source: pending.source, providerSnapshot: pending.snapshot,
                                              completing: true)
-                cleanupID = id
-            } else {
-                cleanupID = nil
+                cleanups.append((id, pending))
             }
-            return (retired, cleanupID)
+            return (retired, cleanups)
         }) else { return }
         didBeginTeardown?()
         if cancel || recording.session == nil { recording.pump?.cancel() }
         if cancel { await recording.session?.cancel() } else { await recording.session?.stop() }
-        if let pending = recording.pendingSwitchRelease {
-            defer {
-                if let cleanupID { state.withLock { _ = $0.releases.removeValue(forKey: cleanupID) } }
-            }
+        for (cleanupID, pending) in cleanups {
+            defer { state.withLock { _ = $0.releases.removeValue(forKey: cleanupID) } }
             try? await pending.source.completeQuickRecordingRelease(.init(sessionID: pending.snapshot.sessionID, hasRecognizedSpeech: false))
         }
     }
