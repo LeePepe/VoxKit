@@ -120,6 +120,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     private let beforeRecoveryStart: (@Sendable () async -> Void)?
     private let beforeRecoveryInstall: (@Sendable () async -> Void)?
     private let didBeginTeardown: (@Sendable () -> Void)?
+    fileprivate let didJoinInFlightStop: (@Sendable () -> Void)?
 
     public convenience init(local: any SpeechSessionSource, apple: any SpeechSessionSource,
                             localLoading: (any ModelLoadingStateProviding)? = nil) {
@@ -130,13 +131,15 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                  localLoading: (any ModelLoadingStateProviding)? = nil,
                  beforeRecoveryStart: (@Sendable () async -> Void)? = nil,
                  beforeRecoveryInstall: (@Sendable () async -> Void)? = nil,
-                 didBeginTeardown: (@Sendable () -> Void)? = nil) {
+                 didBeginTeardown: (@Sendable () -> Void)? = nil,
+                 didJoinInFlightStop: (@Sendable () -> Void)? = nil) {
         self.local = local
         self.apple = apple
         self.localLoading = localLoading ?? (local as? any ModelLoadingStateProviding) ?? IdleModelLoadingState()
         self.beforeRecoveryStart = beforeRecoveryStart
         self.beforeRecoveryInstall = beforeRecoveryInstall
         self.didBeginTeardown = didBeginTeardown
+        self.didJoinInFlightStop = didJoinInFlightStop
     }
 
     private var preferredRail: Rail { localLoading.modelLoadingState == .ready ? .local : .apple }
@@ -817,12 +820,16 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                 for try await event in primary.events() {
                     try Task.checkCancellation()
                     if case .partial(let result) = event { preview = result }
+                    output.yield(event)
                     if case .final = event {
                         yieldedFinal = true
-                        state.withLock { if $0.current?.token == token { $0.current?.receivedFinal = true } }
+                        let retired = state.withLock { state -> Bool in
+                            guard state.current?.token == token else { return true }
+                            state.current?.receivedFinal = true
+                            return false
+                        }
+                        if retired { break }
                     }
-                    output.yield(event)
-                    if case .final = event, state.withLock({ $0.current?.token != token }) { break }
                 }
             } catch {
                 guard rail == .local, !(error is CancellationError), !Task.isCancelled else { throw error }
@@ -863,12 +870,16 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                     }
                     for try await event in candidate.events() {
                         try Task.checkCancellation()
+                        output.yield(event)
                         if case .final = event {
                             yieldedFinal = true
-                            state.withLock { if $0.current?.token == token { $0.current?.receivedFinal = true } }
+                            let retired = state.withLock { state -> Bool in
+                                guard state.current?.token == token else { return true }
+                                state.current?.receivedFinal = true
+                                return false
+                            }
+                            if retired { break }
                         }
-                        output.yield(event)
-                        if case .final = event, state.withLock({ $0.current?.token != token }) { break }
                     }
                 }
             }
@@ -994,16 +1005,17 @@ private final class FallbackSpeechSession: SpeechSession {
     func pause() async { await source.session(for: token)?.pause() }
     func resume() async { await source.session(for: token)?.resume() }
     func stop() async {
-        let task = stopTask.withLock { current -> Task<Void, Never> in
-            if let current { return current }
+        let (task, joined) = stopTask.withLock { current -> (Task<Void, Never>, Bool) in
+            if let current { return (current, true) }
             let created = Task { [source, token, pump] in
                 let owned = await source.teardown(token, cancel: false)
                 if !owned { pump.cancel() }
                 await pump.value
             }
             current = created
-            return created
+            return (created, false)
         }
+        if joined { source.didJoinInFlightStop?() }
         await task.value
     }
     func cancel() async {

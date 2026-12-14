@@ -1051,9 +1051,11 @@ final class SenseVoiceTests: XCTestCase {
 
         // Case B: Concurrent second stop() joins the first drain without cancelling the pump or dropping .final.
         let joinSession = ControllableOpenRelaySession(suspendStop: true)
+        let joinedGate = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let joinSource = SenseVoiceAppleFallbackSource(
             local: FakeSpeechSource(state: .idle, failureAfterPartial: false),
-            apple: OpenSource(session: joinSession)
+            apple: OpenSource(session: joinSession),
+            didJoinInFlightStop: { joinedGate.continuation.yield() }
         )
         let s2 = try await joinSource.startSession(language: Locale(identifier: "zh-Hans"))
         let consumer2 = Task { () -> [TranscriptionEvent] in
@@ -1065,6 +1067,8 @@ final class SenseVoiceTests: XCTestCase {
         let stop1 = Task { await s2.stop() }
         await joinSession.waitForStopEntered()
         let stop2 = Task { await s2.stop() }
+        var joinIt = joinedGate.stream.makeAsyncIterator()
+        _ = await joinIt.next()
         joinSession.releaseStop()
         await stop1.value
         await stop2.value
