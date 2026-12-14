@@ -884,7 +884,7 @@ final class SenseVoiceTests: XCTestCase {
         }
     }
 
-    func testReleaseClaimRequiresExactEligibilityMatchInBothDirections() async throws {
+    func testReleaseClaimAllowsDiscardDowngradeAndRejectsUpgrade() async throws {
         let localTrue = AppleLifecycleSpeechSource(session: LifecycleSpeechSession())
         localTrue.freezeHasRecognizedSpeech = true
         let sourceTrue = SenseVoiceAppleFallbackSource(
@@ -894,11 +894,10 @@ final class SenseVoiceTests: XCTestCase {
         try sourceTrue.prepareQuickRecording()
         let authenticTrue = try sourceTrue.freezeQuickRecordingRelease()
         XCTAssertTrue(authenticTrue.hasRecognizedSpeech)
-        // Downgraded snapshot must NOT claim or consume authentic true release.
+        // Contract allows explicit true -> false discard downgrade and frees the rail.
         try await sourceTrue.completeQuickRecordingRelease(.init(sessionID: authenticTrue.sessionID, hasRecognizedSpeech: false))
-        XCTAssertEqual(localTrue.completeCount, 0)
-        try await sourceTrue.completeQuickRecordingRelease(authenticTrue)
-        XCTAssertEqual(localTrue.completedEligibility, [true])
+        XCTAssertEqual(localTrue.completedEligibility, [false])
+        try sourceTrue.prepareQuickRecording()
 
         let localFalse = AppleLifecycleSpeechSource(session: LifecycleSpeechSession())
         localFalse.freezeHasRecognizedSpeech = false
@@ -914,6 +913,122 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(localFalse.completeCount, 0)
         try await sourceFalse.completeQuickRecordingRelease(authenticFalse)
         XCTAssertEqual(localFalse.completedEligibility, [false])
+    }
+
+    func testFallbackStopDrainsFinalFromOpenEndedAppleRelayWithoutHanging() async throws {
+        final class OpenRelayAppleSession: SpeechSession, @unchecked Sendable {
+            private let pair = AsyncThrowingStream<TranscriptionEvent, Error>.makeStream()
+            private let eventsGate = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            func events() -> AsyncThrowingStream<TranscriptionEvent, Error> {
+                eventsGate.continuation.yield()
+                return pair.stream
+            }
+            func waitForEvents() async {
+                var iterator = eventsGate.stream.makeAsyncIterator()
+                _ = await iterator.next()
+            }
+            func pause() async {}
+            func resume() async {}
+            func stop() async {
+                // Mirror AppleSpeechTranscriber: emit .final WITHOUT closing the relay.
+                pair.continuation.yield(.final(.init(
+                    text: "open relay apple final",
+                    type: .final,
+                    confidence: nil,
+                    timestamp: Date(),
+                    locale: Locale(identifier: "zh-Hans")
+                )))
+            }
+            func cancel() async { pair.continuation.finish(throwing: CancellationError()) }
+        }
+        final class OpenRelaySource: SpeechSessionSource, @unchecked Sendable {
+            let session: OpenRelayAppleSession
+            init(session: OpenRelayAppleSession) { self.session = session }
+            var providerKind: ASRProviderType { .apple }
+            var isSpeechAvailable: Bool { true }
+            var supportedLanguages: [Locale] { [Locale(identifier: "zh-Hans")] }
+            var isActive: Bool { false }
+            var hasMicrophonePermission: Bool { true }
+            var hasSpeechPermission: Bool { true }
+            func requestMicrophonePermission() async -> Bool { true }
+            func requestSpeechPermission() async -> Bool { true }
+            func captureStates() -> AsyncStream<AudioCaptureState> { AsyncStream { $0.yield(.idle); $0.finish() } }
+            func audioLevels() -> AsyncStream<Float> { AsyncStream { $0.finish() } }
+            func startSession(language: Locale) async throws -> any SpeechSession { session }
+        }
+        let appleSession = OpenRelayAppleSession()
+        let source = SenseVoiceAppleFallbackSource(
+            local: FakeSpeechSource(state: .idle, failureAfterPartial: false),
+            apple: OpenRelaySource(session: appleSession)
+        )
+        let session = try await source.startSession(language: Locale(identifier: "zh-Hans"))
+        let events = session.events()
+        let consumer = Task { () -> [TranscriptionEvent] in
+            var received: [TranscriptionEvent] = []
+            for try await event in events { received.append(event) }
+            return received
+        }
+        await appleSession.waitForEvents()
+        await session.stop()
+        let received = try await consumer.value
+        XCTAssertTrue(received.contains {
+            if case .final(let r) = $0 { return r.text == "open relay apple final" }
+            return false
+        })
+    }
+
+    func testModelStoreRejectsSymlinkedInstallationsAncestorDirectory() async throws {
+        func sha256Hex(_ data: Data) -> String {
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sv-ancestor-\(UUID().uuidString)", isDirectory: true)
+        let cache = root.appendingPathComponent("cache", isDirectory: true)
+        let outside = root.appendingPathComponent("outside", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+
+        let modelBytes = Data("model-bytes".utf8)
+        let tokensBytes = Data("tokens-bytes".utf8)
+        let manifest = SenseVoiceModelManifest(
+            modelURL: URL(string: "https://example.invalid/model.onnx")!,
+            tokensURL: URL(string: "https://example.invalid/tokens.txt")!,
+            modelSHA256: sha256Hex(modelBytes),
+            tokensSHA256: sha256Hex(tokensBytes)
+        )
+        // Populate a valid generation inside `outside` and symlink `cache/installations` -> `outside`.
+        let identity = "\(manifest.modelFileName)\0\(manifest.tokensFileName)\0\(manifest.modelSHA256)\0\(manifest.tokensSHA256)"
+        let key = sha256Hex(Data(identity.utf8))
+        let outsideGen = outside.appendingPathComponent(key, isDirectory: true).appendingPathComponent("gen-1", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideGen, withIntermediateDirectories: true)
+        try modelBytes.write(to: outsideGen.appendingPathComponent(manifest.modelFileName))
+        try tokensBytes.write(to: outsideGen.appendingPathComponent(manifest.tokensFileName))
+        try FileManager.default.createSymbolicLink(
+            at: cache.appendingPathComponent("installations"),
+            withDestinationURL: outside
+        )
+
+        struct InlineDownloader: SenseVoiceModelDownloading {
+            let model: Data
+            let tokens: Data
+            func download(from source: URL, to destination: URL, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
+                let bytes = source.lastPathComponent.hasSuffix(".onnx") ? model : tokens
+                try bytes.write(to: destination)
+                progress(Int64(bytes.count), Int64(bytes.count))
+            }
+        }
+        let store = SenseVoiceModelStore(
+            manifest: manifest,
+            cacheDirectory: cache,
+            downloader: InlineDownloader(model: modelBytes, tokens: tokensBytes)
+        )
+        XCTAssertEqual(store.modelLoadingState, ModelLoadingState.idle)
+        do {
+            _ = try await store.prepare()
+            XCTFail("Expected symlinked installations ancestor to be rejected")
+        } catch {
+            XCTAssertEqual(error as? SenseVoiceModelStoreError, .unavailable)
+        }
     }
 
     func testSwitchToAppleCancelsPriorSessionWhenReleaseCompletionThrows() async throws {

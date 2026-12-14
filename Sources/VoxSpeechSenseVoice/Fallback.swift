@@ -381,7 +381,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         let claim = state.withLock { state -> (Release, RetiredCleanup?)? in
             guard var release = state.releases[snapshot.sessionID],
                   !release.completing,
-                  snapshot.hasRecognizedSpeech == release.snapshot.hasRecognizedSpeech else { return nil }
+                  !snapshot.hasRecognizedSpeech || release.snapshot.hasRecognizedSpeech else { return nil }
             if release.providerSnapshot == nil {
                 state.releases.removeValue(forKey: snapshot.sessionID)
             } else {
@@ -812,6 +812,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                     try Task.checkCancellation()
                     if case .partial(let result) = event { preview = result }
                     output.yield(event)
+                    if case .final = event, state.withLock({ $0.current?.token != token }) { break }
                 }
             } catch {
                 guard rail == .local, !(error is CancellationError), !Task.isCancelled else { throw error }
@@ -853,6 +854,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                     for try await event in candidate.events() {
                         try Task.checkCancellation()
                         output.yield(event)
+                        if case .final = event, state.withLock({ $0.current?.token != token }) { break }
                     }
                 }
             }
@@ -876,10 +878,16 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                    !Task.isCancelled,
                    !(error is CancellationError) {
                     let existingSession = state.current?.session
+                    var teardownID: UUID?
+                    if existingSession != nil, let rail = state.current?.rail {
+                        let id = UUID()
+                        state.activeTeardownReservations[id] = rail
+                        teardownID = id
+                    }
                     state.current?.session = nil
                     state.current?.pump = nil
                     state.current?.phase = .ended
-                    return ([], nil, nil, existingSession)
+                    return ([], nil, teardownID, existingSession)
                 }
                 guard let (retired, cleanups, preparedCleanup, teardownID) = state.retireAndReserveCleanups(token) else { return ([], nil, nil, nil) }
                 return (cleanups, preparedCleanup, teardownID, retired.session)
@@ -908,12 +916,12 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         state.withLock { $0.current?.token == token ? $0.current?.session : nil }
     }
     fileprivate func abandon(_ token: UUID) { dispose(state.withLock { $0.retireAndReserveCleanups(token) }) }
-    fileprivate func teardown(_ token: UUID, cancel: Bool) async {
+    fileprivate func teardown(_ token: UUID, cancel: Bool) async -> Bool {
         guard let (recording, cleanups, preparedCleanup, sessionTeardownID) = state.withLock({ state -> RetiredCleanup? in
             guard let result = state.retireAndReserveCleanups(token) else { return nil }
             state.lastRail = result.0.rail
             return result
-        }) else { return }
+        }) else { return false }
         defer {
             if let sessionTeardownID {
                 state.withLock { _ = $0.activeTeardownReservations.removeValue(forKey: sessionTeardownID) }
@@ -933,6 +941,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                 try? await quick.completeQuickRecordingRelease(.init(sessionID: frozen.sessionID, hasRecognizedSpeech: false))
             }
         }
+        return true
     }
 }
 
@@ -958,11 +967,12 @@ private final class FallbackSpeechSession: SpeechSession {
     func pause() async { await source.session(for: token)?.pause() }
     func resume() async { await source.session(for: token)?.resume() }
     func stop() async {
-        await source.teardown(token, cancel: false)
+        let owned = await source.teardown(token, cancel: false)
+        if !owned { pump.cancel() }
         await pump.value
     }
     func cancel() async {
-        await source.teardown(token, cancel: true)
+        _ = await source.teardown(token, cancel: true)
         pump.cancel()
         await pump.value
     }

@@ -365,13 +365,39 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
         return (manifest.modelFileName, manifest.tokensFileName)
     }
 
-    private func isRegularContained(_ child: URL, in directory: URL) -> URL? {
-        guard let values = try? child.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey]),
-              values.isSymbolicLink != true,
-              values.isRegularFile == true else {
+    private func isDirectoryWithoutSymlinkAncestors(_ directory: URL, under root: URL) -> URL? {
+        let resolvedRoot = root.standardizedFileURL.resolvingSymlinksInPath()
+        let standardizedRoot = root.standardizedFileURL
+        let standardizedDir = directory.standardizedFileURL
+        let rootPrefix = standardizedRoot.path.hasSuffix("/") ? standardizedRoot.path : standardizedRoot.path + "/"
+        guard standardizedDir.path == standardizedRoot.path || standardizedDir.path.hasPrefix(rootPrefix) else {
             return nil
         }
-        return contained(child, in: directory)
+        let relative = standardizedDir.path == standardizedRoot.path
+            ? ""
+            : String(standardizedDir.path.dropFirst(rootPrefix.count))
+        var cursor = standardizedRoot
+        for component in relative.split(separator: "/") {
+            cursor = cursor.appendingPathComponent(String(component), isDirectory: true)
+            guard let values = try? cursor.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey]),
+                  values.isSymbolicLink != true,
+                  values.isDirectory == true else {
+                return nil
+            }
+        }
+        return contained(directory, in: resolvedRoot)
+    }
+
+    private func isRegularContained(_ child: URL, in directory: URL) -> URL? {
+        guard isDirectoryWithoutSymlinkAncestors(directory, under: cacheDirectory) != nil,
+              let values = try? child.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey]),
+              values.isSymbolicLink != true,
+              values.isRegularFile == true,
+              let resolved = contained(child, in: directory),
+              contained(resolved, in: cacheDirectory) != nil else {
+            return nil
+        }
+        return resolved
     }
 
     private func contained(_ child: URL, in directory: URL) -> URL? {
@@ -389,6 +415,10 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
 
     private func paths(for names: (model: String, tokens: String)) -> SenseVoiceModelPaths? {
         let root = installationDirectory
+        if fileSystem is SystemSenseVoiceFileSystem,
+           isDirectoryWithoutSymlinkAncestors(root, under: cacheDirectory) == nil {
+            return nil
+        }
         for generation in fileSystem.subdirectories(at: root).sorted(by: { $0.path < $1.path }) where !generation.lastPathComponent.hasPrefix(".") {
             let rawModel = generation.appendingPathComponent(names.model)
             let rawTokens = generation.appendingPathComponent(names.tokens)
@@ -479,6 +509,10 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
         try Task.checkCancellation()
         let installation = installationDirectory
         try fileSystem.createDirectory(at: installation)
+        if fileSystem is SystemSenseVoiceFileSystem,
+           isDirectoryWithoutSymlinkAncestors(installation, under: cacheDirectory) == nil {
+            throw SenseVoiceModelStoreError.unavailable
+        }
         let generation = try fileSystem.atomicallyInstallImmutable(model: model, tokens: tokens, in: installation,
                                                                      modelFileName: names.model,
                                                                      tokensFileName: names.tokens,
