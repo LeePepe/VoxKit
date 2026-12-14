@@ -125,7 +125,13 @@ actor DefaultRealtimeTranscriptionSession {
     func receive(_ data: Data) async throws {
         guard phase != .completed, phase != .failed else { return }
         guard data.count <= 1_048_576 else { throw RealtimeTranscriptionError.invalidEvent }
-        guard let event = try adapter.parse(data) else { return }
+        let parsed: RealtimeProtocolEvent?
+        do {
+            parsed = try adapter.parse(data)
+        } catch {
+            throw RealtimeTranscriptionError.invalidEvent
+        }
+        guard let event = parsed else { return }
         switch event.kind {
         case .ready:
             guard phase == .configuring else { return }

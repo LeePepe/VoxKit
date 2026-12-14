@@ -17,9 +17,20 @@ public struct AzureRealtimeTranscriptionConfig: Sendable, CustomStringConvertibl
     let backupApiKey: Credential?
     let backupDeployment: String?
 
+    public init(endpoint: URL, apiKey: Credential, deployment: String) throws {
+        try self.init(
+            endpoint: endpoint,
+            apiKey: apiKey,
+            deployment: deployment,
+            backupEndpoint: nil,
+            backupApiKey: nil,
+            backupDeployment: nil
+        )
+    }
+
     public init(endpoint: URL, apiKey: Credential, deployment: String,
-                backupEndpoint: URL? = nil, backupApiKey: Credential? = nil,
-                backupDeployment: String? = nil) throws {
+                backupEndpoint: URL?, backupApiKey: Credential?,
+                backupDeployment: String?) throws {
         guard endpoint.scheme == "https", endpoint.host?.isEmpty == false,
               endpoint.user == nil, endpoint.password == nil, endpoint.query == nil, endpoint.fragment == nil,
               endpoint.path.isEmpty || endpoint.path == "/",

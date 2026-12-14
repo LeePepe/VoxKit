@@ -225,4 +225,62 @@ final class RealtimeSessionTests: XCTestCase {
         await session.cancel()
         try await session.receive(oversized)
     }
+
+    func testTransportMalformedJSONAndMissingItemIDFailWithInvalidEvent() async throws {
+        for payload in ["not-json{", #"{"type":"conversation.item.input_audio_transcription.delta","delta":"missing-id"}"#] {
+            let socket = FakeRealtimeTransport(completeOnCommit: false)
+            let session = DefaultRealtimeTranscriptionSession(config: try config(), transport: socket, onPartial: { _ in })
+            try await session.open(language: "zh")
+            try await session.append(Data(repeating: 0, count: 4800))
+            await socket.enqueue(payload)
+            do {
+                _ = try await session.finish()
+                XCTFail("Expected invalidEvent for payload \(payload)")
+            } catch {
+                XCTAssertEqual(error as? RealtimeTranscriptionError, .invalidEvent)
+            }
+        }
+    }
+
+    func testSequenceFreeCommitResponseStillCompletesSession() async throws {
+        let socket = SequenceFreeCommitTransport()
+        let session = DefaultRealtimeTranscriptionSession(config: try config(), transport: socket, onPartial: { _ in })
+        try await session.open(language: "zh")
+        try await session.append(Data(repeating: 0, count: 4800))
+        let result = try await session.finish()
+        XCTAssertEqual(result, "完成。")
+    }
+}
+
+private actor SequenceFreeCommitTransport: RealtimeTranscriptionTransport {
+    private var pending: [Data] = []
+    private var waiting: [CheckedContinuation<Data, Error>] = []
+    private var closed = false
+
+    func connect(request: URLRequest) async throws {}
+    func send(_ data: Data) async throws {
+        let object = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        let type = object["type"] as! String
+        if type == "session.update" {
+            enqueue(#"{"type":"session.updated"}"#)
+        } else if type == "input_audio_buffer.commit" {
+            enqueue(#"{"type":"input_audio_buffer.committed","item_id":"seq-free"}"#)
+            enqueue(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"seq-free","transcript":"完成。"}"#)
+        }
+    }
+    func receive() async throws -> Data {
+        if !pending.isEmpty { return pending.removeFirst() }
+        if closed { throw RealtimeTranscriptionError.connectionFailed }
+        return try await withCheckedThrowingContinuation { waiting.append($0) }
+    }
+    func close() async {
+        closed = true
+        let continuations = waiting; waiting.removeAll()
+        continuations.forEach { $0.resume(throwing: RealtimeTranscriptionError.connectionFailed) }
+    }
+    private func enqueue(_ json: String) {
+        let data = Data(json.utf8)
+        if !waiting.isEmpty { waiting.removeFirst().resume(returning: data) }
+        else { pending.append(data) }
+    }
 }

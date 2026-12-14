@@ -28,4 +28,16 @@ final class RealtimeConfigurationTests: XCTestCase {
                 apiKey: Credential(rawValue: "key"), deployment: name))
         }
     }
+
+    func testThreeArgumentInitializerFunctionValueRemainsSourceCompatible() throws {
+        let makeConfig: (URL, Credential, String) throws -> AzureRealtimeTranscriptionConfig =
+            AzureRealtimeTranscriptionConfig.init(endpoint:apiKey:deployment:)
+        let config = try makeConfig(
+            URL(string: "https://example.invalid")!,
+            Credential(rawValue: "synthetic-secret"),
+            "speech-live"
+        )
+        XCTAssertEqual(config.deployment, "speech-live")
+        XCTAssertEqual(config.endpoint.absoluteString, "https://example.invalid")
+    }
 }

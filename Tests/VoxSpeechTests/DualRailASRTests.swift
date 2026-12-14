@@ -477,6 +477,125 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertEqual(replay.bufferedBytes, 0)
         XCTAssertEqual(replay.nextSequence, 0)
     }
+
+    func testRotatingSessionDropsEmptyPCMChunksWithoutDrift() async throws {
+        let attempts = AttemptRegistry()
+        let session = RotatingRealtimeSession(replay: RingAudioReplayBuffer(seconds: 1, sampleRate: 10, channels: 1))
+        try await session.start(
+            language: "zh",
+            providers: [.openAIRealtime, .azureRealtime],
+            health: ProviderHealthTracker(),
+            onPartial: { _ in },
+            onFallback: {},
+            factory: { provider, _ in RecordingAttempt(provider: provider, registry: attempts, result: "clean-seq") }
+        )
+        try await session.send(Data())
+        try await session.send(Data())
+        try await session.send(Data([1, 2]))
+        let transcript = try await session.finish()
+        XCTAssertEqual(transcript, "clean-seq")
+        XCTAssertEqual(attempts.sequences(for: .openAIRealtime), [0])
+        XCTAssertEqual(attempts.sendCount(for: .openAIRealtime), 1)
+    }
+
+    func testRotatingSessionPromotesStandbyOnAttemptLocalCancellationError() async throws {
+        let attempts = AttemptRegistry()
+        let standbyEntered = RailBarrier()
+        let standbyGate = RailBarrier()
+        let session = RotatingRealtimeSession(replay: RingAudioReplayBuffer(seconds: 1, sampleRate: 10, channels: 1))
+        try await session.start(
+            language: "zh",
+            providers: [.openAIRealtime, .azureRealtime],
+            health: ProviderHealthTracker(),
+            onPartial: { _ in },
+            onFallback: {},
+            factory: { provider, _ in
+                if provider == .openAIRealtime {
+                    return LocalCancellingSendAttempt(provider: provider, registry: attempts)
+                }
+                return RecordingAttempt(provider: provider, registry: attempts, result: "promoted-standby",
+                                        startGate: standbyGate, entered: standbyEntered)
+            }
+        )
+        try await standbyEntered.wait()
+        await standbyGate.open()
+        try await session.send(Data([9, 8]))
+        let transcript = try await session.finish()
+        XCTAssertEqual(transcript, "promoted-standby")
+        XCTAssertEqual(attempts.sequences(for: .azureRealtime), [0])
+    }
+
+    func testVolcengineAdapterParsesBinaryRawGzipAndErrorFrames() throws {
+        let adapter = VolcengineSeedASRAdapter(appKey: "example-app", accessToken: "example-token")
+        let payload = Data(#"{"result":{"text":"二进制帧成功","utterances":[{"definite":true}]}}"#.utf8)
+
+        var rawFrame = Data([0x11, 0x91, 0x10, 0x00])
+        var seq = Int32(1).bigEndian
+        var len = UInt32(payload.count).bigEndian
+        rawFrame.append(Data(bytes: &seq, count: 4))
+        rawFrame.append(Data(bytes: &len, count: 4))
+        rawFrame.append(payload)
+        XCTAssertEqual(
+            try adapter.parse(rawFrame),
+            RealtimeProtocolEvent(kind: .final, text: "二进制帧成功", itemID: "default", sequence: 1)
+        )
+
+        let gzipped = makeStoredGzip(payload)
+        var gzFrame = Data([0x11, 0x90, 0x11, 0x00])
+        var gzLen = UInt32(gzipped.count).bigEndian
+        gzFrame.append(Data(bytes: &gzLen, count: 4))
+        gzFrame.append(gzipped)
+        XCTAssertEqual(
+            try adapter.parse(gzFrame),
+            RealtimeProtocolEvent(kind: .final, text: "二进制帧成功", itemID: "default")
+        )
+
+        var errFrame = Data([0x11, 0xF0, 0x10, 0x00])
+        var errCode = UInt32(45000001).bigEndian
+        var errMsgLen = UInt32(0).bigEndian
+        errFrame.append(Data(bytes: &errCode, count: 4))
+        errFrame.append(Data(bytes: &errMsgLen, count: 4))
+        XCTAssertEqual(try adapter.parse(errFrame), RealtimeProtocolEvent(kind: .failure))
+
+        XCTAssertThrowsError(try adapter.parse(Data([0x11, 0x90, 0x10, 0x00, 0x00, 0x00, 0x00, 0x20]))) { error in
+            XCTAssertEqual(error as? RealtimeAdapterError, .invalidFrame)
+        }
+    }
+}
+
+private struct LocalCancellingSendAttempt: RealtimeASRAttempt {
+    let provider: ASRProviderID
+    let registry: AttemptRegistry
+    func start(language: String) async throws { registry.started(provider) }
+    func send(_ pcm: Data) async throws { throw CancellationError() }
+    func send(_ pcm: Data, sequence: UInt64) async throws { registry.sequenced(provider, sequence); throw CancellationError() }
+    func finish() async throws -> String { throw CancellationError() }
+    func cancel() async { registry.cancelled(provider) }
+}
+
+private func makeStoredGzip(_ raw: Data) -> Data {
+    precondition(raw.count <= Int(UInt16.max))
+    var out = Data([0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff])
+    out.append(0x01)
+    let len = UInt16(raw.count)
+    let nlen = ~len
+    var leLen = len.littleEndian
+    var leNLen = nlen.littleEndian
+    out.append(Data(bytes: &leLen, count: 2))
+    out.append(Data(bytes: &leNLen, count: 2))
+    out.append(raw)
+    var crc: UInt32 = 0xffff_ffff
+    for byte in raw {
+        crc ^= UInt32(byte)
+        for _ in 0..<8 {
+            crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xedb8_8320 : (crc >> 1)
+        }
+    }
+    var leCRC = (~crc).littleEndian
+    var leSize = UInt32(truncatingIfNeeded: raw.count).littleEndian
+    out.append(Data(bytes: &leCRC, count: 4))
+    out.append(Data(bytes: &leSize, count: 4))
+    return out
 }
 
 private struct LocalCancellingAttempt: RealtimeASRAttempt {

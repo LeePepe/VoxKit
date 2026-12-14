@@ -248,6 +248,7 @@ public actor RotatingRealtimeSession {
         await acquire(); defer { release() }
         try checkLive()
         guard !finishing, let id = active else { throw RealtimeTranscriptionError.connectionFailed }
+        guard !pcm.isEmpty else { return }
         let sequence = replay.append(pcm)
         scheduleBackup()
         do { try await deliver(.init(sequence: sequence, pcm: pcm), to: id) }
@@ -296,7 +297,6 @@ public actor RotatingRealtimeSession {
 
     private func promote(after error: Error, retiring id: UUID) async throws {
         try checkLive()
-        if isASRCancellation(error) { throw CancellationError() }
         guard active == id, let old = attempts.removeValue(forKey: id) else { throw error }
         watchdog?.cancel(); watchdog = nil
         active = nil
@@ -307,7 +307,9 @@ public actor RotatingRealtimeSession {
         await backupPump?.value
         try checkLive()
         // A late startup may already occupy the vacant active slot. It still owes the prefix.
-        guard let candidate = backup ?? active, attempts[candidate]?.liveHealthy == true else { throw error }
+        guard let candidate = backup ?? active, attempts[candidate]?.liveHealthy == true else {
+            throw isASRCancellation(error) ? CancellationError() : error
+        }
         backup = nil
         active = candidate
         try await catchUp(candidate, through: replay.nextSequence)

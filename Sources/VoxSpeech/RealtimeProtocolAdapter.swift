@@ -155,7 +155,102 @@ public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter {
     public func commitFrames() -> [RealtimeWireFrame] {
         [.binary(saucPacket(messageType: 0x2, flags: 0x2, serialization: 0x0, compression: 0x0, payload: Data()))]
     }
-    public func parse(_ frame: Data) throws -> RealtimeProtocolEvent? { try parseGeneric(frame) }
+    public func parse(_ frame: Data) throws -> RealtimeProtocolEvent? {
+        if frame.first == UInt8(ascii: "{") {
+            return try parseGeneric(frame)
+        }
+        let bytes = [UInt8](frame)
+        guard bytes.count >= 8 else { throw RealtimeAdapterError.invalidFrame }
+        let version = bytes[0] >> 4
+        let headerSize = Int(bytes[0] & 0x0F) * 4
+        guard version == 0x1, headerSize >= 4, bytes.count >= headerSize + 4 else {
+            throw RealtimeAdapterError.invalidFrame
+        }
+        let messageType = bytes[1] >> 4
+        let flags = bytes[1] & 0x0F
+        let serialization = bytes[2] >> 4
+        let compression = bytes[2] & 0x0F
+        if messageType == 0xF {
+            return .init(kind: .failure)
+        }
+        guard messageType == 0x9 else { throw RealtimeAdapterError.invalidFrame }
+        var offset = headerSize
+        var envelopeSequence: UInt64?
+        if (flags & 0x1) != 0 || (flags & 0x2) != 0 {
+            guard bytes.count >= offset + 8 else { throw RealtimeAdapterError.invalidFrame }
+            let rawSeq = Int32(bitPattern:
+                (UInt32(bytes[offset]) << 24)
+                | (UInt32(bytes[offset + 1]) << 16)
+                | (UInt32(bytes[offset + 2]) << 8)
+                | UInt32(bytes[offset + 3])
+            )
+            if rawSeq >= 0 { envelopeSequence = UInt64(rawSeq) }
+            offset += 4
+        }
+        guard bytes.count >= offset + 4 else { throw RealtimeAdapterError.invalidFrame }
+        let payloadSize = Int(
+            (UInt32(bytes[offset]) << 24)
+            | (UInt32(bytes[offset + 1]) << 16)
+            | (UInt32(bytes[offset + 2]) << 8)
+            | UInt32(bytes[offset + 3])
+        )
+        offset += 4
+        guard payloadSize >= 0, bytes.count == offset + payloadSize else {
+            throw RealtimeAdapterError.invalidFrame
+        }
+        let rawPayload = Data(bytes[offset..<(offset + payloadSize)])
+        let decoded: Data
+        switch compression {
+        case 0x0:
+            decoded = rawPayload
+        case 0x1:
+            guard let unzipped = gunzip(rawPayload) else { throw RealtimeAdapterError.invalidFrame }
+            decoded = unzipped
+        default:
+            throw RealtimeAdapterError.invalidFrame
+        }
+        guard serialization == 0x1 else { throw RealtimeAdapterError.invalidFrame }
+        let isLastPacket = (flags & 0x2) != 0
+        guard let event = try parseVolcengineJSON(decoded, isLastPacket: isLastPacket, envelopeSequence: envelopeSequence) else {
+            return nil
+        }
+        return event
+    }
+
+    private func parseVolcengineJSON(_ data: Data, isLastPacket: Bool, envelopeSequence: UInt64?) throws -> RealtimeProtocolEvent? {
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw RealtimeAdapterError.invalidFrame
+        }
+        if object["type"] is String {
+            guard let event = try parseGeneric(data) else { return nil }
+            if event.sequence == nil, let envelopeSequence {
+                return .init(
+                    kind: event.kind,
+                    text: event.text,
+                    itemID: event.itemID,
+                    sequence: envelopeSequence,
+                    hasInvalidSequence: event.hasInvalidSequence
+                )
+            }
+            return event
+        }
+        guard let result = object["result"] as? [String: Any] else {
+            throw RealtimeAdapterError.invalidFrame
+        }
+        let text = result["text"] as? String
+        let utterances = result["utterances"] as? [[String: Any]] ?? []
+        let hasDefinite = isLastPacket || utterances.contains { ($0["definite"] as? Bool) == true }
+        let parsedSeq = sequence(object)
+        let effectiveSeq = parsedSeq.value ?? envelopeSequence
+        let itemID = stableItemID(object)
+        if hasDefinite {
+            return .init(kind: .final, text: text, itemID: itemID, sequence: effectiveSeq, hasInvalidSequence: parsedSeq.invalid)
+        }
+        if text != nil {
+            return .init(kind: .partial, text: text, itemID: itemID, sequence: effectiveSeq, hasInvalidSequence: parsedSeq.invalid)
+        }
+        return nil
+    }
 
     private func saucPacket(messageType: UInt8, flags: UInt8, serialization: UInt8, compression: UInt8, payload: Data) -> Data {
         var packet = Data([
