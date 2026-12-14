@@ -12,6 +12,7 @@ actor DefaultRealtimeTranscriptionSession {
     private let timeout: Duration
     private let onAcknowledgement: @Sendable (UInt64) async -> Void
     private let onProgress: @Sendable () async -> Void
+    private let onFinalWaiterRegistered: (@Sendable () -> Void)?
     private var phase: Phase = .idle
     private var failure: RealtimeTranscriptionError?
     private var receiver: Task<Void, Never>?
@@ -28,7 +29,8 @@ actor DefaultRealtimeTranscriptionSession {
          timeout: Duration = .seconds(8),
          onPartial: @escaping @Sendable (String) async -> Void,
          onAcknowledgement: @escaping @Sendable (UInt64) async -> Void = { _ in },
-         onProgress: @escaping @Sendable () async -> Void = {}) {
+         onProgress: @escaping @Sendable () async -> Void = {},
+         onFinalWaiterRegistered: (@Sendable () -> Void)? = nil) {
         self.config = config
         self.adapter = adapter ?? OpenAIRealtimeAdapter(configuration: config)
         self.transport = transport
@@ -36,6 +38,7 @@ actor DefaultRealtimeTranscriptionSession {
         self.onPartial = onPartial
         self.onAcknowledgement = onAcknowledgement
         self.onProgress = onProgress
+        self.onFinalWaiterRegistered = onFinalWaiterRegistered
     }
 
     func open(language: String) async throws {
@@ -97,7 +100,7 @@ actor DefaultRealtimeTranscriptionSession {
         return try await withCheckedThrowingContinuation { continuation in
             if let output { continuation.resume(returning: output) }
             else if let failure { continuation.resume(throwing: failure) }
-            else { finalWaiters.append(continuation) }
+            else { finalWaiters.append(continuation); onFinalWaiterRegistered?() }
         }
     }
 

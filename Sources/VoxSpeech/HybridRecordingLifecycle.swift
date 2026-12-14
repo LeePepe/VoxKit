@@ -36,7 +36,7 @@ final class HybridRecordingLifecycle: Sendable {
     private let state = Mutex(State())
 
     var isRecording: Bool { state.withLock { $0.phase == .recording } }
-    var isStartingAny: Bool { state.withLock { $0.phase == .starting || $0.phase == .cancelling } }
+    var isStartingAny: Bool { state.withLock { $0.phase == .starting || $0.phase == .cancelling || $0.phase == .finishing } }
 
     func prepareQuickRecording() throws {
         try state.withLock { state in

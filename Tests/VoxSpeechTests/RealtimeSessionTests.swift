@@ -157,11 +157,18 @@ final class RealtimeSessionTests: XCTestCase {
 
     func testCancellationReleasesFinalWaiter() async throws {
         let socket = FakeRealtimeTransport(completeOnCommit: false)
-        let session = DefaultRealtimeTranscriptionSession(config: try config(), transport: socket, onPartial: { _ in })
+        let (registeredStream, registeredSignal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let session = DefaultRealtimeTranscriptionSession(
+            config: try config(),
+            transport: socket,
+            onPartial: { _ in },
+            onFinalWaiterRegistered: { registeredSignal.yield() }
+        )
         try await session.open(language: "zh")
         try await session.append(Data(repeating: 0, count: 4800))
         let finishing = Task { try await session.finish() }
-        await socket.waitForCommit()
+        var iterator = registeredStream.makeAsyncIterator()
+        _ = await iterator.next()
         await session.cancel()
         do { _ = try await finishing.value; XCTFail("Expected cancellation") }
         catch { XCTAssertEqual(error as? RealtimeTranscriptionError, .cancelled) }

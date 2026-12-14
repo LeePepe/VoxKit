@@ -278,10 +278,10 @@ public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter {
         if hasDefinite {
             return .init(kind: .final, text: text, itemID: itemID, sequence: effectiveSeq, hasInvalidSequence: parsedSeq.invalid)
         }
-        if text != nil {
+        if let text, !text.isEmpty {
             return .init(kind: .partial, text: text, itemID: itemID, sequence: effectiveSeq, hasInvalidSequence: parsedSeq.invalid)
         }
-        return nil
+        return .init(kind: .ready, itemID: itemID, sequence: effectiveSeq, hasInvalidSequence: parsedSeq.invalid)
     }
 
     private func saucPacket(messageType: UInt8, flags: UInt8, serialization: UInt8, compression: UInt8, payload: Data) -> Data {

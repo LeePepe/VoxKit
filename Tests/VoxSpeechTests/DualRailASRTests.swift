@@ -683,7 +683,12 @@ final class DualRailASRTests: XCTestCase {
                 let msgType = (data[1] >> 4) & 0x0F
                 let flags = data[1] & 0x0F
                 if msgType == 0x1 {
-                    enqueue(Data(#"{"type":"session.ready"}"#.utf8))
+                    let ack = Data(#"{"result":{"text":""}}"#.utf8)
+                    var frame = Data([0x11, 0x90, 0x10, 0x00])
+                    var len = UInt32(ack.count).bigEndian
+                    frame.append(Data(bytes: &len, count: 4))
+                    frame.append(ack)
+                    enqueue(frame)
                 } else if msgType == 0x2, (flags & 0x02) != 0 {
                     let payload = Data(#"{"result":{"text":"火山终帧直达"}}"#.utf8)
                     var frame = Data([0x11, 0x92, 0x10, 0x00])
