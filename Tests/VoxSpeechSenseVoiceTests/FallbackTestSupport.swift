@@ -86,26 +86,52 @@ struct TeardownBarrier: Sendable {
 }
 
 class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, QuickRecordingReleaseControlling, @unchecked Sendable {
+    private struct QuickState: Sendable {
+        var prepareCount = 0
+        var freezeCount = 0
+        var completeCount = 0
+        var completedEligibility: [Bool] = []
+        var preparedID: UUID?
+        var completeError: Error?
+        var freezeHasRecognizedSpeech = true
+        var onPrepare: (@Sendable () -> Void)?
+        var onFreeze: (@Sendable () -> Void)?
+    }
+
     let session: LifecycleSpeechSession
     private let counters = Mutex((starts: 0, cancellations: 0))
+    private let quickState = Mutex(QuickState())
     var startCount: Int { counters.withLock { $0.starts } }
     var startCancellationCount: Int { counters.withLock { $0.cancellations } }
-    private(set) var prepareCount = 0
-    private(set) var freezeCount = 0
-    private(set) var completeCount = 0
-    private(set) var completedEligibility: [Bool] = []
-    private var preparedID: UUID?
+    var prepareCount: Int { quickState.withLock { $0.prepareCount } }
+    var freezeCount: Int { quickState.withLock { $0.freezeCount } }
+    var completeCount: Int { quickState.withLock { $0.completeCount } }
+    var completedEligibility: [Bool] { quickState.withLock { $0.completedEligibility } }
     private let gate: Mutex<CheckedContinuation<any SpeechSession, Error>?>
     private let startSignal: AsyncStream<Void>.Continuation
     private let startStream: AsyncStream<Void>
     private let cancellationSignal: AsyncStream<Void>.Continuation
     private let cancellationStream: AsyncStream<Void>
+    private let completeSignal: AsyncStream<Void>.Continuation
+    private let completeStream: AsyncStream<Void>
     let blocksStart: Bool
     let ignoresCancellation: Bool
-    var completeError: Error?
-    var freezeHasRecognizedSpeech = true
-    var onPrepare: (@Sendable () -> Void)?
-    var onFreeze: (@Sendable () -> Void)?
+    var completeError: Error? {
+        get { quickState.withLock { $0.completeError } }
+        set { quickState.withLock { $0.completeError = newValue } }
+    }
+    var freezeHasRecognizedSpeech: Bool {
+        get { quickState.withLock { $0.freezeHasRecognizedSpeech } }
+        set { quickState.withLock { $0.freezeHasRecognizedSpeech = newValue } }
+    }
+    var onPrepare: (@Sendable () -> Void)? {
+        get { quickState.withLock { $0.onPrepare } }
+        set { quickState.withLock { $0.onPrepare = newValue } }
+    }
+    var onFreeze: (@Sendable () -> Void)? {
+        get { quickState.withLock { $0.onFreeze } }
+        set { quickState.withLock { $0.onFreeze = newValue } }
+    }
 
     init(session: LifecycleSpeechSession, blocksStart: Bool = false, ignoresCancellation: Bool = false) {
         self.session = session
@@ -118,6 +144,9 @@ class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, Qu
         let cancellationPair = AsyncStream<Void>.makeStream()
         cancellationSignal = cancellationPair.continuation
         cancellationStream = cancellationPair.stream
+        let completePair = AsyncStream<Void>.makeStream()
+        completeSignal = completePair.continuation
+        completeStream = completePair.stream
     }
 
     var providerKind: ASRProviderType { .custom }
@@ -173,23 +202,38 @@ class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, Qu
         if let error { continuation?.resume(throwing: error) }
         else { continuation?.resume(returning: session) }
     }
+    func waitForComplete() async {
+        var iterator = completeStream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
     func prepareQuickRecording() throws {
-        onPrepare?()
-        prepareCount += 1
-        preparedID = UUID()
+        let hook = quickState.withLock { $0.onPrepare }
+        hook?()
+        quickState.withLock { state in
+            state.prepareCount += 1
+            state.preparedID = UUID()
+        }
     }
     func freezeQuickRecordingRelease() throws -> QuickRecordingReleaseSnapshot {
-        onFreeze?()
-        guard let preparedID else { throw QuickRecordingReleaseError.noPreparedSession }
-        freezeCount += 1
-        return .init(sessionID: preparedID, hasRecognizedSpeech: freezeHasRecognizedSpeech)
+        let hook = quickState.withLock { $0.onFreeze }
+        hook?()
+        return try quickState.withLock { state in
+            guard let preparedID = state.preparedID else { throw QuickRecordingReleaseError.noPreparedSession }
+            state.freezeCount += 1
+            return .init(sessionID: preparedID, hasRecognizedSpeech: state.freezeHasRecognizedSpeech)
+        }
     }
     func completeQuickRecordingRelease(_ snapshot: QuickRecordingReleaseSnapshot) async throws {
-        guard snapshot.sessionID == preparedID else { throw QuickRecordingReleaseError.noPreparedSession }
-        preparedID = nil
-        completeCount += 1
-        completedEligibility.append(snapshot.hasRecognizedSpeech)
-        if let completeError { throw completeError }
+        let errorToThrow = try quickState.withLock { state -> Error? in
+            guard snapshot.sessionID == state.preparedID else { throw QuickRecordingReleaseError.noPreparedSession }
+            state.preparedID = nil
+            state.completeCount += 1
+            state.completedEligibility.append(snapshot.hasRecognizedSpeech)
+            return state.completeError
+        }
+        completeSignal.yield(())
+        if let errorToThrow { throw errorToThrow }
     }
     var modelLoadingState: ModelLoadingState { .ready }
     func modelLoadingStates() -> AsyncStream<ModelLoadingState> { AsyncStream { $0.yield(.ready); $0.finish() } }
