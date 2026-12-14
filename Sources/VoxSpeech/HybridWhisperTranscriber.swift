@@ -274,14 +274,14 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
         switch recording.requestStop() {
         case .none: return
         case .cancelStart(let session):
-            defer { sessionRelay.finish(id: session.relayID) }
+            defer { if let relayID = session.relayID { sessionRelay.finish(id: relayID) } }
             await session.realtime?.cancel()
             await recording.waitForCleanup(session.id)
         case .finish(let session):
-            defer { sessionRelay.finish(id: session.relayID) }
+            defer { if let relayID = session.relayID { sessionRelay.finish(id: relayID) } }
             await finishRecording(session)
         case .discard(let session):
-            defer { sessionRelay.finish(id: session.relayID) }
+            defer { if let relayID = session.relayID { sessionRelay.finish(id: relayID) } }
             try? await discardRecording(session)
             recording.complete(session.id)
         }
