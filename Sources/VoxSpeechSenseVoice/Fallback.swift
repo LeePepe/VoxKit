@@ -214,7 +214,13 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             if current.frozen == nil, canClaimSwitch {
                 claimed = state.current?.pendingSwitchRelease
                 state.current?.pendingSwitchRelease = nil
-                reservationID = nil
+                if let claimed {
+                    let id = UUID()
+                    state.activeFreezeReservations[id] = claimed.rail
+                    reservationID = id
+                } else {
+                    reservationID = nil
+                }
             } else if current.frozen == nil {
                 claimed = nil
                 let id = UUID()
@@ -374,7 +380,22 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             if !accepted { pump.cancel() }
             return FallbackSpeechSession(source: self, token: token, stream: pair.stream, pump: pump)
         } catch {
-            dispose(state.withLock { $0.retire(token) })
+            let retired = state.withLock { state -> Recording? in
+                let retainsEligiblePrior = state.current?.preservedEligiblePrior != nil
+                    || (state.current?.appleEvidence == true && state.current?.pendingSwitchRelease != nil)
+                if state.current?.token == token,
+                   retainsEligiblePrior,
+                   state.current?.frozen == nil,
+                   !Task.isCancelled,
+                   !(error is CancellationError) {
+                    state.current?.session = nil
+                    state.current?.pump = nil
+                    state.current?.phase = .ended
+                    return nil
+                }
+                return state.retire(token)
+            }
+            dispose(retired)
             throw sanitizedSenseVoiceError(error)
         }
     }

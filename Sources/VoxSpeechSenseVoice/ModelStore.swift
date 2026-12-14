@@ -129,6 +129,13 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
             candidate.standardizedFileURL.deletingLastPathComponent() == probe.standardizedFileURL
     }
 
+    private static func isContained(_ child: URL, in directory: URL) -> Bool {
+        let root = directory.standardizedFileURL.resolvingSymlinksInPath()
+        let candidate = child.standardizedFileURL.resolvingSymlinksInPath()
+        let rootPath = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        return candidate.path.hasPrefix(rootPath)
+    }
+
     public func atomicallyInstallImmutable(model: URL, tokens: URL, in directory: URL, modelFileName: String, tokensFileName: String,
                                            modelSHA256: String, tokensSHA256: String) throws -> URL {
         guard modelFileName != tokensFileName,
@@ -142,7 +149,9 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
                 for generation in subdirectories(at: directory) where !generation.lastPathComponent.hasPrefix(".") {
                     let installedModel = generation.appendingPathComponent(modelFileName)
                     let installedTokens = generation.appendingPathComponent(tokensFileName)
-                    if fileExists(at: installedModel), fileExists(at: installedTokens),
+                    if Self.isContained(installedModel, in: generation),
+                       Self.isContained(installedTokens, in: generation),
+                       fileExists(at: installedModel), fileExists(at: installedTokens),
                        (try? sha256(of: installedModel)) == modelSHA256,
                        (try? sha256(of: installedTokens)) == tokensSHA256 { return generation }
                 }

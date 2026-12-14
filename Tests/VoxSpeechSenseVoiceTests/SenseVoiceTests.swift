@@ -1376,6 +1376,68 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(local.completedEligibility, [false])
     }
 
+    func testStartupFallbackFailureRetainsEligiblePriorSnapshotForRelease() async throws {
+        let local = AppleLifecycleSpeechSource(session: LifecycleSpeechSession(), blocksStart: true)
+        local.freezeHasRecognizedSpeech = true
+        let apple = AppleLifecycleSpeechSource(session: LifecycleSpeechSession())
+        apple.prepareError = SenseVoiceEngineError.unavailable
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+
+        try source.prepareQuickRecording()
+        let starting = Task { try await source.startSession(language: Locale(identifier: "en-US")) }
+        await local.waitForStart()
+        local.releaseBlockedStart(throwing: SenseVoiceEngineError.unavailable)
+        do {
+            _ = try await starting.value
+            XCTFail("Expected startup fallback failure")
+        } catch {
+            XCTAssertEqual(error as? SenseVoiceEngineError, .unavailable)
+        }
+
+        XCTAssertEqual(local.completeCount, 0)
+        let snapshot = try source.freezeQuickRecordingRelease()
+        XCTAssertTrue(snapshot.hasRecognizedSpeech)
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.completedEligibility, [true])
+    }
+
+    func testAtomicallyInstallImmutableSkipsGenerationWithEscapingSymlink() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sensevoice-symlink-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let outside = root.appendingPathComponent("outside", isDirectory: true)
+        let installDir = root.appendingPathComponent("install", isDirectory: true)
+        let poisoned = installDir.appendingPathComponent("generation-poisoned", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: poisoned, withIntermediateDirectories: true)
+
+        let modelBytes = Data("valid-model-bytes".utf8)
+        let tokensBytes = Data("valid-tokens-bytes".utf8)
+        let externalModel = outside.appendingPathComponent("model.onnx")
+        let externalTokens = outside.appendingPathComponent("tokens.txt")
+        try modelBytes.write(to: externalModel)
+        try tokensBytes.write(to: externalTokens)
+
+        try FileManager.default.createSymbolicLink(at: poisoned.appendingPathComponent("model.onnx"), withDestinationURL: externalModel)
+        try tokensBytes.write(to: poisoned.appendingPathComponent("tokens.txt"))
+
+        let fs = SystemSenseVoiceFileSystem()
+        let installed = try fs.atomicallyInstallImmutable(
+            model: externalModel,
+            tokens: externalTokens,
+            in: installDir,
+            modelFileName: "model.onnx",
+            tokensFileName: "tokens.txt",
+            modelSHA256: sha256(modelBytes),
+            tokensSHA256: sha256(tokensBytes)
+        )
+        XCTAssertNotEqual(installed.standardizedFileURL, poisoned.standardizedFileURL)
+        let resolvedModel = installed.appendingPathComponent("model.onnx").standardizedFileURL.resolvingSymlinksInPath()
+        let resolvedGen = installed.standardizedFileURL.resolvingSymlinksInPath()
+        XCTAssertTrue(resolvedModel.path.hasPrefix(resolvedGen.path + "/"))
+    }
+
     private var manifest: SenseVoiceModelManifest {
         SenseVoiceModelManifest(modelURL: URL(string: "https://example.invalid/model")!, tokensURL: URL(string: "https://example.invalid/tokens")!, modelSHA256: TestFileSystem.modelHash, tokensSHA256: TestFileSystem.tokensHash)
     }
