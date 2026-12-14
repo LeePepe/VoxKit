@@ -1314,6 +1314,68 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(local.completedEligibility, [true])
     }
 
+    func testFailedApplePrepareDuringRecoveryRetainsEligiblePriorSnapshotForRelease() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = AppleLifecycleSpeechSource(session: localSession)
+        local.freezeHasRecognizedSpeech = true
+        let apple = AppleLifecycleSpeechSource(session: LifecycleSpeechSession())
+        apple.prepareError = SenseVoiceEngineError.unavailable
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let consumer = Task {
+            for try await _ in session.events() {}
+        }
+        await localSession.waitForEvents()
+        localSession.fail()
+        do {
+            try await consumer.value
+            XCTFail("Expected Apple prepare failure")
+        } catch {
+            XCTAssertEqual(error as? SenseVoiceEngineError, .unavailable)
+        }
+
+        XCTAssertEqual(local.completeCount, 0)
+        let snapshot = try source.freezeQuickRecordingRelease()
+        XCTAssertTrue(snapshot.hasRecognizedSpeech)
+        try await source.completeQuickRecordingRelease(snapshot)
+        XCTAssertEqual(local.completedEligibility, [true])
+    }
+
+    func testHandoffKeepsLocalRailReservedWhileCompletingPriorLocalSnapshot() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = LifecycleSpeechSource(session: localSession)
+        local.freezeHasRecognizedSpeech = false
+        let appleSession = LifecycleSpeechSession()
+        let apple = AppleLifecycleSpeechSource(session: appleSession)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+        let prepareRejectedDuringCleanup = Mutex(false)
+        local.onComplete = { [weak source] in
+            guard let source else { return }
+            do {
+                try source.prepareQuickRecording()
+            } catch QuickRecordingReleaseError.noPreparedSession {
+                prepareRejectedDuringCleanup.withLock { $0 = true }
+            } catch {}
+        }
+
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let consumer = Task {
+            for try await _ in session.events() {}
+        }
+        await localSession.waitForEvents()
+        localSession.fail()
+        await appleSession.waitForEvents()
+        await session.stop()
+        _ = try? await consumer.value
+
+        XCTAssertTrue(prepareRejectedDuringCleanup.withLock { $0 })
+        XCTAssertEqual(local.prepareCount, 1)
+        XCTAssertEqual(local.completedEligibility, [false])
+    }
+
     private var manifest: SenseVoiceModelManifest {
         SenseVoiceModelManifest(modelURL: URL(string: "https://example.invalid/model")!, tokensURL: URL(string: "https://example.invalid/tokens")!, modelSHA256: TestFileSystem.modelHash, tokensSHA256: TestFileSystem.tokensHash)
     }

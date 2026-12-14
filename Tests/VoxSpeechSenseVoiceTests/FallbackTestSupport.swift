@@ -92,10 +92,12 @@ class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, Qu
         var completeCount = 0
         var completedEligibility: [Bool] = []
         var preparedID: UUID?
+        var prepareError: Error?
         var completeError: Error?
         var freezeHasRecognizedSpeech = true
         var onPrepare: (@Sendable () -> Void)?
         var onFreeze: (@Sendable () -> Void)?
+        var onComplete: (@Sendable () -> Void)?
     }
 
     let session: LifecycleSpeechSession
@@ -116,6 +118,10 @@ class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, Qu
     private let completeStream: AsyncStream<Void>
     let blocksStart: Bool
     let ignoresCancellation: Bool
+    var prepareError: Error? {
+        get { quickState.withLock { $0.prepareError } }
+        set { quickState.withLock { $0.prepareError = newValue } }
+    }
     var completeError: Error? {
         get { quickState.withLock { $0.completeError } }
         set { quickState.withLock { $0.completeError = newValue } }
@@ -131,6 +137,10 @@ class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, Qu
     var onFreeze: (@Sendable () -> Void)? {
         get { quickState.withLock { $0.onFreeze } }
         set { quickState.withLock { $0.onFreeze = newValue } }
+    }
+    var onComplete: (@Sendable () -> Void)? {
+        get { quickState.withLock { $0.onComplete } }
+        set { quickState.withLock { $0.onComplete = newValue } }
     }
 
     init(session: LifecycleSpeechSession, blocksStart: Bool = false, ignoresCancellation: Bool = false) {
@@ -208,8 +218,9 @@ class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, Qu
     }
 
     func prepareQuickRecording() throws {
-        let hook = quickState.withLock { $0.onPrepare }
+        let (hook, err) = quickState.withLock { ($0.onPrepare, $0.prepareError) }
         hook?()
+        if let err { throw err }
         quickState.withLock { state in
             state.prepareCount += 1
             state.preparedID = UUID()
@@ -225,6 +236,8 @@ class LifecycleSpeechSource: SpeechSessionSource, ModelLoadingStateProviding, Qu
         }
     }
     func completeQuickRecordingRelease(_ snapshot: QuickRecordingReleaseSnapshot) async throws {
+        let hook = quickState.withLock { $0.onComplete }
+        hook?()
         let errorToThrow = try quickState.withLock { state -> Error? in
             guard snapshot.sessionID == state.preparedID else { throw QuickRecordingReleaseError.noPreparedSession }
             state.preparedID = nil
