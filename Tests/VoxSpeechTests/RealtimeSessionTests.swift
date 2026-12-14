@@ -12,6 +12,8 @@ actor FakeRealtimeTransport: RealtimeTranscriptionTransport {
     private let completeOnCommit: Bool
     private(set) var sent: [String] = []
     private(set) var sentPayloads: [Data] = []
+    private var commitSent = false
+    private var commitWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(acknowledge: Bool = true, completeOnCommit: Bool = true) {
         self.acknowledge = acknowledge
@@ -28,11 +30,18 @@ actor FakeRealtimeTransport: RealtimeTranscriptionTransport {
         } else if type == "input_audio_buffer.append" {
             enqueue(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"one","delta":"你好"}"#)
         } else if type == "input_audio_buffer.commit" {
+            commitSent = true
+            let waiters = commitWaiters; commitWaiters.removeAll()
+            waiters.forEach { $0.resume() }
             enqueue(#"{"type":"input_audio_buffer.committed","item_id":"one","sequence":0}"#)
             if completeOnCommit {
                 enqueue(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"one","transcript":"你好世界。"}"#)
             }
         }
+    }
+    func waitForCommit() async {
+        if commitSent { return }
+        await withCheckedContinuation { commitWaiters.append($0) }
     }
     func receive() async throws -> Data {
         if !pending.isEmpty { return pending.removeFirst() }
@@ -152,10 +161,7 @@ final class RealtimeSessionTests: XCTestCase {
         try await session.open(language: "zh")
         try await session.append(Data(repeating: 0, count: 4800))
         let finishing = Task { try await session.finish() }
-        for _ in 0..<100 {
-            if await socket.sent.contains("input_audio_buffer.commit") { break }
-            await Task.yield()
-        }
+        await socket.waitForCommit()
         await session.cancel()
         do { _ = try await finishing.value; XCTFail("Expected cancellation") }
         catch { XCTAssertEqual(error as? RealtimeTranscriptionError, .cancelled) }

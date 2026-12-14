@@ -127,7 +127,19 @@ public struct WhisperEngine: Sendable {
         request.httpBody = body
 
         let started = Date()
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let error as CancellationError {
+            throw error
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            logger.error("Cloud transcription transport failed")
+            throw NSError(domain: "WhisperEngine", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "云端转写网络请求失败"])
+        }
 
         guard let http = response as? HTTPURLResponse else {
             throw NSError(domain: "WhisperEngine", code: -1,

@@ -250,7 +250,7 @@ public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter {
         }
         if object["type"] is String {
             guard let event = try parseGeneric(data) else { return nil }
-            let kind: RealtimeProtocolEvent.Kind = (isLastPacket && event.kind == .partial) ? .final : event.kind
+            let kind: RealtimeProtocolEvent.Kind = (isLastPacket && (event.kind == .partial || event.kind == .final)) ? .completed : event.kind
             let seq = event.sequence ?? envelopeSequence
             if kind != event.kind || seq != event.sequence {
                 return .init(
@@ -272,6 +272,9 @@ public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter {
         let parsedSeq = sequence(object)
         let effectiveSeq = parsedSeq.value ?? envelopeSequence
         let itemID = stableItemID(object)
+        if isLastPacket {
+            return .init(kind: .completed, text: text, itemID: itemID, sequence: effectiveSeq, hasInvalidSequence: parsedSeq.invalid)
+        }
         if hasDefinite {
             return .init(kind: .final, text: text, itemID: itemID, sequence: effectiveSeq, hasInvalidSequence: parsedSeq.invalid)
         }

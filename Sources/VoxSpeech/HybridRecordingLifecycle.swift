@@ -36,6 +36,7 @@ final class HybridRecordingLifecycle: Sendable {
     private let state = Mutex(State())
 
     var isRecording: Bool { state.withLock { $0.phase == .recording } }
+    var isStartingAny: Bool { state.withLock { $0.phase == .starting || $0.phase == .cancelling } }
 
     func prepareQuickRecording() throws {
         try state.withLock { state in
@@ -138,6 +139,21 @@ final class HybridRecordingLifecycle: Sendable {
             case .recording:
                 state.phase = .finishing
                 return .finish(session)
+            case .idle, .finishing: return .none
+            }
+        }
+    }
+
+    func requestCancel(forRelay relayID: UUID) -> StopAction {
+        state.withLock { state in
+            guard let session = state.session, session.relayID == relayID else { return .none }
+            switch state.phase {
+            case .prepared, .recording:
+                state.phase = .finishing
+                return .discard(session)
+            case .starting, .cancelling:
+                state.phase = .cancelling
+                return .cancelStart(session)
             case .idle, .finishing: return .none
             }
         }

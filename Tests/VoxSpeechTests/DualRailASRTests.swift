@@ -636,10 +636,10 @@ final class DualRailASRTests: XCTestCase {
         terminalNoSeq.append(partialPayload)
         XCTAssertEqual(
             try adapter.parse(terminalNoSeq),
-            RealtimeProtocolEvent(kind: .final, text: "终帧文本", itemID: "default")
+            RealtimeProtocolEvent(kind: .completed, text: "终帧文本", itemID: "default")
         )
 
-        // Terminal frame with generic typed partial payload -> promoted to .final
+        // Terminal frame with generic typed partial payload -> promoted to .completed
         let genericPartial = Data(#"{"type":"partial","text":"泛型终帧"}"#.utf8)
         var genericTerminal = Data([0x11, 0x92, 0x10, 0x00])
         var genLen = UInt32(genericPartial.count).bigEndian
@@ -647,7 +647,7 @@ final class DualRailASRTests: XCTestCase {
         genericTerminal.append(genericPartial)
         XCTAssertEqual(
             try adapter.parse(genericTerminal),
-            RealtimeProtocolEvent(kind: .final, text: "泛型终帧", itemID: "default")
+            RealtimeProtocolEvent(kind: .completed, text: "泛型终帧", itemID: "default")
         )
 
         let gzipped = makeStoredGzip(payload)
@@ -670,6 +670,59 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertThrowsError(try adapter.parse(Data([0x11, 0x90, 0x10, 0x00, 0x00, 0x00, 0x00, 0x20]))) { error in
             XCTAssertEqual(error as? RealtimeAdapterError, .invalidFrame)
         }
+    }
+
+    func testVolcengineTerminalPacketResolvesDefaultRealtimeSessionFinish() async throws {
+        actor SAUCFakeTransport: RealtimeTranscriptionTransport {
+            private var pending: [Data] = []
+            private var waiters: [CheckedContinuation<Data, Error>] = []
+            private var closed = false
+            func connect(request: URLRequest) async throws {}
+            func send(_ data: Data) async throws {
+                guard data.count >= 2 else { return }
+                let msgType = (data[1] >> 4) & 0x0F
+                let flags = data[1] & 0x0F
+                if msgType == 0x1 {
+                    enqueue(Data(#"{"type":"session.ready"}"#.utf8))
+                } else if msgType == 0x2, (flags & 0x02) != 0 {
+                    let payload = Data(#"{"result":{"text":"火山终帧直达"}}"#.utf8)
+                    var frame = Data([0x11, 0x92, 0x10, 0x00])
+                    var len = UInt32(payload.count).bigEndian
+                    frame.append(Data(bytes: &len, count: 4))
+                    frame.append(payload)
+                    enqueue(frame)
+                }
+            }
+            func receive() async throws -> Data {
+                if !pending.isEmpty { return pending.removeFirst() }
+                if closed { throw RealtimeTranscriptionError.connectionFailed }
+                return try await withCheckedThrowingContinuation { waiters.append($0) }
+            }
+            func close() async {
+                closed = true
+                let current = waiters; waiters.removeAll()
+                current.forEach { $0.resume(throwing: RealtimeTranscriptionError.connectionFailed) }
+            }
+            private func enqueue(_ data: Data) {
+                if !waiters.isEmpty { waiters.removeFirst().resume(returning: data) }
+                else { pending.append(data) }
+            }
+        }
+        let config = try AzureRealtimeTranscriptionConfig(
+            endpoint: URL(string: "https://example-sauc.invalid")!,
+            apiKey: Credential(rawValue: "example-key"),
+            deployment: "sauc"
+        )
+        let session = DefaultRealtimeTranscriptionSession(
+            config: config,
+            transport: SAUCFakeTransport(),
+            adapter: VolcengineSeedASRAdapter(appKey: "example-app", accessToken: "example-token", useGzip: false),
+            onPartial: { _ in }
+        )
+        try await session.open(language: "zh-CN")
+        try await session.append(Data(repeating: 0, count: 4800))
+        let text = try await session.finish()
+        XCTAssertEqual(text, "火山终帧直达")
     }
 }
 

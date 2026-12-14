@@ -317,8 +317,9 @@ public actor RotatingRealtimeSession {
         }
     }
 
-    private func promote(after error: Error, retiring id: UUID) async throws {
+    private func promote(after error: Error, retiring id: UUID, primaryError: Error? = nil) async throws {
         try checkLive()
+        let fallbackError = primaryError ?? (isASRCancellation(error) ? RealtimeTranscriptionError.connectionFailed : error)
         guard active == id, let old = attempts.removeValue(forKey: id) else { throw error }
         watchdog?.cancel(); watchdog = nil
         active = nil
@@ -331,7 +332,7 @@ public actor RotatingRealtimeSession {
         // A late startup may already occupy the vacant active slot. It still owes the prefix.
         guard let candidate = backup ?? active, attempts[candidate]?.liveHealthy == true else {
             try checkLive()
-            throw isASRCancellation(error) ? RealtimeTranscriptionError.connectionFailed : error
+            throw fallbackError
         }
         backup = nil
         active = candidate
@@ -340,7 +341,7 @@ public actor RotatingRealtimeSession {
         } catch let catchUpError {
             try checkLive()
             if isASRCancellation(catchUpError) {
-                throw isASRCancellation(error) ? RealtimeTranscriptionError.connectionFailed : error
+                throw fallbackError
             }
             throw catchUpError
         }
@@ -358,6 +359,7 @@ public actor RotatingRealtimeSession {
         guard !finishing else { throw RealtimeTranscriptionError.protocolRejected }
         finishing = true
         watchdog?.cancel()
+        var primaryFailure: Error?
         while let id = active, let attempt = attempts[id], attempt.nextToSend == replay.nextSequence {
             do {
                 let text = try await attempt.transport.finish()
@@ -366,7 +368,10 @@ public actor RotatingRealtimeSession {
                 replay.confirmThroughLatest(consumer: id.uuidString)
                 await health?.recordSuccess(for: attempt.provider)
                 return text
-            } catch { try await promote(after: error, retiring: id) }
+            } catch {
+                if primaryFailure == nil, !isASRCancellation(error) { primaryFailure = error }
+                try await promote(after: error, retiring: id, primaryError: primaryFailure)
+            }
         }
         throw RealtimeTranscriptionError.connectionFailed
     }

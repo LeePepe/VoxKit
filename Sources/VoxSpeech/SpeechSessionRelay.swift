@@ -50,9 +50,11 @@ package protocol SessionDriving: SpeechSessionSource {
     func bindSessionID(_ id: UUID)
     func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID)
     var finishesRelayOnStopReturn: Bool { get }
+    var isBusyStarting: Bool { get }
     func start(language: Locale) async throws
     func start(language: Locale, relayID: UUID) async throws
     func stop() async
+    func cancel(relayID: UUID) async
     func pause() async
     func resume() async
     func captureDeviceStates() -> AsyncStream<AudioCaptureState>
@@ -64,25 +66,29 @@ extension SessionDriving {
     package func bindSessionID(_ id: UUID) {}
     package func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) {}
     package var finishesRelayOnStopReturn: Bool { false }
+    package var isBusyStarting: Bool { false }
     package func start(language: Locale, relayID: UUID) async throws {
         bindSessionID(relayID)
         try await start(language: language)
     }
+    package func cancel(relayID: UUID) async { await stop() }
     package func captureDeviceStates() -> AsyncStream<AudioCaptureState> { captureStates() }
     package func interruptCapture() async {
         await stop()
         sessionRelay.send(.state(.interrupted))
     }
     public func startSession(language: Locale) async throws -> any SpeechSession {
+        if isBusyStarting { throw RealtimeTranscriptionError.protocolRejected }
         if isActive { await stop() }
+        if isBusyStarting { throw RealtimeTranscriptionError.protocolRejected }
         let (id, stream) = sessionRelay.open()
         let session = DrivenSpeechSession(source: self, id: id, stream: stream, levels: audioLevels())
         do {
             try await start(language: language, relayID: id)
             try Task.checkCancellation()
         } catch {
-            if Task.isCancelled { await stop() }
-            sessionRelay.finish(throwing: error)
+            if Task.isCancelled { await cancel(relayID: id) }
+            sessionRelay.finish(id: id, throwing: error)
             throw error
         }
         return session
@@ -138,7 +144,7 @@ private final class DrivenSpeechSession: SpeechSession {
         guard source.sessionRelay.isCurrent(id) else { return }
         levels.cancel()
         interruptions.cancel()
-        source.sessionRelay.finish(throwing: CancellationError())
-        await source.stop()
+        source.sessionRelay.finish(id: id, throwing: CancellationError())
+        await source.cancel(relayID: id)
     }
 }

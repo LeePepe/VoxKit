@@ -137,6 +137,7 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
     public var providerKind: ASRProviderType { .whisper }
     public var supportedLanguages: [Locale] { SFSpeechRecognizer.supportedLocales().map { $0 } }
     public var isActive: Bool { isTranscribing }
+    package var isBusyStarting: Bool { recording.isStartingAny }
     public var hasMicrophonePermission: Bool { recorder.hasPermission }
     public var hasSpeechPermission: Bool { speechAuthorizationProvider.speechAuthorizationStatus == .authorized }
     public func requestMicrophonePermission() async -> Bool { await recorder.requestPermission() }
@@ -274,6 +275,20 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
         case .finish(let session):
             await finishRecording(session)
         case .discard(let session):
+            try? await discardRecording(session)
+            recording.complete(session.id)
+        }
+    }
+
+    package func cancel(relayID: UUID) async {
+        defer { sessionRelay.finish(id: relayID, throwing: CancellationError()) }
+
+        switch recording.requestCancel(forRelay: relayID) {
+        case .none: return
+        case .cancelStart(let session):
+            await session.realtime?.cancel()
+            await recording.waitForCleanup(session.id)
+        case .discard(let session), .finish(let session):
             try? await discardRecording(session)
             recording.complete(session.id)
         }
