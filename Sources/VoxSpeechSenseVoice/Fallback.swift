@@ -171,14 +171,17 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     // Never call a provider, resume a waiter, or cancel a task while holding the lifecycle lock.
     private func replace(with next: Recording) throws {
         let previous = try state.withLock { state -> (Recording, [(UUID, PendingSwitchRelease)], (UUID, any QuickRecordingReleaseControlling)?)? in
-            let needsSameRailPreparedCleanup = state.current.map { current in
-                current.rail == next.rail && current.quick != nil && current.frozen == nil && current.session == nil
+            let sameRailBusy = state.current.map { current in
+                guard current.rail == next.rail else { return false }
+                let activeLifecycle = current.phase == .starting || current.phase == .running || current.phase == .recovering
+                let needsPreparedCleanup = current.quick != nil && current.frozen == nil && current.session == nil
+                return activeLifecycle || needsPreparedCleanup
             } ?? false
             guard state.current?.freezing != true,
                   state.current?.phase != .initialPreparing,
                   state.current?.phase != .switchingToApple,
                   state.applePreparationOwner == nil,
-                  !needsSameRailPreparedCleanup,
+                  !sameRailBusy,
                   !state.isRailReserved(next.rail) else {
                 throw QuickRecordingReleaseError.noPreparedSession
             }
@@ -280,6 +283,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         let releaseSource: any QuickRecordingReleaseControlling
         let releaseRail: Rail
         let underlying: QuickRecordingReleaseSnapshot?
+        var claimedPreservedFallback = false
         if current.phase == .switchingToApple || claimedSwitch != nil {
             if let claimedSwitch {
                 releaseSource = claimedSwitch.source
@@ -291,19 +295,34 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                 underlying = nil
             }
         } else {
-            releaseSource = currentQuick
-            releaseRail = current.rail
             do {
                 underlying = try currentQuick.freezeQuickRecordingRelease()
+                releaseSource = currentQuick
+                releaseRail = current.rail
             } catch {
-                state.withLock { state in
-                    if let freezeReservationID { _ = state.activeFreezeReservations.removeValue(forKey: freezeReservationID) }
-                    if state.current?.token == current.token { state.current?.freezing = false }
+                // If Apple replacement discarded its prep on failed recovery, fall back
+                // directly to any preserved eligible prior snapshot rather than stranding it.
+                let fallbackPrior = state.withLock { state -> PendingSwitchRelease? in
+                    guard state.current?.token == current.token,
+                          let prior = state.current?.preservedEligiblePrior else {
+                        if let freezeReservationID { _ = state.activeFreezeReservations.removeValue(forKey: freezeReservationID) }
+                        if state.current?.token == current.token { state.current?.freezing = false }
+                        return nil
+                    }
+                    state.current?.preservedEligiblePrior = nil
+                    if let freezeReservationID { state.activeFreezeReservations[freezeReservationID] = prior.rail }
+                    return prior
                 }
-                throw sanitizedSenseVoiceError(error)
+                guard let fallbackPrior else {
+                    throw sanitizedSenseVoiceError(error)
+                }
+                claimedPreservedFallback = true
+                releaseSource = fallbackPrior.source
+                releaseRail = fallbackPrior.rail
+                underlying = fallbackPrior.snapshot
             }
         }
-        let evidence = underlying != nil && (current.appleEvidence || (releaseSource is any AppleCallbackReleaseSource && underlying?.hasRecognizedSpeech == true))
+        let evidence = underlying != nil && (claimedPreservedFallback || current.appleEvidence || (releaseSource is any AppleCallbackReleaseSource && underlying?.hasRecognizedSpeech == true))
         let snapshot = QuickRecordingReleaseSnapshot(sessionID: current.token, hasRecognizedSpeech: evidence)
         let (committed, lostRaceCleanupID) = state.withLock { state -> (Bool, UUID?) in
             if let freezeReservationID { _ = state.activeFreezeReservations.removeValue(forKey: freezeReservationID) }

@@ -118,9 +118,7 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
         guard !name.isEmpty,
               name != ".",
               name != "..",
-              !name.contains("/"),
-              !name.contains("\\"),
-              !name.contains("\0") else {
+              !name.unicodeScalars.contains(where: { $0 == "/" || $0 == "\\" || $0.value < 0x20 || $0.value == 0x7f }) else {
             return false
         }
         let probe = directory.appendingPathComponent(".probe", isDirectory: true)
@@ -356,8 +354,7 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
     private func validatedFileNames() throws -> (model: String, tokens: String) {
         func valid(_ name: String) -> Bool {
             !name.isEmpty && name != "." && name != ".." &&
-            !name.contains(where: { $0 == "/" || $0 == "\\" || $0.isNewline }) &&
-            !name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f })
+            !name.unicodeScalars.contains(where: { $0 == "/" || $0 == "\\" || $0.value < 0x20 || $0.value == 0x7f })
         }
         guard valid(manifest.modelFileName), valid(manifest.tokensFileName),
               manifest.modelFileName != manifest.tokensFileName else { throw SenseVoiceModelStoreError.invalidManifest }
@@ -419,9 +416,13 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
         let names = try validatedFileNames()
         try fileSystem.createDirectory(at: cacheDirectory)
         let staging = cacheDirectory.appendingPathComponent(".sensevoice-staging-\(UUID().uuidString)", isDirectory: true)
-        try fileSystem.createDirectory(at: staging)
         let model = staging.appendingPathComponent(names.model)
         let tokens = staging.appendingPathComponent(names.tokens)
+        guard model.standardizedFileURL.deletingLastPathComponent() == staging.standardizedFileURL,
+              tokens.standardizedFileURL.deletingLastPathComponent() == staging.standardizedFileURL else {
+            throw SenseVoiceModelStoreError.invalidManifest
+        }
+        try fileSystem.createDirectory(at: staging)
 
         publishState(.downloading(progress: 0))
         defer { try? fileSystem.removeItem(at: staging) }
