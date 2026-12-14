@@ -461,7 +461,12 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         return recording
     }
 
-    private func startTrackedSession(on rail: Rail, token: UUID, language: Locale) async throws -> any SpeechSession {
+    private func startTrackedSession(
+        on rail: Rail,
+        token: UUID,
+        language: Locale,
+        expected: Phase = .starting
+    ) async throws -> (any SpeechSession, UUID) {
         let selectedSource = provider(rail)
         let (gateStream, gateSignal) = AsyncStream<Void>.makeStream()
         let startTask = Task<any SpeechSession, Error> {
@@ -472,7 +477,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         }
         let startReserveID = state.withLock { state -> UUID? in
             guard !Task.isCancelled, let current = state.current, current.token == token,
-                  current.phase == .starting, current.rail == rail,
+                  current.phase == expected, current.rail == rail,
                   current.frozen == nil, !current.freezing else { return nil }
             state.current?.startupTask = startTask
             let reserveID = UUID()
@@ -487,23 +492,24 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         }
         gateSignal.yield(())
         gateSignal.finish()
-        defer {
-            state.withLock { state in
-                if state.current?.token == token { state.current?.startupTask = nil }
-                _ = state.activeTeardownReservations.removeValue(forKey: startReserveID)
-            }
-        }
         do {
-            return try await withTaskCancellationHandler {
+            let candidate = try await withTaskCancellationHandler {
                 try await startTask.value
             } onCancel: {
                 startTask.cancel()
             }
+            state.withLock { if $0.current?.token == token { $0.current?.startupTask = nil } }
+            // Keep startReserveID held until the caller either installs or cancels candidate.
+            return (candidate, startReserveID)
         } catch {
             // If the provider ignored cancellation and still produced a session, wait for it
             // and cancel it before releasing the rail reservation.
             if let late = try? await startTask.value {
                 await late.cancel()
+            }
+            state.withLock { state in
+                if state.current?.token == token { state.current?.startupTask = nil }
+                _ = state.activeTeardownReservations.removeValue(forKey: startReserveID)
             }
             throw error
         }
@@ -517,13 +523,14 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             try Task.checkCancellation()
             var rail = recording.rail
             let candidate: any SpeechSession
+            let startReserveID: UUID
             do {
-                candidate = try await startTrackedSession(on: rail, token: token, language: language)
+                (candidate, startReserveID) = try await startTrackedSession(on: rail, token: token, language: language)
             } catch {
                 guard rail == .local, !(error is CancellationError), !Task.isCancelled else { throw error }
                 try await switchToApple(token, recovery: false)
                 rail = .apple
-                candidate = try await startTrackedSession(on: .apple, token: token, language: language)
+                (candidate, startReserveID) = try await startTrackedSession(on: .apple, token: token, language: language)
             }
             let pair = AsyncThrowingStream<TranscriptionEvent, Error>.makeStream()
             let selected = rail
@@ -537,10 +544,12 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                 }
                 await forward(candidate, rail: selected, token: token, language: language, output: pair.continuation)
             }
-            guard install(candidate, pump: pump, token: token, rail: rail, expected: .starting) else {
+            let installed = install(candidate, pump: pump, token: token, rail: rail, expected: .starting, releasingReservation: startReserveID)
+            guard installed else {
                 pump.cancel()
                 pumpGateSignal.finish()
                 await candidate.cancel()
+                state.withLock { _ = $0.activeTeardownReservations.removeValue(forKey: startReserveID) }
                 throw CancellationError()
             }
             pumpGateSignal.yield(())
@@ -570,13 +579,21 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
 
     // A candidate belongs to its caller until this transaction succeeds. After
     // that only the transaction retiring the recording may dispose the session.
-    private func install(_ candidate: any SpeechSession, pump: Task<Void, Never>? = nil, token: UUID, rail: Rail, expected: Phase) -> Bool {
+    private func install(
+        _ candidate: any SpeechSession,
+        pump: Task<Void, Never>? = nil,
+        token: UUID,
+        rail: Rail,
+        expected: Phase,
+        releasingReservation reservationID: UUID? = nil
+    ) -> Bool {
         state.withLock { state in
             guard !Task.isCancelled, let current = state.current, current.token == token,
                   current.phase == expected, current.rail == rail, current.frozen == nil, !current.freezing else { return false }
             state.current?.session = candidate
             if let pump { state.current?.pump = pump }
             state.current?.phase = .running
+            if let reservationID { _ = state.activeTeardownReservations.removeValue(forKey: reservationID) }
             return true
         }
     }
@@ -797,25 +814,38 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             } catch {
                 guard rail == .local, !(error is CancellationError), !Task.isCancelled else { throw error }
                 if let preview, !preview.text.isEmpty {
-                    let session = state.withLock { state -> (any SpeechSession)? in
-                        guard state.current?.token == token else { return nil }
-                        defer { state.current?.session = nil }
-                        return state.current?.session
+                    let (session, previewStopID) = state.withLock { state -> ((any SpeechSession)?, UUID?) in
+                        guard state.current?.token == token else { return (nil, nil) }
+                        let existing = state.current?.session
+                        state.current?.session = nil
+                        guard existing != nil else { return (nil, nil) }
+                        let id = UUID()
+                        state.activeTeardownReservations[id] = .local
+                        return (existing, id)
+                    }
+                    defer {
+                        if let previewStopID {
+                            state.withLock { _ = $0.activeTeardownReservations.removeValue(forKey: previewStopID) }
+                        }
                     }
                     await session?.stop()
+                    try Task.checkCancellation()
                     output.yield(.final(.init(text: preview.text, type: .final, confidence: preview.confidence,
                                               timestamp: Date(), locale: preview.locale)))
                 } else {
                     try await switchToApple(token, recovery: true)
                     await beforeRecoveryStart?()
                     try Task.checkCancellation()
-                    guard state.withLock({ $0.current?.token == token && $0.current?.frozen == nil }) else {
-                        throw CancellationError()
-                    }
-                    let candidate = try await apple.startSession(language: language)
+                    let (candidate, recoveryReserveID) = try await startTrackedSession(
+                        on: .apple,
+                        token: token,
+                        language: language,
+                        expected: .recovering
+                    )
                     await beforeRecoveryInstall?()
-                    guard install(candidate, token: token, rail: .apple, expected: .recovering) else {
+                    guard install(candidate, token: token, rail: .apple, expected: .recovering, releasingReservation: recoveryReserveID) else {
                         await candidate.cancel()
+                        state.withLock { _ = $0.activeTeardownReservations.removeValue(forKey: recoveryReserveID) }
                         throw CancellationError()
                     }
                     for try await event in candidate.events() {
