@@ -46,7 +46,8 @@ final class RealtimeConfigurationTests: XCTestCase {
         let whisper = makeWhisper(URL(string: "https://example.invalid")!, Credential(rawValue: "synthetic-secret"), 2.5, 0.02)
         XCTAssertTrue(whisper.hotwords.isEmpty)
 
-        let zeroArgRef: () -> SFSpeechAudioBufferRecognitionRequest = DefaultAppleSpeechRequestFactory.makeRequest
-        XCTAssertTrue(zeroArgRef().contextualStrings.isEmpty)
+        let inferredFactory = DefaultAppleSpeechRequestFactory.makeRequest
+        XCTAssertTrue(inferredFactory().contextualStrings.isEmpty)
+        XCTAssertEqual(DefaultAppleSpeechRequestFactory.makeRequestWithHotwords(["VoxKit"]).contextualStrings, ["VoxKit"])
     }
 }

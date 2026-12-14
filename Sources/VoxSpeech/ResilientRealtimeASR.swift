@@ -187,6 +187,7 @@ public actor RotatingRealtimeSession {
         } else {
             deferCoolingBackup = false
         }
+        try checkLive()
         func launch(_ provider: ASRProviderID) {
             let id = UUID()
             let transport = factory(provider, id)
@@ -610,6 +611,7 @@ public struct HedgedRealtimeASRRunner: Sendable {
 public actor HybridRealtimeTranscriber {
     private let runner: HedgedRealtimeASRRunner
     private let fallback: (any HybridBatchFallback)?
+    private var activeSessionID: UUID?
     private var appleText = ""
     // Only receiveApple stores text, and it never stores whitespace-only results.
     private var hasRecognizedSpeech: Bool { !appleText.isEmpty }
@@ -621,24 +623,52 @@ public actor HybridRealtimeTranscriber {
         self.runner = runner; self.fallback = fallback
     }
 
+    @discardableResult
+    public func beginRecording() -> UUID {
+        let id = UUID()
+        activeSessionID = id
+        appleText = ""
+        cloudText = ""
+        rightRailCancelled = false
+        return id
+    }
+
+    public func receiveApple(_ result: TranscriptionResult, sessionID: UUID) {
+        guard inFlight == nil, activeSessionID == sessionID else { return }
+        if !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { appleText = result.text }
+    }
+
     public func receiveApple(_ result: TranscriptionResult) {
         guard inFlight == nil else { return }
+        if activeSessionID == nil { activeSessionID = UUID() }
         if !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { appleText = result.text }
     }
     public func receiveCloudPartial(_ text: String) { guard !rightRailCancelled, inFlight == nil else { return }; cloudText = text }
     public func applePreview() -> String { appleText }
     public func cancelRightRail() async {
         rightRailCancelled = true
+        activeSessionID = nil
+        appleText = ""
+        cloudText = ""
         inFlight?.cancel()
         _ = await inFlight?.value
         inFlight = nil
     }
+    public func transcribe(language: Locale, audio: [Data], sessionID: UUID) async -> HybridRealtimeTranscriptionResult? {
+        guard activeSessionID == sessionID else { return nil }
+        return await runTranscription(language: language, audio: audio, sessionID: sessionID)
+    }
     public func transcribe(language: Locale, audio: [Data]) async -> HybridRealtimeTranscriptionResult? {
+        guard let sessionID = activeSessionID else { return nil }
+        return await runTranscription(language: language, audio: audio, sessionID: sessionID)
+    }
+    private func runTranscription(language: Locale, audio: [Data], sessionID: UUID) async -> HybridRealtimeTranscriptionResult? {
         guard hasRecognizedSpeech, !rightRailCancelled, !Task.isCancelled, inFlight == nil else { return nil }
         let capturedApple = appleText
         appleText = ""
         cloudText = ""
         defer {
+            if activeSessionID == sessionID { activeSessionID = nil }
             appleText = ""
             cloudText = ""
         }

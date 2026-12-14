@@ -140,8 +140,35 @@ public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter {
         self.appKey = appKey; self.accessToken = accessToken; self.useGzip = useGzip
     }
     public func openFrames(language: String, hints: RealtimeProviderHints = .init()) throws -> [RealtimeWireFrame] {
-        let context = hints.recentContext.map { ["corpus.context": $0] } ?? [:]
-        let json = try jsonData(["type": "start", "language": language, "format": "pcm", "codec": useGzip ? "gzip" : "raw", "app": ["app_key": appKey, "access_token": accessToken], "context": context])
+        var requestObj: [String: Any] = [
+            "model_name": "bigmodel",
+            "enable_itn": true,
+            "enable_punc": true,
+            "result_type": "single"
+        ]
+        var corpus: [String: Any] = [:]
+        if let recentContext = hints.recentContext, !recentContext.isEmpty {
+            corpus["context"] = recentContext
+        }
+        if !hints.hotwords.isEmpty {
+            corpus["boosting_table_name"] = hints.hotwords.joined(separator: ",")
+        }
+        if !corpus.isEmpty {
+            requestObj["corpus"] = corpus
+        }
+        let audioObj: [String: Any] = [
+            "format": "pcm",
+            "codec": "raw",
+            "rate": targetSampleRate,
+            "bits": 16,
+            "channel": 1,
+            "language": language
+        ]
+        let json = try jsonData([
+            "user": ["uid": appKey],
+            "audio": audioObj,
+            "request": requestObj
+        ])
         let payload = useGzip ? gzip(json) : json
         return [.binary(saucPacket(messageType: 0x1, flags: 0x0, serialization: 0x1, compression: useGzip ? 0x1 : 0x0, payload: payload))]
     }

@@ -323,9 +323,7 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
                 try? await removeAudio(fileURL)
                 return
             }
-            if snapshot.finalizationPolicy == .workflowBatchOwned {
-                sessionRelay.finish(throwing: error)
-            } else {
+            if snapshot.finalizationPolicy == .directAppleFallback, snapshot.isQuick {
                 let appleFinal = appleSpeechText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !appleFinal.isEmpty {
                     let result = TranscriptionResult(
@@ -336,6 +334,8 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
                 } else {
                     sessionRelay.finish(throwing: error)
                 }
+            } else {
+                sessionRelay.finish(throwing: error)
             }
             logger.error("ASR finalization failed")
         }

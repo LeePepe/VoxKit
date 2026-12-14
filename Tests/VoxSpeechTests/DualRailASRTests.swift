@@ -125,6 +125,14 @@ final class DualRailASRTests: XCTestCase {
             XCTAssertEqual(Array(openPacket.prefix(4)), [0x11, 0x10, 0x11, 0x00])
             let payloadLength = openPacket[4..<8].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
             XCTAssertEqual(Int(payloadLength), openPacket.count - 8)
+            let unzipped = try XCTUnwrap(gunzip(Data(openPacket.dropFirst(8))))
+            let openJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: unzipped) as? [String: Any])
+            let audioObj = try XCTUnwrap(openJSON["audio"] as? [String: Any])
+            let requestObj = try XCTUnwrap(openJSON["request"] as? [String: Any])
+            XCTAssertEqual(audioObj["format"] as? String, "pcm")
+            XCTAssertEqual(audioObj["rate"] as? Int, 16_000)
+            XCTAssertEqual(requestObj["model_name"] as? String, "bigmodel")
+            XCTAssertEqual((requestObj["corpus"] as? [String: Any])?["context"] as? String, "ctx")
         } else {
             XCTFail("Expected binary SAUC open frame")
         }
@@ -559,6 +567,14 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertNil(second)
         XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 1)
         XCTAssertEqual(fallback.calls, 0)
+
+        let sessionA = await transcriber.beginRecording()
+        await transcriber.receiveApple(.init(text: "session-a", type: .partial), sessionID: sessionA)
+        let sessionB = await transcriber.beginRecording()
+        await transcriber.receiveApple(.init(text: "delayed-session-a", type: .final), sessionID: sessionA)
+        let sessionBResult = await transcriber.transcribe(language: .current, audio: [Data([5, 6])], sessionID: sessionB)
+        XCTAssertNil(sessionBResult)
+        XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 1)
     }
 
     func testRotatingSessionPromotesStandbyOnAttemptLocalCancellationError() async throws {
