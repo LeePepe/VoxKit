@@ -24,8 +24,9 @@ final class DualRailASRTests: XCTestCase {
         let fallback = CountingFallback()
         let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime], factory: { _ in attempt })
         let transcriber = HybridRealtimeTranscriber(runner: runner, fallback: fallback)
-        await transcriber.receiveApple(.init(text: "hello", type: .partial))
-        let transcribing = Task { await transcriber.transcribe(language: .current, audio: [Data([1])]) }
+        let session = await transcriber.beginRecording()
+        await transcriber.receiveApple(.init(text: "hello", type: .partial), sessionID: session)
+        let transcribing = Task { await transcriber.transcribe(language: .current, audio: [Data([1])], sessionID: session) }
         try await attempt.entered.wait()
         await transcriber.cancelRightRail()
         let result = await transcribing.value
@@ -39,7 +40,7 @@ final class DualRailASRTests: XCTestCase {
             TransportHarness(provider: provider, config: config, registry: attempts)
         }
         let maker = DefaultRealtimeSessionMaker(cancellation: {}, transportFactory: transportFactory)
-        let config = try AzureRealtimeTranscriptionConfig(endpoint: URL(string: "https://primary.invalid")!, apiKey: Credential(rawValue: "key"), deployment: "primary",
+        let config = try AzureRealtimeTranscriptionConfig.withBackup(endpoint: URL(string: "https://primary.invalid")!, apiKey: Credential(rawValue: "key"), deployment: "primary",
             backupEndpoint: URL(string: "https://backup.invalid")!, backupApiKey: Credential(rawValue: "key"), backupDeployment: "backup")
         let pipeline = maker.makePipeline(config: config, onPartial: { _ in }, onFallback: { attempts.fallbacked() })
         await pipeline.start(language: Locale(identifier: "en"))
@@ -60,7 +61,7 @@ final class DualRailASRTests: XCTestCase {
                 result: provider == .azureRealtime ? "backup" : "primary", failSend: provider == .openAIRealtime,
                 startGate: provider == .azureRealtime ? gate : nil)
         })
-        let config = try AzureRealtimeTranscriptionConfig(endpoint: URL(string: "https://primary.invalid")!,
+        let config = try AzureRealtimeTranscriptionConfig.withBackup(endpoint: URL(string: "https://primary.invalid")!,
             apiKey: Credential(rawValue: "key"), deployment: "primary",
             backupEndpoint: URL(string: "https://backup.invalid")!, backupApiKey: Credential(rawValue: "key"), backupDeployment: "backup")
         let fallbackCalls = AttemptRegistry()
@@ -96,7 +97,7 @@ final class DualRailASRTests: XCTestCase {
     func testProductionMakerRejectsDuplicateBackupEndpoint() {
         for (primary, backup) in [("https://same.invalid/", "https://same.invalid"),
                                    ("https://SAME.INVALID", "https://same.invalid:443")] {
-            XCTAssertThrowsError(try AzureRealtimeTranscriptionConfig(endpoint: URL(string: primary)!,
+            XCTAssertThrowsError(try AzureRealtimeTranscriptionConfig.withBackup(endpoint: URL(string: primary)!,
                 apiKey: Credential(rawValue: "key"), deployment: "primary",
                 backupEndpoint: URL(string: backup)!, backupApiKey: Credential(rawValue: "key"), backupDeployment: "backup"))
         }
@@ -269,11 +270,12 @@ final class DualRailASRTests: XCTestCase {
     func testReleaseGateAcceptsOnlyAppleText() async {
         let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime], factory: { _ in FailingAttempt() })
         let transcriber = HybridRealtimeTranscriber(runner: runner)
-        await transcriber.receiveCloudPartial("cloud")
-        let withoutApple = await transcriber.transcribe(language: .current, audio: [])
+        let session = await transcriber.beginRecording()
+        await transcriber.receiveCloudPartial("cloud", sessionID: session)
+        let withoutApple = await transcriber.transcribe(language: .current, audio: [], sessionID: session)
         XCTAssertNil(withoutApple)
-        await transcriber.receiveApple(.init(text: "  apple  ", type: .partial))
-        let preview = await transcriber.applePreview()
+        await transcriber.receiveApple(.init(text: "  apple  ", type: .partial), sessionID: session)
+        let preview = await transcriber.applePreview(sessionID: session)
         XCTAssertEqual(preview, "  apple  ")
     }
 
@@ -395,13 +397,15 @@ final class DualRailASRTests: XCTestCase {
         let fallback = CountingFallback()
         let transcriber = HybridRealtimeTranscriber(runner: runner, fallback: fallback)
 
-        let noApple = await transcriber.transcribe(language: .current, audio: [Data(repeating: 1, count: 640)])
+        let s1 = await transcriber.beginRecording()
+        let noApple = await transcriber.transcribe(language: .current, audio: [Data(repeating: 1, count: 640)], sessionID: s1)
         XCTAssertNil(noApple)
         XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 0)
         XCTAssertEqual(fallback.calls, 0)
 
-        await transcriber.receiveApple(.init(text: "   \n\t ", type: .partial))
-        let whitespaceApple = await transcriber.transcribe(language: .current, audio: [Data(repeating: 1, count: 640)])
+        let s2 = await transcriber.beginRecording()
+        await transcriber.receiveApple(.init(text: "   \n\t ", type: .partial), sessionID: s2)
+        let whitespaceApple = await transcriber.transcribe(language: .current, audio: [Data(repeating: 1, count: 640)], sessionID: s2)
         XCTAssertNil(whitespaceApple)
         XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 0)
         XCTAssertEqual(fallback.calls, 0)
@@ -409,7 +413,8 @@ final class DualRailASRTests: XCTestCase {
         let failingRunner = HedgedRealtimeASRRunner(chain: [.openAIRealtime], health: ProviderHealthTracker(),
                                                     hedgeDelay: .seconds(5)) { _ in FailingAttempt() }
         let batchOnlyTranscriber = HybridRealtimeTranscriber(runner: failingRunner, fallback: fallback)
-        let batchWithoutApple = await batchOnlyTranscriber.transcribe(language: .current, audio: [Data(repeating: 1, count: 640)])
+        let s3 = await batchOnlyTranscriber.beginRecording()
+        let batchWithoutApple = await batchOnlyTranscriber.transcribe(language: .current, audio: [Data(repeating: 1, count: 640)], sessionID: s3)
         XCTAssertNil(batchWithoutApple)
         XCTAssertEqual(fallback.calls, 0)
     }
@@ -451,13 +456,15 @@ final class DualRailASRTests: XCTestCase {
         let fallback = CountingFallback()
         let transcriber = HybridRealtimeTranscriber(runner: runner, fallback: fallback)
 
-        await transcriber.receiveApple(.init(text: "hello", type: .partial))
-        let first = await transcriber.transcribe(language: .current, audio: [Data([1, 2])])
+        let s1 = await transcriber.beginRecording()
+        await transcriber.receiveApple(.init(text: "hello", type: .partial), sessionID: s1)
+        let first = await transcriber.transcribe(language: .current, audio: [Data([1, 2])], sessionID: s1)
         XCTAssertEqual(first, .init(text: "cloud transcript", source: .primaryRealtime))
         XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 1)
         XCTAssertEqual(fallback.calls, 0)
 
-        let second = await transcriber.transcribe(language: .current, audio: [Data([3, 4])])
+        let s2 = await transcriber.beginRecording()
+        let second = await transcriber.transcribe(language: .current, audio: [Data([3, 4])], sessionID: s2)
         XCTAssertNil(second)
         XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 1)
         XCTAssertEqual(fallback.calls, 0)
@@ -555,26 +562,27 @@ final class DualRailASRTests: XCTestCase {
         let fallback = CountingFallback()
         let transcriber = HybridRealtimeTranscriber(runner: runner, fallback: fallback)
 
-        await transcriber.receiveApple(.init(text: "first", type: .partial))
-        let firstTask = Task { await transcriber.transcribe(language: .current, audio: [Data([1, 2])]) }
+        let sessionA = await transcriber.beginRecording()
+        await transcriber.receiveApple(.init(text: "first", type: .partial), sessionID: sessionA)
+        let firstTask = Task { await transcriber.transcribe(language: .current, audio: [Data([1, 2])], sessionID: sessionA) }
         try await entered.wait()
-        await transcriber.receiveApple(.init(text: "late-callback-from-first", type: .final))
+        // Recording B begins while recording A is still transcribing; B receives its own Apple evidence,
+        // A's stale callback is ignored, and A's completion cannot publish or clobber B.
+        let sessionB = await transcriber.beginRecording()
+        await transcriber.receiveApple(.init(text: "late-callback-from-first", type: .final), sessionID: sessionA)
+        await transcriber.receiveApple(.init(text: "second", type: .partial), sessionID: sessionB)
         await finishGate.open()
         let first = await firstTask.value
-        XCTAssertEqual(first, .init(text: "first-cloud", source: .primaryRealtime))
+        XCTAssertNil(first)
+        let previewB = await transcriber.applePreview(sessionID: sessionB)
+        XCTAssertEqual(previewB, "second")
 
-        let second = await transcriber.transcribe(language: .current, audio: [Data([3, 4])])
-        XCTAssertNil(second)
+        let sessionC = await transcriber.beginRecording()
+        await transcriber.receiveApple(.init(text: "delayed-session-a", type: .final), sessionID: sessionA)
+        let sessionCResult = await transcriber.transcribe(language: .current, audio: [Data([5, 6])], sessionID: sessionC)
+        XCTAssertNil(sessionCResult)
         XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 1)
         XCTAssertEqual(fallback.calls, 0)
-
-        let sessionA = await transcriber.beginRecording()
-        await transcriber.receiveApple(.init(text: "session-a", type: .partial), sessionID: sessionA)
-        let sessionB = await transcriber.beginRecording()
-        await transcriber.receiveApple(.init(text: "delayed-session-a", type: .final), sessionID: sessionA)
-        let sessionBResult = await transcriber.transcribe(language: .current, audio: [Data([5, 6])], sessionID: sessionB)
-        XCTAssertNil(sessionBResult)
-        XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 1)
     }
 
     func testRotatingSessionPromotesStandbyOnAttemptLocalCancellationError() async throws {

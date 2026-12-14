@@ -242,8 +242,9 @@ final class DualRailReliabilityTests: XCTestCase {
         let fallback = BatchSpy()
         let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime]) { _ in TestAttempt(finishError: CancellationError()) }
         let transcriber = HybridRealtimeTranscriber(runner: runner, fallback: fallback)
-        await transcriber.receiveApple(.init(text: "synthetic apple", type: .partial))
-        let result = await transcriber.transcribe(language: .current, audio: [Data([1, 2])])
+        let session = await transcriber.beginRecording()
+        await transcriber.receiveApple(.init(text: "synthetic apple", type: .partial), sessionID: session)
+        let result = await transcriber.transcribe(language: .current, audio: [Data([1, 2])], sessionID: session)
         XCTAssertNil(result)
         XCTAssertEqual(fallback.calls.withLock { $0 }, 0)
     }

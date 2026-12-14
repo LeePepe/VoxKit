@@ -609,15 +609,18 @@ public struct HedgedRealtimeASRRunner: Sendable {
 }
 
 public actor HybridRealtimeTranscriber {
+    private struct SessionState {
+        var appleText = ""
+        var cloudText = ""
+        var cancelled = false
+        var inFlight: Task<HybridRealtimeTranscriptionResult?, Never>?
+        var hasRecognizedSpeech: Bool { !appleText.isEmpty }
+    }
+
     private let runner: HedgedRealtimeASRRunner
     private let fallback: (any HybridBatchFallback)?
     private var activeSessionID: UUID?
-    private var appleText = ""
-    // Only receiveApple stores text, and it never stores whitespace-only results.
-    private var hasRecognizedSpeech: Bool { !appleText.isEmpty }
-    private var cloudText = ""
-    private var rightRailCancelled = false
-    private var inFlight: Task<HybridRealtimeTranscriptionResult?, Never>?
+    private var sessions: [UUID: SessionState] = [:]
 
     public init(runner: HedgedRealtimeASRRunner, fallback: (any HybridBatchFallback)? = nil) {
         self.runner = runner; self.fallback = fallback
@@ -625,53 +628,64 @@ public actor HybridRealtimeTranscriber {
 
     @discardableResult
     public func beginRecording() -> UUID {
+        if let priorID = activeSessionID {
+            sessions[priorID]?.cancelled = true
+            sessions[priorID]?.inFlight?.cancel()
+            sessions.removeValue(forKey: priorID)
+        }
         let id = UUID()
         activeSessionID = id
-        appleText = ""
-        cloudText = ""
-        rightRailCancelled = false
+        sessions[id] = SessionState()
         return id
     }
 
     public func receiveApple(_ result: TranscriptionResult, sessionID: UUID) {
-        guard inFlight == nil, activeSessionID == sessionID else { return }
-        if !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { appleText = result.text }
+        guard activeSessionID == sessionID,
+              var session = sessions[sessionID],
+              !session.cancelled,
+              session.inFlight == nil else { return }
+        if !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            session.appleText = result.text
+            sessions[sessionID] = session
+        }
     }
 
-    public func receiveApple(_ result: TranscriptionResult) {
-        guard inFlight == nil else { return }
-        if activeSessionID == nil { activeSessionID = UUID() }
-        if !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { appleText = result.text }
+    public func receiveCloudPartial(_ text: String, sessionID: UUID) {
+        guard activeSessionID == sessionID,
+              var session = sessions[sessionID],
+              !session.cancelled,
+              session.inFlight == nil else { return }
+        session.cloudText = text
+        sessions[sessionID] = session
     }
-    public func receiveCloudPartial(_ text: String) { guard !rightRailCancelled, inFlight == nil else { return }; cloudText = text }
-    public func applePreview() -> String { appleText }
+
+    public func applePreview(sessionID: UUID) -> String {
+        guard activeSessionID == sessionID else { return "" }
+        return sessions[sessionID]?.appleText ?? ""
+    }
+
     public func cancelRightRail() async {
-        rightRailCancelled = true
+        guard let sessionID = activeSessionID else { return }
+        let task = sessions[sessionID]?.inFlight
+        sessions[sessionID]?.cancelled = true
+        sessions[sessionID]?.appleText = ""
+        sessions[sessionID]?.cloudText = ""
         activeSessionID = nil
-        appleText = ""
-        cloudText = ""
-        inFlight?.cancel()
-        _ = await inFlight?.value
-        inFlight = nil
+        task?.cancel()
+        _ = await task?.value
+        sessions.removeValue(forKey: sessionID)
     }
+
     public func transcribe(language: Locale, audio: [Data], sessionID: UUID) async -> HybridRealtimeTranscriptionResult? {
-        guard activeSessionID == sessionID else { return nil }
-        return await runTranscription(language: language, audio: audio, sessionID: sessionID)
-    }
-    public func transcribe(language: Locale, audio: [Data]) async -> HybridRealtimeTranscriptionResult? {
-        guard let sessionID = activeSessionID else { return nil }
-        return await runTranscription(language: language, audio: audio, sessionID: sessionID)
-    }
-    private func runTranscription(language: Locale, audio: [Data], sessionID: UUID) async -> HybridRealtimeTranscriptionResult? {
-        guard hasRecognizedSpeech, !rightRailCancelled, !Task.isCancelled, inFlight == nil else { return nil }
-        let capturedApple = appleText
-        appleText = ""
-        cloudText = ""
-        defer {
-            if activeSessionID == sessionID { activeSessionID = nil }
-            appleText = ""
-            cloudText = ""
-        }
+        guard activeSessionID == sessionID,
+              var session = sessions[sessionID],
+              session.hasRecognizedSpeech,
+              !session.cancelled,
+              !Task.isCancelled,
+              session.inFlight == nil else { return nil }
+        let capturedApple = session.appleText
+        session.appleText = ""
+        session.cloudText = ""
         let task = Task { [runner, fallback, capturedApple] () -> HybridRealtimeTranscriptionResult? in
             do {
                 let result = try await runner.runResult(language: language.identifier, audio: audio)
@@ -690,10 +704,13 @@ public actor HybridRealtimeTranscriber {
                 return .init(text: capturedApple, source: .appleFinal)
             }
         }
-        inFlight = task
+        session.inFlight = task
+        sessions[sessionID] = session
         let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
-        inFlight = nil
-        guard !rightRailCancelled, !Task.isCancelled else { return nil }
+        let stillOwner = activeSessionID == sessionID && sessions[sessionID]?.cancelled == false
+        sessions.removeValue(forKey: sessionID)
+        if activeSessionID == sessionID { activeSessionID = nil }
+        guard stillOwner, !Task.isCancelled else { return nil }
         return result
     }
 }

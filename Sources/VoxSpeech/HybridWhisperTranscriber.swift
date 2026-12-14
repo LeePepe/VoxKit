@@ -159,7 +159,10 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
         logger.info("start()", fields: [.label("language", .source("locale"))])
 
         let id = try recording.begin(locale: language)
-        if let relayID = relayBindingMutex.withLock({ $0.relayID }) {
+        if let relayID = relayBindingMutex.withLock({ state -> UUID? in
+            defer { state.relayID = nil }
+            return state.relayID
+        }) {
             recording.bindRelayID(relayID, to: id)
         }
         do {

@@ -23,7 +23,7 @@ public struct AzureWhisperConfig: Sendable {
         silenceThreshold: Float = 0.02
     ) {
         self.init(
-            endpoint: endpoint,
+            validatedEndpoint: endpoint,
             apiKey: apiKey,
             autoStopSilenceDuration: autoStopSilenceDuration,
             silenceThreshold: silenceThreshold,
@@ -31,11 +31,21 @@ public struct AzureWhisperConfig: Sendable {
         )
     }
 
-    public init(
-        endpoint: URL,
+    public func withHotwords(_ hotwords: [String]) -> AzureWhisperConfig {
+        AzureWhisperConfig(
+            validatedEndpoint: endpoint,
+            apiKey: apiKey,
+            autoStopSilenceDuration: autoStopSilenceDuration,
+            silenceThreshold: silenceThreshold,
+            hotwords: hotwords
+        )
+    }
+
+    private init(
+        validatedEndpoint endpoint: URL,
         apiKey: Credential,
-        autoStopSilenceDuration: TimeInterval = 2.5,
-        silenceThreshold: Float = 0.02,
+        autoStopSilenceDuration: TimeInterval,
+        silenceThreshold: Float,
         hotwords: [String]
     ) {
         self.endpoint = endpoint

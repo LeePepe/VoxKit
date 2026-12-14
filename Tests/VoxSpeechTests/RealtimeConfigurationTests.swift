@@ -31,9 +31,8 @@ final class RealtimeConfigurationTests: XCTestCase {
     }
 
     func testThreeArgumentInitializerFunctionValueRemainsSourceCompatible() throws {
-        let makeConfig: (URL, Credential, String) throws -> AzureRealtimeTranscriptionConfig =
-            AzureRealtimeTranscriptionConfig.init(endpoint:apiKey:deployment:)
-        let config = try makeConfig(
+        let inferredConfigInit = AzureRealtimeTranscriptionConfig.init
+        let config = try inferredConfigInit(
             URL(string: "https://example.invalid")!,
             Credential(rawValue: "synthetic-secret"),
             "speech-live"
@@ -41,10 +40,10 @@ final class RealtimeConfigurationTests: XCTestCase {
         XCTAssertEqual(config.deployment, "speech-live")
         XCTAssertEqual(config.endpoint.absoluteString, "https://example.invalid")
 
-        let makeWhisper: (URL, Credential, TimeInterval, Float) -> AzureWhisperConfig =
-            AzureWhisperConfig.init(endpoint:apiKey:autoStopSilenceDuration:silenceThreshold:)
-        let whisper = makeWhisper(URL(string: "https://example.invalid")!, Credential(rawValue: "synthetic-secret"), 2.5, 0.02)
+        let inferredWhisperInit = AzureWhisperConfig.init
+        let whisper = inferredWhisperInit(URL(string: "https://example.invalid")!, Credential(rawValue: "synthetic-secret"), 2.5, 0.02)
         XCTAssertTrue(whisper.hotwords.isEmpty)
+        XCTAssertEqual(whisper.withHotwords(["VoxKit"]).hotwords, ["VoxKit"])
 
         let inferredFactory = DefaultAppleSpeechRequestFactory.makeRequest
         XCTAssertTrue(inferredFactory().contextualStrings.isEmpty)
