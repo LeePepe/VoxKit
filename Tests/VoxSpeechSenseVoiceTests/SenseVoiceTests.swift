@@ -977,6 +977,101 @@ final class SenseVoiceTests: XCTestCase {
         })
     }
 
+    func testFallbackStopCompletesWhenOpenRelayDeliveredFinalBeforeStopAndConcurrentStopJoinsDrain() async throws {
+        final class ControllableOpenRelaySession: SpeechSession, @unchecked Sendable {
+            private let pair = AsyncThrowingStream<TranscriptionEvent, Error>.makeStream()
+            private let eventsGate = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            private let stopEntered = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            private let releaseStopGate = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            private let suspendStop: Bool
+            init(suspendStop: Bool = false) { self.suspendStop = suspendStop }
+            func events() -> AsyncThrowingStream<TranscriptionEvent, Error> {
+                eventsGate.continuation.yield()
+                return pair.stream
+            }
+            func waitForEvents() async { var it = eventsGate.stream.makeAsyncIterator(); _ = await it.next() }
+            func waitForStopEntered() async { var it = stopEntered.stream.makeAsyncIterator(); _ = await it.next() }
+            func releaseStop() { releaseStopGate.continuation.yield() }
+            func yieldFinal(_ text: String) {
+                pair.continuation.yield(.final(.init(
+                    text: text, type: .final, confidence: nil, timestamp: Date(), locale: Locale(identifier: "zh-Hans")
+                )))
+            }
+            func pause() async {}
+            func resume() async {}
+            func stop() async {
+                stopEntered.continuation.yield()
+                if suspendStop {
+                    var it = releaseStopGate.stream.makeAsyncIterator()
+                    _ = await it.next()
+                    yieldFinal("joined drain final")
+                }
+            }
+            func cancel() async { pair.continuation.finish(throwing: CancellationError()) }
+        }
+        final class OpenSource: SpeechSessionSource, @unchecked Sendable {
+            let session: ControllableOpenRelaySession
+            init(session: ControllableOpenRelaySession) { self.session = session }
+            var providerKind: ASRProviderType { .apple }
+            var isSpeechAvailable: Bool { true }
+            var supportedLanguages: [Locale] { [Locale(identifier: "zh-Hans")] }
+            var isActive: Bool { false }
+            var hasMicrophonePermission: Bool { true }
+            var hasSpeechPermission: Bool { true }
+            func requestMicrophonePermission() async -> Bool { true }
+            func requestSpeechPermission() async -> Bool { true }
+            func captureStates() -> AsyncStream<AudioCaptureState> { AsyncStream { $0.yield(.idle); $0.finish() } }
+            func audioLevels() -> AsyncStream<Float> { AsyncStream { $0.finish() } }
+            func startSession(language: Locale) async throws -> any SpeechSession { session }
+        }
+
+        // Case A: Apple emits .final BEFORE stop() on an open relay -> stop() completes cleanly without hanging or erroring.
+        let beforeSession = ControllableOpenRelaySession(suspendStop: false)
+        let beforeSource = SenseVoiceAppleFallbackSource(
+            local: FakeSpeechSource(state: .idle, failureAfterPartial: false),
+            apple: OpenSource(session: beforeSession)
+        )
+        let s1 = try await beforeSource.startSession(language: Locale(identifier: "zh-Hans"))
+        let firstFinalSeen = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let consumer1 = Task { () -> [TranscriptionEvent] in
+            var values: [TranscriptionEvent] = []
+            for try await event in s1.events() {
+                values.append(event)
+                if case .final = event { firstFinalSeen.continuation.yield() }
+            }
+            return values
+        }
+        await beforeSession.waitForEvents()
+        beforeSession.yieldFinal("early open final")
+        var it1 = firstFinalSeen.stream.makeAsyncIterator()
+        _ = await it1.next()
+        await s1.stop()
+        let v1 = try await consumer1.value
+        XCTAssertTrue(v1.contains { if case .final(let r) = $0 { return r.text == "early open final" }; return false })
+
+        // Case B: Concurrent second stop() joins the first drain without cancelling the pump or dropping .final.
+        let joinSession = ControllableOpenRelaySession(suspendStop: true)
+        let joinSource = SenseVoiceAppleFallbackSource(
+            local: FakeSpeechSource(state: .idle, failureAfterPartial: false),
+            apple: OpenSource(session: joinSession)
+        )
+        let s2 = try await joinSource.startSession(language: Locale(identifier: "zh-Hans"))
+        let consumer2 = Task { () -> [TranscriptionEvent] in
+            var values: [TranscriptionEvent] = []
+            for try await event in s2.events() { values.append(event) }
+            return values
+        }
+        await joinSession.waitForEvents()
+        let stop1 = Task { await s2.stop() }
+        await joinSession.waitForStopEntered()
+        let stop2 = Task { await s2.stop() }
+        joinSession.releaseStop()
+        await stop1.value
+        await stop2.value
+        let v2 = try await consumer2.value
+        XCTAssertTrue(v2.contains { if case .final(let r) = $0 { return r.text == "joined drain final" }; return false })
+    }
+
     func testModelStoreRejectsSymlinkedInstallationsAncestorDirectory() async throws {
         func sha256Hex(_ data: Data) -> String {
             SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -1029,6 +1124,28 @@ final class SenseVoiceTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? SenseVoiceModelStoreError, .unavailable)
         }
+
+        // Also verify an EMPTY symlink target stays completely empty (no directory created through symlink).
+        let emptyOutside = root.appendingPathComponent("empty-outside", isDirectory: true)
+        let cache2 = root.appendingPathComponent("cache2", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyOutside, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cache2, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: cache2.appendingPathComponent("installations"),
+            withDestinationURL: emptyOutside
+        )
+        let store2 = SenseVoiceModelStore(
+            manifest: manifest,
+            cacheDirectory: cache2,
+            downloader: InlineDownloader(model: modelBytes, tokens: tokensBytes)
+        )
+        do {
+            _ = try await store2.prepare()
+            XCTFail("Expected symlinked empty installations ancestor to be rejected before creating child")
+        } catch {
+            XCTAssertEqual(error as? SenseVoiceModelStoreError, .unavailable)
+        }
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: emptyOutside.path).isEmpty)
     }
 
     func testSwitchToAppleCancelsPriorSessionWhenReleaseCompletionThrows() async throws {

@@ -388,6 +388,34 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
         return contained(directory, in: resolvedRoot)
     }
 
+    private func ensureDirectoryWithoutSymlinkAncestors(_ directory: URL, under root: URL) throws {
+        let standardizedRoot = root.standardizedFileURL
+        let standardizedDir = directory.standardizedFileURL
+        let rootPrefix = standardizedRoot.path.hasSuffix("/") ? standardizedRoot.path : standardizedRoot.path + "/"
+        guard standardizedDir.path == standardizedRoot.path || standardizedDir.path.hasPrefix(rootPrefix) else {
+            throw SenseVoiceModelStoreError.unavailable
+        }
+        let relative = standardizedDir.path == standardizedRoot.path
+            ? ""
+            : String(standardizedDir.path.dropFirst(rootPrefix.count))
+        var cursor = standardizedRoot
+        for component in relative.split(separator: "/") {
+            cursor = cursor.appendingPathComponent(String(component), isDirectory: true)
+            var fileStat = stat()
+            if lstat(cursor.path, &fileStat) == 0 {
+                let kind = fileStat.st_mode & S_IFMT
+                guard kind == S_IFDIR else {
+                    throw SenseVoiceModelStoreError.unavailable
+                }
+            } else {
+                try fileSystem.createDirectory(at: cursor)
+            }
+        }
+        guard isDirectoryWithoutSymlinkAncestors(directory, under: root) != nil else {
+            throw SenseVoiceModelStoreError.unavailable
+        }
+    }
+
     private func isRegularContained(_ child: URL, in directory: URL) -> URL? {
         guard isDirectoryWithoutSymlinkAncestors(directory, under: cacheDirectory) != nil,
               let values = try? child.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey]),
@@ -508,10 +536,10 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
         publishState(.loading)
         try Task.checkCancellation()
         let installation = installationDirectory
-        try fileSystem.createDirectory(at: installation)
-        if fileSystem is SystemSenseVoiceFileSystem,
-           isDirectoryWithoutSymlinkAncestors(installation, under: cacheDirectory) == nil {
-            throw SenseVoiceModelStoreError.unavailable
+        if fileSystem is SystemSenseVoiceFileSystem {
+            try ensureDirectoryWithoutSymlinkAncestors(installation, under: cacheDirectory)
+        } else {
+            try fileSystem.createDirectory(at: installation)
         }
         let generation = try fileSystem.atomicallyInstallImmutable(model: model, tokens: tokens, in: installation,
                                                                      modelFileName: names.model,

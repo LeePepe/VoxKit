@@ -40,6 +40,8 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         var session: (any SpeechSession)?
         // The stream pump itself performs recovery, including the suspended Apple start.
         var pump: Task<Void, Never>?
+        var output: AsyncThrowingStream<TranscriptionEvent, Error>.Continuation?
+        var receivedFinal = false
         var startupTask: Task<any SpeechSession, Error>?
     }
     private struct Release: Sendable {
@@ -805,12 +807,20 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
 
     private typealias Output = AsyncThrowingStream<TranscriptionEvent, Error>.Continuation
     private func forward(_ primary: any SpeechSession, rail: Rail, token: UUID, language: Locale, output: Output) async {
+        state.withLock { state in
+            if state.current?.token == token { state.current?.output = output }
+        }
         var preview: TranscriptionResult?
+        var yieldedFinal = false
         do {
             do {
                 for try await event in primary.events() {
                     try Task.checkCancellation()
                     if case .partial(let result) = event { preview = result }
+                    if case .final = event {
+                        yieldedFinal = true
+                        state.withLock { if $0.current?.token == token { $0.current?.receivedFinal = true } }
+                    }
                     output.yield(event)
                     if case .final = event, state.withLock({ $0.current?.token != token }) { break }
                 }
@@ -853,6 +863,10 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                     }
                     for try await event in candidate.events() {
                         try Task.checkCancellation()
+                        if case .final = event {
+                            yieldedFinal = true
+                            state.withLock { if $0.current?.token == token { $0.current?.receivedFinal = true } }
+                        }
                         output.yield(event)
                         if case .final = event, state.withLock({ $0.current?.token != token }) { break }
                     }
@@ -908,7 +922,11 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                     try? await quick.completeQuickRecordingRelease(.init(sessionID: frozen.sessionID, hasRecognizedSpeech: false))
                 }
             }
-            output.finish(throwing: sanitizedSenseVoiceError(error))
+            if yieldedFinal && (error is CancellationError || Task.isCancelled) {
+                output.finish()
+            } else {
+                output.finish(throwing: sanitizedSenseVoiceError(error))
+            }
         }
     }
 
@@ -930,7 +948,15 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         didBeginTeardown?()
         recording.startupTask?.cancel()
         if cancel || recording.session == nil { recording.pump?.cancel() }
-        if cancel { await recording.session?.cancel() } else { await recording.session?.stop() }
+        if cancel {
+            await recording.session?.cancel()
+        } else {
+            await recording.session?.stop()
+            if recording.receivedFinal {
+                recording.output?.finish()
+                recording.pump?.cancel()
+            }
+        }
         for (cleanupID, pending) in cleanups {
             defer { state.withLock { _ = $0.releases.removeValue(forKey: cleanupID) } }
             try? await pending.source.completeQuickRecordingRelease(.init(sessionID: pending.snapshot.sessionID, hasRecognizedSpeech: false))
@@ -955,6 +981,7 @@ private final class FallbackSpeechSession: SpeechSession {
     let token: UUID
     let stream: AsyncThrowingStream<TranscriptionEvent, Error>
     let pump: Task<Void, Never>
+    private let stopTask = Mutex<Task<Void, Never>?>(nil)
     init(source: SenseVoiceAppleFallbackSource, token: UUID,
          stream: AsyncThrowingStream<TranscriptionEvent, Error>, pump: Task<Void, Never>) {
         self.source = source
@@ -967,9 +994,17 @@ private final class FallbackSpeechSession: SpeechSession {
     func pause() async { await source.session(for: token)?.pause() }
     func resume() async { await source.session(for: token)?.resume() }
     func stop() async {
-        let owned = await source.teardown(token, cancel: false)
-        if !owned { pump.cancel() }
-        await pump.value
+        let task = stopTask.withLock { current -> Task<Void, Never> in
+            if let current { return current }
+            let created = Task { [source, token, pump] in
+                let owned = await source.teardown(token, cancel: false)
+                if !owned { pump.cancel() }
+                await pump.value
+            }
+            current = created
+            return created
+        }
+        await task.value
     }
     func cancel() async {
         _ = await source.teardown(token, cancel: true)
