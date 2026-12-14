@@ -45,17 +45,18 @@ final class HybridRecordingLifecycle: Sendable {
         }
     }
 
-    func begin(locale: Locale) throws -> UUID {
+    func begin(locale: Locale, relayID: UUID? = nil) throws -> UUID {
         try state.withLock { state in
             if state.phase == .prepared, let session = state.session {
                 guard session.release?.hasRecognizedSpeech != false else { throw CancellationError() }
                 state.session?.locale = locale
+                state.session?.relayID = relayID
                 state.phase = .starting
                 return session.id
             }
             guard state.phase == .idle else { throw RealtimeTranscriptionError.protocolRejected }
             let id = UUID()
-            state.session = Session(id: id, relayID: nil, locale: locale)
+            state.session = Session(id: id, relayID: relayID, locale: locale)
             state.phase = .starting
             return id
         }

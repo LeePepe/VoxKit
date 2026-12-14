@@ -668,8 +668,8 @@ public actor HybridRealtimeTranscriber {
         return sessions[sessionID]?.appleText ?? ""
     }
 
-    public func cancelRightRail() async {
-        guard let sessionID = activeSessionID else { return }
+    public func cancelRightRail(sessionID: UUID) async {
+        guard activeSessionID == sessionID else { return }
         let task = sessions[sessionID]?.inFlight
         sessions[sessionID]?.cancelled = true
         sessions[sessionID]?.appleText = ""

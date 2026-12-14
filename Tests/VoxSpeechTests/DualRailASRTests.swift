@@ -28,7 +28,8 @@ final class DualRailASRTests: XCTestCase {
         await transcriber.receiveApple(.init(text: "hello", type: .partial), sessionID: session)
         let transcribing = Task { await transcriber.transcribe(language: .current, audio: [Data([1])], sessionID: session) }
         try await attempt.entered.wait()
-        await transcriber.cancelRightRail()
+        await transcriber.cancelRightRail(sessionID: UUID())
+        await transcriber.cancelRightRail(sessionID: session)
         let result = await transcribing.value
         XCTAssertNil(result)
         XCTAssertEqual(fallback.calls, 0)
@@ -636,6 +637,17 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertEqual(
             try adapter.parse(terminalNoSeq),
             RealtimeProtocolEvent(kind: .final, text: "终帧文本", itemID: "default")
+        )
+
+        // Terminal frame with generic typed partial payload -> promoted to .final
+        let genericPartial = Data(#"{"type":"partial","text":"泛型终帧"}"#.utf8)
+        var genericTerminal = Data([0x11, 0x92, 0x10, 0x00])
+        var genLen = UInt32(genericPartial.count).bigEndian
+        genericTerminal.append(Data(bytes: &genLen, count: 4))
+        genericTerminal.append(genericPartial)
+        XCTAssertEqual(
+            try adapter.parse(genericTerminal),
+            RealtimeProtocolEvent(kind: .final, text: "泛型终帧", itemID: "default")
         )
 
         let gzipped = makeStoredGzip(payload)

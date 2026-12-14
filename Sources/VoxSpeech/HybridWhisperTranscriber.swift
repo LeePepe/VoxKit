@@ -156,15 +156,17 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
     }
 
     public func start(language: Locale) async throws {
+        try await startInternal(language: language, relayID: nil)
+    }
+
+    package func start(language: Locale, relayID: UUID) async throws {
+        try await startInternal(language: language, relayID: relayID)
+    }
+
+    private func startInternal(language: Locale, relayID: UUID?) async throws {
         logger.info("start()", fields: [.label("language", .source("locale"))])
 
-        let id = try recording.begin(locale: language)
-        if let relayID = relayBindingMutex.withLock({ state -> UUID? in
-            defer { state.relayID = nil }
-            return state.relayID
-        }) {
-            recording.bindRelayID(relayID, to: id)
-        }
+        let id = try recording.begin(locale: language, relayID: relayID)
         do {
             if let sessionEffects {
                 try await sessionEffects.start(id, language) { [weak self] result in

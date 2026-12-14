@@ -51,6 +51,7 @@ package protocol SessionDriving: SpeechSessionSource {
     func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID)
     var finishesRelayOnStopReturn: Bool { get }
     func start(language: Locale) async throws
+    func start(language: Locale, relayID: UUID) async throws
     func stop() async
     func pause() async
     func resume() async
@@ -63,6 +64,10 @@ extension SessionDriving {
     package func bindSessionID(_ id: UUID) {}
     package func setSessionFinalizationPolicy(_ policy: SpeechFinalizationPolicy, id: UUID) {}
     package var finishesRelayOnStopReturn: Bool { false }
+    package func start(language: Locale, relayID: UUID) async throws {
+        bindSessionID(relayID)
+        try await start(language: language)
+    }
     package func captureDeviceStates() -> AsyncStream<AudioCaptureState> { captureStates() }
     package func interruptCapture() async {
         await stop()
@@ -71,10 +76,9 @@ extension SessionDriving {
     public func startSession(language: Locale) async throws -> any SpeechSession {
         if isActive { await stop() }
         let (id, stream) = sessionRelay.open()
-        bindSessionID(id)
         let session = DrivenSpeechSession(source: self, id: id, stream: stream, levels: audioLevels())
         do {
-            try await start(language: language)
+            try await start(language: language, relayID: id)
             try Task.checkCancellation()
         } catch {
             if Task.isCancelled { await stop() }
