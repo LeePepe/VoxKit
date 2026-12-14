@@ -1580,6 +1580,60 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertNotEqual(secondPaths.modelURL.deletingLastPathComponent(), genDir)
     }
 
+    func testFailedAppleStartupAfterNonStickyHandoffCleansUpPreparedAppleProvider() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = LifecycleSpeechSource(session: localSession)
+        local.freezeHasRecognizedSpeech = false
+        let apple = AppleLifecycleSpeechSource(session: LifecycleSpeechSession(), blocksStart: true)
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let consumer = Task { for try await _ in session.events() {} }
+        await localSession.waitForEvents()
+        localSession.fail()
+        await apple.waitForStart()
+        apple.releaseBlockedStart(throwing: SenseVoiceEngineError.unavailable)
+        _ = try? await consumer.value
+
+        XCTAssertEqual(local.completedEligibility, [false])
+        XCTAssertEqual(apple.prepareCount, 1)
+        XCTAssertEqual(apple.freezeCount, 1)
+        XCTAssertEqual(apple.completedEligibility, [false])
+    }
+
+    func testReplacementCleanupErrorStillFinalizesPreservedEligiblePrior() async throws {
+        let localSession = LifecycleSpeechSession()
+        let local = AppleLifecycleSpeechSource(session: localSession)
+        local.freezeHasRecognizedSpeech = true
+        let apple = AppleLifecycleSpeechSource(session: LifecycleSpeechSession(), blocksStart: true, ignoresCancellation: true)
+        apple.freezeHasRecognizedSpeech = false
+        apple.completeError = SenseVoiceEngineError.unavailable
+        let source = SenseVoiceAppleFallbackSource(local: local, apple: apple)
+
+        try source.prepareQuickRecording()
+        let session = try await source.startSession(language: Locale(identifier: "en-US"))
+        let consumer = Task { for try await _ in session.events() {} }
+        await localSession.waitForEvents()
+        localSession.fail()
+        await apple.waitForStart()
+
+        let snapshot = try source.freezeQuickRecordingRelease()
+        XCTAssertTrue(snapshot.hasRecognizedSpeech)
+        do {
+            try await source.completeQuickRecordingRelease(snapshot)
+            XCTFail("Expected replacement cleanup error")
+        } catch {
+            XCTAssertEqual(error as? SenseVoiceEngineError, .unavailable)
+        }
+        XCTAssertEqual(apple.completedEligibility, [false])
+        XCTAssertEqual(local.completedEligibility, [true])
+
+        await apple.waitForStartCancellation()
+        apple.releaseBlockedStart()
+        _ = try? await consumer.value
+    }
+
     private var manifest: SenseVoiceModelManifest {
         SenseVoiceModelManifest(modelURL: URL(string: "https://example.invalid/model")!, tokensURL: URL(string: "https://example.invalid/tokens")!, modelSHA256: TestFileSystem.modelHash, tokensSHA256: TestFileSystem.tokensHash)
     }
