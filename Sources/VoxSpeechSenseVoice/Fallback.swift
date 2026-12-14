@@ -54,6 +54,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         var current: Recording?
         var releases: [UUID: Release] = [:]
         var activeFreezeReservations: [UUID: Rail] = [:]
+        var activeTeardownReservations: [UUID: Rail] = [:]
         var applePreparationOwner: UUID?
         var lastRail: Rail?
 
@@ -61,6 +62,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             if current?.pendingSwitchRelease?.rail == rail { return true }
             if current?.preservedEligiblePrior?.rail == rail { return true }
             if activeFreezeReservations.values.contains(rail) { return true }
+            if activeTeardownReservations.values.contains(rail) { return true }
             return releases.values.contains {
                 ($0.rail == rail && $0.providerSnapshot != nil) || $0.preservedEligiblePrior?.rail == rail
             }
@@ -72,7 +74,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             return current
         }
 
-        mutating func retireAndReserveCleanups(_ token: UUID) -> (Recording, [(UUID, PendingSwitchRelease)], (UUID, any QuickRecordingReleaseControlling)?)? {
+        mutating func retireAndReserveCleanups(_ token: UUID) -> (Recording, [(UUID, PendingSwitchRelease)], (UUID, any QuickRecordingReleaseControlling)?, UUID?)? {
             guard let retired = retire(token) else { return nil }
             var cleanups: [(UUID, PendingSwitchRelease)] = []
             for pending in [retired.pendingSwitchRelease, retired.preservedEligiblePrior].compactMap({ $0 }) {
@@ -98,7 +100,15 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             } else {
                 preparedCleanup = nil
             }
-            return (retired, cleanups, preparedCleanup)
+            let sessionTeardownID: UUID?
+            if retired.session != nil {
+                let id = UUID()
+                activeTeardownReservations[id] = retired.rail
+                sessionTeardownID = id
+            } else {
+                sessionTeardownID = nil
+            }
+            return (retired, cleanups, preparedCleanup, sessionTeardownID)
         }
     }
     private let state = Mutex(State())
@@ -168,9 +178,11 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         return pair.stream
     }
 
+    private typealias RetiredCleanup = (Recording, [(UUID, PendingSwitchRelease)], (UUID, any QuickRecordingReleaseControlling)?, UUID?)
+
     // Never call a provider, resume a waiter, or cancel a task while holding the lifecycle lock.
     private func replace(with next: Recording) throws {
-        let previous = try state.withLock { state -> (Recording, [(UUID, PendingSwitchRelease)], (UUID, any QuickRecordingReleaseControlling)?)? in
+        let previous = try state.withLock { state -> RetiredCleanup? in
             let sameRailBusy = state.current.map { current in
                 guard current.rail == next.rail else { return false }
                 let activeLifecycle = current.phase == .starting || current.phase == .running || current.phase == .recovering
@@ -193,11 +205,22 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         dispose(previous)
     }
 
-    private func dispose(_ retired: (Recording, [(UUID, PendingSwitchRelease)], (UUID, any QuickRecordingReleaseControlling)?)?) {
-        guard let (recording, cleanups, preparedCleanup) = retired else { return }
+    private func dispose(_ retired: RetiredCleanup?) {
+        guard let (recording, cleanups, preparedCleanup, sessionTeardownID) = retired else { return }
         recording.startupTask?.cancel()
         recording.pump?.cancel()
-        if let session = recording.session { Task { await session.cancel() } }
+        if let session = recording.session {
+            Task {
+                defer {
+                    if let sessionTeardownID {
+                        state.withLock { _ = $0.activeTeardownReservations.removeValue(forKey: sessionTeardownID) }
+                    }
+                }
+                await session.cancel()
+            }
+        } else if let sessionTeardownID {
+            state.withLock { _ = $0.activeTeardownReservations.removeValue(forKey: sessionTeardownID) }
+        }
         for (cleanupID, pending) in cleanups {
             Task {
                 defer { state.withLock { _ = $0.releases.removeValue(forKey: cleanupID) } }
@@ -355,7 +378,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     }
 
     public func completeQuickRecordingRelease(_ snapshot: QuickRecordingReleaseSnapshot) async throws {
-        let claim = state.withLock { state -> (Release, (Recording, [(UUID, PendingSwitchRelease)], (UUID, any QuickRecordingReleaseControlling)?)?)? in
+        let claim = state.withLock { state -> (Release, RetiredCleanup?)? in
             guard var release = state.releases[snapshot.sessionID],
                   !release.completing,
                   snapshot.hasRecognizedSpeech == release.snapshot.hasRecognizedSpeech else { return nil }
@@ -371,6 +394,11 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         }
         guard let (release, retired) = claim else { return }
         let recording = retired?.0
+        // If quick release retired a running session while letting its stream drain,
+        // release the session-teardown reservation now that the session is handed off to drain.
+        if let sessionTeardownID = retired?.3, recording?.phase == .running {
+            state.withLock { _ = $0.activeTeardownReservations.removeValue(forKey: sessionTeardownID) }
+        }
         // An installed stream can still drain its final. A pending startup or recovery cannot install.
         recording?.startupTask?.cancel()
         if recording?.phase == .recovering || recording?.phase == .switchingToApple { recording?.pump?.cancel() }
@@ -482,10 +510,6 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                 rail = .apple
                 candidate = try await startTrackedSession(on: .apple, token: token, language: language)
             }
-            guard install(candidate, token: token, rail: rail, expected: .starting) else {
-                await candidate.cancel()
-                throw CancellationError()
-            }
             let pair = AsyncThrowingStream<TranscriptionEvent, Error>.makeStream()
             let selected = rail
             let (pumpGateStream, pumpGateSignal) = AsyncStream<Void>.makeStream()
@@ -498,21 +522,17 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                 }
                 await forward(candidate, rail: selected, token: token, language: language, output: pair.continuation)
             }
-            let accepted = state.withLock { state in
-                guard state.current?.token == token else { return false }
-                state.current?.pump = pump
-                return true
-            }
-            if !accepted {
+            guard install(candidate, pump: pump, token: token, rail: rail, expected: .starting) else {
                 pump.cancel()
                 pumpGateSignal.finish()
-            } else {
-                pumpGateSignal.yield(())
-                pumpGateSignal.finish()
+                await candidate.cancel()
+                throw CancellationError()
             }
+            pumpGateSignal.yield(())
+            pumpGateSignal.finish()
             return FallbackSpeechSession(source: self, token: token, stream: pair.stream, pump: pump)
         } catch {
-            let retired = state.withLock { state -> (Recording, [(UUID, PendingSwitchRelease)], (UUID, any QuickRecordingReleaseControlling)?)? in
+            let retired = state.withLock { state -> RetiredCleanup? in
                 let retainsEligiblePrior = state.current?.preservedEligiblePrior != nil
                     || (state.current?.appleEvidence == true && state.current?.pendingSwitchRelease != nil)
                 if state.current?.token == token,
@@ -535,11 +555,12 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
 
     // A candidate belongs to its caller until this transaction succeeds. After
     // that only the transaction retiring the recording may dispose the session.
-    private func install(_ candidate: any SpeechSession, token: UUID, rail: Rail, expected: Phase) -> Bool {
+    private func install(_ candidate: any SpeechSession, pump: Task<Void, Never>? = nil, token: UUID, rail: Rail, expected: Phase) -> Bool {
         state.withLock { state in
             guard !Task.isCancelled, let current = state.current, current.token == token,
                   current.phase == expected, current.rail == rail, current.frozen == nil, !current.freezing else { return false }
             state.current?.session = candidate
+            if let pump { state.current?.pump = pump }
             state.current?.phase = .running
             return true
         }
@@ -785,7 +806,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             }
             output.finish()
         } catch {
-            let (cleanups, preparedCleanup, sessionToCancel) = state.withLock { state -> ([(UUID, PendingSwitchRelease)], (UUID, any QuickRecordingReleaseControlling)?, (any SpeechSession)?) in
+            let (cleanups, preparedCleanup, sessionTeardownID, sessionToCancel) = state.withLock { state -> ([(UUID, PendingSwitchRelease)], (UUID, any QuickRecordingReleaseControlling)?, UUID?, (any SpeechSession)?) in
                 let retainsEligiblePrior = state.current?.preservedEligiblePrior != nil
                     || (state.current?.appleEvidence == true && state.current?.pendingSwitchRelease != nil)
                 if state.current?.token == token,
@@ -797,10 +818,15 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                     state.current?.session = nil
                     state.current?.pump = nil
                     state.current?.phase = .ended
-                    return ([], nil, existingSession)
+                    return ([], nil, nil, existingSession)
                 }
-                guard let (retired, cleanups, preparedCleanup) = state.retireAndReserveCleanups(token) else { return ([], nil, nil) }
-                return (cleanups, preparedCleanup, retired.session)
+                guard let (retired, cleanups, preparedCleanup, teardownID) = state.retireAndReserveCleanups(token) else { return ([], nil, nil, nil) }
+                return (cleanups, preparedCleanup, teardownID, retired.session)
+            }
+            defer {
+                if let sessionTeardownID {
+                    state.withLock { _ = $0.activeTeardownReservations.removeValue(forKey: sessionTeardownID) }
+                }
             }
             await sessionToCancel?.cancel()
             for (cleanupID, pending) in cleanups {
@@ -822,11 +848,16 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     }
     fileprivate func abandon(_ token: UUID) { dispose(state.withLock { $0.retireAndReserveCleanups(token) }) }
     fileprivate func teardown(_ token: UUID, cancel: Bool) async {
-        guard let (recording, cleanups, preparedCleanup) = state.withLock({ state -> (Recording, [(UUID, PendingSwitchRelease)], (UUID, any QuickRecordingReleaseControlling)?)? in
+        guard let (recording, cleanups, preparedCleanup, sessionTeardownID) = state.withLock({ state -> RetiredCleanup? in
             guard let result = state.retireAndReserveCleanups(token) else { return nil }
             state.lastRail = result.0.rail
             return result
         }) else { return }
+        defer {
+            if let sessionTeardownID {
+                state.withLock { _ = $0.activeTeardownReservations.removeValue(forKey: sessionTeardownID) }
+            }
+        }
         didBeginTeardown?()
         recording.startupTask?.cancel()
         if cancel || recording.session == nil { recording.pump?.cancel() }
