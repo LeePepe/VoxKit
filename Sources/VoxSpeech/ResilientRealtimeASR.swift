@@ -178,8 +178,16 @@ public actor RotatingRealtimeSession {
         try checkLive()
         begin(language: language, stallDetectionEnabled: false)
         self.health = health; self.factory = factory; self.onPartial = onPartial; self.onFallback = onFallback
-        let candidates = providers.prefix(2)
-        for provider in candidates {
+        let candidates = Array(providers.prefix(2))
+        let deferCoolingBackup: Bool
+        if candidates.count == 2 {
+            let primaryHealthy = await health.isHealthy(candidates[0])
+            let backupHealthy = await health.isHealthy(candidates[1])
+            deferCoolingBackup = primaryHealthy && !backupHealthy
+        } else {
+            deferCoolingBackup = false
+        }
+        func launch(_ provider: ASRProviderID) {
             let id = UUID()
             let transport = factory(provider, id)
             register(id, provider, transport, budget: maximumReconnects)
@@ -192,7 +200,20 @@ public actor RotatingRealtimeSession {
                 } catch { await started(id, error: error) }
             })
         }
-        try await waitForCandidate()
+        if deferCoolingBackup {
+            launch(candidates[0])
+            try await waitForCandidate()
+            if active == nil {
+                launch(candidates[1])
+                try await waitForCandidate()
+            } else {
+                // Keep the backup warm without letting a cooling provider win the active slot.
+                launch(candidates[1])
+            }
+        } else {
+            for provider in candidates { launch(provider) }
+            try await waitForCandidate()
+        }
         guard active != nil else {
             // Only classify cancellation here; promotion must preserve the active attempt's failure.
             if !candidates.isEmpty, cancelledStarts == candidates.count { throw CancellationError() }
@@ -601,9 +622,10 @@ public actor HybridRealtimeTranscriber {
     }
 
     public func receiveApple(_ result: TranscriptionResult) {
+        guard inFlight == nil else { return }
         if !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { appleText = result.text }
     }
-    public func receiveCloudPartial(_ text: String) { guard !rightRailCancelled else { return }; cloudText = text }
+    public func receiveCloudPartial(_ text: String) { guard !rightRailCancelled, inFlight == nil else { return }; cloudText = text }
     public func applePreview() -> String { appleText }
     public func cancelRightRail() async {
         rightRailCancelled = true
@@ -616,6 +638,10 @@ public actor HybridRealtimeTranscriber {
         let capturedApple = appleText
         appleText = ""
         cloudText = ""
+        defer {
+            appleText = ""
+            cloudText = ""
+        }
         let task = Task { [runner, fallback, capturedApple] () -> HybridRealtimeTranscriptionResult? in
             do {
                 let result = try await runner.runResult(language: language.identifier, audio: audio)

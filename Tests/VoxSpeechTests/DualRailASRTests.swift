@@ -483,7 +483,7 @@ final class DualRailASRTests: XCTestCase {
         let session = RotatingRealtimeSession(replay: RingAudioReplayBuffer(seconds: 1, sampleRate: 10, channels: 1))
         try await session.start(
             language: "zh",
-            providers: [.openAIRealtime, .azureRealtime],
+            providers: [.openAIRealtime],
             health: ProviderHealthTracker(),
             onPartial: { _ in },
             onFallback: {},
@@ -496,6 +496,69 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertEqual(transcript, "clean-seq")
         XCTAssertEqual(attempts.sequences(for: .openAIRealtime), [0])
         XCTAssertEqual(attempts.sendCount(for: .openAIRealtime), 1)
+    }
+
+    func testRotatingSessionDoesNotLetCoolingProviderWinActiveAheadOfHealthyPrimary() async throws {
+        let attempts = AttemptRegistry()
+        let health = ProviderHealthTracker()
+        await health.recordFailure(for: .openAIRealtime)
+        let ordered = await health.ordered([.openAIRealtime, .azureRealtime])
+        XCTAssertEqual(ordered, [.azureRealtime, .openAIRealtime])
+
+        let healthyEntered = RailBarrier()
+        let healthyGate = RailBarrier()
+        let session = RotatingRealtimeSession(replay: RingAudioReplayBuffer(seconds: 1, sampleRate: 10, channels: 1))
+        let startTask = Task {
+            try await session.start(
+                language: "zh",
+                providers: ordered,
+                health: health,
+                onPartial: { _ in },
+                onFallback: {},
+                factory: { provider, _ in
+                    if provider == .azureRealtime {
+                        return RecordingAttempt(provider: provider, registry: attempts, result: "healthy-wins",
+                                                startGate: healthyGate, entered: healthyEntered)
+                    }
+                    return RecordingAttempt(provider: provider, registry: attempts, result: "cooling-provider")
+                }
+            )
+        }
+        try await healthyEntered.wait()
+        XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 0)
+        await healthyGate.open()
+        try await startTask.value
+        try await session.send(Data([1, 2]))
+        let transcript = try await session.finish()
+        XCTAssertEqual(transcript, "healthy-wins")
+        XCTAssertEqual(attempts.finishCount(for: .azureRealtime), 1)
+        XCTAssertEqual(attempts.finishCount(for: .openAIRealtime), 0)
+    }
+
+    func testHybridTranscriberIgnoresLateAppleCallbackDuringInFlightTranscription() async throws {
+        let entered = RailBarrier()
+        let finishGate = RailBarrier()
+        let attempts = AttemptRegistry()
+        let runner = HedgedRealtimeASRRunner(chain: [.openAIRealtime], health: ProviderHealthTracker(),
+                                             hedgeDelay: .seconds(5)) { provider in
+            RecordingAttempt(provider: provider, registry: attempts, result: "first-cloud",
+                             entered: entered, finishGate: finishGate)
+        }
+        let fallback = CountingFallback()
+        let transcriber = HybridRealtimeTranscriber(runner: runner, fallback: fallback)
+
+        await transcriber.receiveApple(.init(text: "first", type: .partial))
+        let firstTask = Task { await transcriber.transcribe(language: .current, audio: [Data([1, 2])]) }
+        try await entered.wait()
+        await transcriber.receiveApple(.init(text: "late-callback-from-first", type: .final))
+        await finishGate.open()
+        let first = await firstTask.value
+        XCTAssertEqual(first, .init(text: "first-cloud", source: .primaryRealtime))
+
+        let second = await transcriber.transcribe(language: .current, audio: [Data([3, 4])])
+        XCTAssertNil(second)
+        XCTAssertEqual(attempts.startCount(for: .openAIRealtime), 1)
+        XCTAssertEqual(fallback.calls, 0)
     }
 
     func testRotatingSessionPromotesStandbyOnAttemptLocalCancellationError() async throws {
@@ -538,6 +601,17 @@ final class DualRailASRTests: XCTestCase {
         XCTAssertEqual(
             try adapter.parse(rawFrame),
             RealtimeProtocolEvent(kind: .final, text: "二进制帧成功", itemID: "default", sequence: 1)
+        )
+
+        // Terminal frame with flags == 0x2 (last packet, NO 4-byte sequence field)
+        let partialPayload = Data(#"{"result":{"text":"终帧文本"}}"#.utf8)
+        var terminalNoSeq = Data([0x11, 0x92, 0x10, 0x00])
+        var termLen = UInt32(partialPayload.count).bigEndian
+        terminalNoSeq.append(Data(bytes: &termLen, count: 4))
+        terminalNoSeq.append(partialPayload)
+        XCTAssertEqual(
+            try adapter.parse(terminalNoSeq),
+            RealtimeProtocolEvent(kind: .final, text: "终帧文本", itemID: "default")
         )
 
         let gzipped = makeStoredGzip(payload)

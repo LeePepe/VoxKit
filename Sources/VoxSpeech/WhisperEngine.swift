@@ -20,8 +20,23 @@ public struct AzureWhisperConfig: Sendable {
         endpoint: URL,
         apiKey: Credential,
         autoStopSilenceDuration: TimeInterval = 2.5,
+        silenceThreshold: Float = 0.02
+    ) {
+        self.init(
+            endpoint: endpoint,
+            apiKey: apiKey,
+            autoStopSilenceDuration: autoStopSilenceDuration,
+            silenceThreshold: silenceThreshold,
+            hotwords: []
+        )
+    }
+
+    public init(
+        endpoint: URL,
+        apiKey: Credential,
+        autoStopSilenceDuration: TimeInterval = 2.5,
         silenceThreshold: Float = 0.02,
-        hotwords: [String] = []
+        hotwords: [String]
     ) {
         self.endpoint = endpoint
         self.apiKey = apiKey

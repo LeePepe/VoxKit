@@ -1,5 +1,6 @@
 import VoxCore
 import Foundation
+import Speech
 import XCTest
 @testable import VoxSpeech
 
@@ -39,5 +40,13 @@ final class RealtimeConfigurationTests: XCTestCase {
         )
         XCTAssertEqual(config.deployment, "speech-live")
         XCTAssertEqual(config.endpoint.absoluteString, "https://example.invalid")
+
+        let makeWhisper: (URL, Credential, TimeInterval, Float) -> AzureWhisperConfig =
+            AzureWhisperConfig.init(endpoint:apiKey:autoStopSilenceDuration:silenceThreshold:)
+        let whisper = makeWhisper(URL(string: "https://example.invalid")!, Credential(rawValue: "synthetic-secret"), 2.5, 0.02)
+        XCTAssertTrue(whisper.hotwords.isEmpty)
+
+        let zeroArgRef: () -> SFSpeechAudioBufferRecognitionRequest = DefaultAppleSpeechRequestFactory.makeRequest
+        XCTAssertTrue(zeroArgRef().contextualStrings.isEmpty)
     }
 }

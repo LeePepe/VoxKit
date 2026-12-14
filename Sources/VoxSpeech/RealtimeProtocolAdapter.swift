@@ -176,7 +176,7 @@ public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter {
         guard messageType == 0x9 else { throw RealtimeAdapterError.invalidFrame }
         var offset = headerSize
         var envelopeSequence: UInt64?
-        if (flags & 0x1) != 0 || (flags & 0x2) != 0 {
+        if (flags & 0x1) != 0 {
             guard bytes.count >= offset + 8 else { throw RealtimeAdapterError.invalidFrame }
             let rawSeq = Int32(bitPattern:
                 (UInt32(bytes[offset]) << 24)

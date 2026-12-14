@@ -3,7 +3,11 @@ import Speech
 
 /// 三条 Apple Speech 识别路径共用配置，避免实时识别行为不一致。
 public enum DefaultAppleSpeechRequestFactory {
-    public static func makeRequest(hotwords: [String] = []) -> SFSpeechAudioBufferRecognitionRequest {
+    public static func makeRequest() -> SFSpeechAudioBufferRecognitionRequest {
+        makeRequest(hotwords: [])
+    }
+
+    public static func makeRequest(hotwords: [String]) -> SFSpeechAudioBufferRecognitionRequest {
         let request = SFSpeechAudioBufferRecognitionRequest()
         if !hotwords.isEmpty { request.contextualStrings = hotwords }
         request.shouldReportPartialResults = true
