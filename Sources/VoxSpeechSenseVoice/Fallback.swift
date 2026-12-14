@@ -394,10 +394,10 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         }
         guard let (release, retired) = claim else { return }
         let recording = retired?.0
-        // If quick release retired a running session while letting its stream drain,
-        // release the session-teardown reservation now that the session is handed off to drain.
-        if let sessionTeardownID = retired?.3, recording?.phase == .running {
-            state.withLock { _ = $0.activeTeardownReservations.removeValue(forKey: sessionTeardownID) }
+        func releaseDrainTeardownReservation() {
+            if let sessionTeardownID = retired?.3, recording?.phase == .running {
+                state.withLock { _ = $0.activeTeardownReservations.removeValue(forKey: sessionTeardownID) }
+            }
         }
         // An installed stream can still drain its final. A pending startup or recovery cannot install.
         recording?.startupTask?.cancel()
@@ -431,6 +431,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                 dispose(retired)
                 throw sanitizedSenseVoiceError(replacementError)
             }
+            releaseDrainTeardownReservation()
             return
         }
         do {
@@ -440,6 +441,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                 try await prior.source.completeQuickRecordingRelease(.init(sessionID: prior.snapshot.sessionID,
                     hasRecognizedSpeech: false))
             }
+            releaseDrainTeardownReservation()
         } catch {
             if let prior = release.preservedEligiblePrior {
                 try? await prior.source.completeQuickRecordingRelease(.init(sessionID: prior.snapshot.sessionID, hasRecognizedSpeech: false))

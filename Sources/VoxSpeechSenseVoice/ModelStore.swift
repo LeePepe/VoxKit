@@ -197,11 +197,15 @@ public struct SystemSenseVoiceFileSystem: SenseVoiceFileSystem, Sendable {
 
     public func sha256(of url: URL) throws -> String {
         do {
-            let descriptor = open(url.path, O_RDONLY)
+            let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
             guard descriptor >= 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
             defer { close(descriptor) }
+            var fileStat = stat()
+            guard fstat(descriptor, &fileStat) == 0, (fileStat.st_mode & S_IFMT) == S_IFREG else {
+                throw SenseVoiceModelStoreError.unavailable
+            }
 
             var hasher = SHA256()
             var buffer = [UInt8](repeating: 0, count: 64 * 1024)
@@ -436,6 +440,10 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
             try? fileSystem.removeItem(at: model)
         }
         try Task.checkCancellation()
+        if fileSystem is SystemSenseVoiceFileSystem, isRegularContained(model, in: staging) == nil {
+            try? fileSystem.removeItem(at: model)
+            throw SenseVoiceModelStoreError.unavailable
+        }
         guard try fileSystem.sha256(of: model) == manifest.modelSHA256 else {
             try? fileSystem.removeItem(at: model)
             throw SenseVoiceModelStoreError.invalidChecksum(file: .model)
@@ -451,6 +459,11 @@ public final class SenseVoiceModelStore: ModelLoadingStateProviding, Sendable {
             try? fileSystem.removeItem(at: tokens)
         }
         try Task.checkCancellation()
+        if fileSystem is SystemSenseVoiceFileSystem, isRegularContained(tokens, in: staging) == nil {
+            try? fileSystem.removeItem(at: model)
+            try? fileSystem.removeItem(at: tokens)
+            throw SenseVoiceModelStoreError.unavailable
+        }
         guard try fileSystem.sha256(of: tokens) == manifest.tokensSHA256 else {
             try? fileSystem.removeItem(at: model)
             try? fileSystem.removeItem(at: tokens)
