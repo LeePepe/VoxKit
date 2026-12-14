@@ -470,14 +470,16 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             try Task.checkCancellation()
             return try await selectedSource.startSession(language: language)
         }
-        let registered = state.withLock { state -> Bool in
+        let startReserveID = state.withLock { state -> UUID? in
             guard !Task.isCancelled, let current = state.current, current.token == token,
                   current.phase == .starting, current.rail == rail,
-                  current.frozen == nil, !current.freezing else { return false }
+                  current.frozen == nil, !current.freezing else { return nil }
             state.current?.startupTask = startTask
-            return true
+            let reserveID = UUID()
+            state.activeTeardownReservations[reserveID] = rail
+            return reserveID
         }
-        guard registered else {
+        guard let startReserveID else {
             startTask.cancel()
             gateSignal.finish()
             if let late = try? await startTask.value { await late.cancel() }
@@ -486,16 +488,29 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
         gateSignal.yield(())
         gateSignal.finish()
         defer {
-            state.withLock { if $0.current?.token == token { $0.current?.startupTask = nil } }
+            state.withLock { state in
+                if state.current?.token == token { state.current?.startupTask = nil }
+                _ = state.activeTeardownReservations.removeValue(forKey: startReserveID)
+            }
         }
-        return try await withTaskCancellationHandler {
-            try await startTask.value
-        } onCancel: {
-            startTask.cancel()
+        do {
+            return try await withTaskCancellationHandler {
+                try await startTask.value
+            } onCancel: {
+                startTask.cancel()
+            }
+        } catch {
+            // If the provider ignored cancellation and still produced a session, wait for it
+            // and cancel it before releasing the rail reservation.
+            if let late = try? await startTask.value {
+                await late.cancel()
+            }
+            throw error
         }
     }
 
     public func startSession(language: Locale) async throws -> any SpeechSession {
+        try Task.checkCancellation()
         let recording = try begin()
         let token = recording.token
         do {
@@ -585,7 +600,7 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
     }
 
     private func switchToApple(_ token: UUID, recovery: Bool) async throws {
-        let (prior, switchFreezeID) = try state.withLock { state -> (Recording, UUID?) in
+        let (prior, switchFreezeID, handoffStopID) = try state.withLock { state -> (Recording, UUID?, UUID?) in
             guard !Task.isCancelled, let current = state.current, current.token == token,
                   current.rail == .local, !current.freezing, current.frozen == nil else { throw CancellationError() }
             state.current?.freezing = true
@@ -599,7 +614,15 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
             } else {
                 reservationID = nil
             }
-            return (current, reservationID)
+            let stopReserveID: UUID?
+            if current.session != nil {
+                let id = UUID()
+                state.activeTeardownReservations[id] = .local
+                stopReserveID = id
+            } else {
+                stopReserveID = nil
+            }
+            return (current, reservationID, stopReserveID)
         }
         let previous = try? prior.quick?.freezeQuickRecordingRelease()
         let sticky = prior.quick is any AppleCallbackReleaseSource && previous?.hasRecognizedSpeech == true
@@ -627,9 +650,15 @@ public final class SenseVoiceAppleFallbackSource: SpeechSessionSource, ModelLoad
                 try? await prior.quick?.completeQuickRecordingRelease(.init(sessionID: previous.sessionID, hasRecognizedSpeech: false))
             }
             await prior.session?.cancel()
+            if let handoffStopID {
+                state.withLock { _ = $0.activeTeardownReservations.removeValue(forKey: handoffStopID) }
+            }
             throw CancellationError()
         }
         await prior.session?.stop()
+        if let handoffStopID {
+            state.withLock { _ = $0.activeTeardownReservations.removeValue(forKey: handoffStopID) }
+        }
         if Task.isCancelled {
             await completeReservedSwitchRelease(reclaimAndReserveSwitchRelease(for: token))
             throw CancellationError()
