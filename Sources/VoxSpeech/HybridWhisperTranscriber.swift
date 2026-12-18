@@ -80,6 +80,28 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
         super.init()
     }
 
+    public init(
+        maiFastConfig: MAIFastTranscriptionConfig,
+        realtimeConfig: AzureRealtimeTranscriptionConfig? = nil,
+        logger: any VoxLogger = NoopVoxLogger(),
+        session: URLSession = .shared,
+        merger: (any TranscriptionMerger)? = nil,
+        storageLocations: VoxStorageLocations
+    ) {
+        self.recorder = MicrophoneRecorder(logger: logger, storageLocations: storageLocations)
+        self.temporaryAudioStore = TemporaryAudioStore(storageLocations: storageLocations)
+        self.whisperEngine = MAIFastTranscriptionEngine(config: maiFastConfig, session: session,
+                                                        logger: logger, storageLocations: storageLocations)
+        self.speechRecognizerProvider = SystemSpeechRecognizer(locale: Locale(identifier: "zh-Hans"))
+        self.speechAuthorizationProvider = SystemSpeechAuthorizationProvider()
+        self.realtimeSessionMaker = DefaultRealtimeSessionMaker()
+        self.logger = logger
+        self.realtimeConfig = realtimeConfig
+        self.merger = merger
+        self.sessionEffects = nil
+        super.init()
+    }
+
     package init(whisperConfig: AzureWhisperConfig, effects: QuickRecordingSessionEffects, merger: (any TranscriptionMerger)? = nil) {
         recorder = SyntheticAudioBufferSource()
         temporaryAudioStore = nil
