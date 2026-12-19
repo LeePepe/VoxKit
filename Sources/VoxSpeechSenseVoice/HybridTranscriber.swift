@@ -48,6 +48,49 @@ public final class HybridLocalSenseVoiceTranscriber: SpeechAvailabilityProviding
         )
     }
 
+    init(
+        modelStore: SenseVoiceModelStore,
+        engine: any SenseVoiceEngine,
+        localRecorder: any AudioBufferSource,
+        localRecognizer: any SpeechRecognizing,
+        appleRecorder: any AudioBufferSource,
+        appleRecognizer: any SpeechRecognizing,
+        speechAuthorizationProvider: any SpeechAuthorizationProviding,
+        logger: any VoxLogger = NoopVoxLogger(),
+        merger: (any TranscriptionMerger)? = nil,
+        hintsProvider: any RecognitionHintsProviding = StaticRecognitionHintsProvider(),
+        storageLocations: VoxStorageLocations
+    ) {
+        self.store = modelStore
+        self.engine = engine
+        self.fallbackReadiness = SenseVoiceRuntimeReadiness()
+        self.engineReadiness = (engine as? any SenseVoiceRuntimeReadinessProviding)?.runtimeReadiness ?? fallbackReadiness
+        self.merger = merger
+        core = HybridWhisperTranscriber(
+            recorder: localRecorder,
+            speechRecognizer: localRecognizer,
+            speechAuthorizationProvider: speechAuthorizationProvider,
+            whisperEngine: SenseVoiceBatchAdapter(engine: engine),
+            realtimeSessionMaker: DefaultRealtimeSessionMaker(),
+            logger: logger,
+            merger: merger,
+            hintsProvider: hintsProvider,
+            storageLocations: storageLocations
+        )
+        fallback = SenseVoiceAppleFallbackSource(
+            local: core,
+            apple: AppleSpeechTranscriber(
+                recorder: appleRecorder,
+                speechRecognizer: appleRecognizer,
+                speechAuthorizationProvider: speechAuthorizationProvider,
+                logger: logger,
+                hintsProvider: hintsProvider,
+                storageLocations: storageLocations
+            ),
+            localLoading: engineReadiness
+        )
+    }
+
     public var isSpeechAvailable: Bool { core.isSpeechAvailable }
     public var providerKind: ASRProviderType { .custom }
     public var supportedLanguages: [Locale] { Locale.availableIdentifiers.map(Locale.init(identifier:)) }

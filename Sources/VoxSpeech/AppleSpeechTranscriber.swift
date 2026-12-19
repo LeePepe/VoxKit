@@ -98,7 +98,7 @@ public final class AppleSpeechTranscriber: NSObject, @unchecked Sendable { // Se
         super.init()
     }
 
-    internal init(recorder: any AudioBufferSource,
+    package init(recorder: any AudioBufferSource,
                   speechRecognizer: any SpeechRecognizing,
                   speechAuthorizationProvider: any SpeechAuthorizationProviding,
                   logger: any VoxLogger = NoopVoxLogger(),
