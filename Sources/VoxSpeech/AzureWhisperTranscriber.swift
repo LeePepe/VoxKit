@@ -31,6 +31,7 @@ public final class AzureWhisperTranscriber: NSObject, Sendable {
     private let stateMutex = Mutex(State())
     private let temporaryAudioStore: TemporaryAudioStore
     private let logger: any VoxLogger
+    private let hintsProvider: (any RecognitionHintsProviding)?
 
     // MARK: - Sub-services
 
@@ -41,6 +42,7 @@ public final class AzureWhisperTranscriber: NSObject, Sendable {
         config: AzureWhisperConfig,
         logger: any VoxLogger = NoopVoxLogger(),
         session: URLSession = .shared,
+        hintsProvider: (any RecognitionHintsProviding)? = nil,
         storageLocations: VoxStorageLocations
     ) {
         self.temporaryAudioStore = TemporaryAudioStore(storageLocations: storageLocations)
@@ -49,6 +51,7 @@ public final class AzureWhisperTranscriber: NSObject, Sendable {
         self.whisperEngine = WhisperEngine(config: config, session: session,
                                            logger: logger, storageLocations: storageLocations)
         self.logger = logger
+        self.hintsProvider = hintsProvider
         super.init()
     }
 }
@@ -166,7 +169,13 @@ extension AzureWhisperTranscriber: SessionDriving {
         }
 
         do {
-            let text = try await whisperEngine.transcribe(fileURL: fileURL, language: recordingLocale)
+            let text: String
+            if let hintsProvider {
+                text = try await whisperEngine.transcribe(fileURL: fileURL, language: recordingLocale,
+                                                          hints: hintsProvider.currentRecognitionHints())
+            } else {
+                text = try await whisperEngine.transcribe(fileURL: fileURL, language: recordingLocale)
+            }
             let result = TranscriptionResult(
                 text: text, type: .final,
                 confidence: nil, timestamp: Date(), locale: recordingLocale

@@ -119,6 +119,13 @@ package final class SystemSpeechRecognizer: SpeechRecognizing, @unchecked Sendab
 
 package protocol BatchTranscribing: Sendable {
     func transcribe(fileURL: URL, language: Locale) async throws -> String
+    func transcribe(fileURL: URL, language: Locale, hints: RecognitionHints) async throws -> String
+}
+
+package extension BatchTranscribing {
+    func transcribe(fileURL: URL, language: Locale, hints: RecognitionHints) async throws -> String {
+        try await transcribe(fileURL: fileURL, language: language)
+    }
 }
 
 extension WhisperEngine: BatchTranscribing {}
@@ -169,10 +176,20 @@ package protocol RealtimeSessionMaking: Sendable {
     func makePipeline(config: AzureRealtimeTranscriptionConfig,
                       onPartial: @escaping @Sendable (String) -> Void,
                       onFallback: @escaping @Sendable () -> Void) -> any RealtimePipelining
+    func makePipeline(config: AzureRealtimeTranscriptionConfig,
+                      hintsProvider: any RecognitionHintsProviding,
+                      onPartial: @escaping @Sendable (String) -> Void,
+                      onFallback: @escaping @Sendable () -> Void) -> any RealtimePipelining
     func cancelRightRail() async
 }
 
 package extension RealtimeSessionMaking {
+    func makePipeline(config: AzureRealtimeTranscriptionConfig,
+                      hintsProvider: any RecognitionHintsProviding,
+                      onPartial: @escaping @Sendable (String) -> Void,
+                      onFallback: @escaping @Sendable () -> Void) -> any RealtimePipelining {
+        makePipeline(config: config, onPartial: onPartial, onFallback: onFallback)
+    }
     func cancelRightRail() async {}
 }
 
@@ -199,8 +216,16 @@ package struct DefaultRealtimeSessionMaker: RealtimeSessionMaking, Sendable {
     package func makePipeline(config: AzureRealtimeTranscriptionConfig,
                               onPartial: @escaping @Sendable (String) -> Void,
                               onFallback: @escaping @Sendable () -> Void) -> any RealtimePipelining {
+        makePipeline(config: config, hintsProvider: StaticRecognitionHintsProvider(),
+                     onPartial: onPartial, onFallback: onFallback)
+    }
+    package func makePipeline(config: AzureRealtimeTranscriptionConfig,
+                              hintsProvider: any RecognitionHintsProviding,
+                              onPartial: @escaping @Sendable (String) -> Void,
+                              onFallback: @escaping @Sendable () -> Void) -> any RealtimePipelining {
         return DualRailRealtimePipeline(config: config, onPartial: onPartial, onFallback: onFallback,
-                                        health: health, clock: clock, attemptFactory: attemptFactory,
+                                        health: health, clock: clock, hintsProvider: hintsProvider,
+                                        attemptFactory: attemptFactory,
                                         transportFactory: transportFactory)
     }
     package func cancelRightRail() async { await cancellation() }

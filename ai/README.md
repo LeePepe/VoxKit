@@ -1,6 +1,6 @@
 # VoxKit AI and integration guide
 
-VoxKit 0.1.1 exposes seven modules: `VoxCore`, `VoxSpeech`, `VoxSpeechWhisperKit`, `VoxRefine`, `VoxLLM`, `VoxWorkflow`, and `VoxWorkflowWhisperKit`.
+VoxKit 0.2.0 exposes nine modules: `VoxCore`, `VoxSpeech`, `VoxSpeechWhisperKit`, `VoxRefine`, `VoxLLM`, `VoxWorkflow`, `VoxWorkflowWhisperKit`, `VoxSpeechSenseVoice`, and `VoxWorkflowSenseVoice`.
 
 - Start with `USAGE.md` for API patterns.
 - Use `INTEGRATION.md` for SwiftPM setup.

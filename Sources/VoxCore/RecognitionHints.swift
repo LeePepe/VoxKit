@@ -37,3 +37,36 @@ public struct RecognitionHints: Sendable, Codable, Equatable {
         }.filter { !$0.isEmpty }.prefix(max(0, limit)).map { $0 }
     }
 }
+
+/// Supplies the latest provider-neutral recognition hints for each speech session or request.
+///
+/// Hosts can inject a concrete implementation so hotword updates take effect on subsequent
+/// sessions without rebuilding long-lived transcribers or engines.
+public protocol RecognitionHintsProviding: Sendable {
+    func currentRecognitionHints() -> RecognitionHints
+}
+
+/// Fixed recognition hints provider backed by an immutable `RecognitionHints` snapshot.
+public struct StaticRecognitionHintsProvider: RecognitionHintsProviding, Sendable, Equatable {
+    public let hints: RecognitionHints
+
+    public init(hints: RecognitionHints = RecognitionHints()) {
+        self.hints = hints
+    }
+
+    public init(hotwords: [String], locale: Locale? = nil) {
+        let entries = hotwords
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map { HotwordEntry($0) }
+        self.hints = RecognitionHints(
+            hotwords: entries,
+            locale: locale,
+            maximumHotwords: entries.count
+        )
+    }
+
+    public func currentRecognitionHints() -> RecognitionHints {
+        hints
+    }
+}

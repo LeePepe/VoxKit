@@ -20,6 +20,7 @@ public final class HybridLocalSenseVoiceTranscriber: SpeechAvailabilityProviding
         engine: any SenseVoiceEngine,
         logger: any VoxLogger = NoopVoxLogger(),
         merger: (any TranscriptionMerger)? = nil,
+        hintsProvider: any RecognitionHintsProviding = StaticRecognitionHintsProvider(),
         storageLocations: VoxStorageLocations
     ) {
         self.store = modelStore
@@ -35,11 +36,13 @@ public final class HybridLocalSenseVoiceTranscriber: SpeechAvailabilityProviding
             realtimeSessionMaker: DefaultRealtimeSessionMaker(),
             logger: logger,
             merger: merger,
+            hintsProvider: hintsProvider,
             storageLocations: storageLocations
         )
         fallback = SenseVoiceAppleFallbackSource(
             local: core,
             apple: AppleSpeechTranscriber(locale: Locale(identifier: "zh-Hans"), logger: logger,
+                                          hintsProvider: hintsProvider,
                                           storageLocations: storageLocations),
             localLoading: engineReadiness
         )

@@ -729,6 +729,131 @@ final class DualRailASRTests: XCTestCase {
         let text = try await session.finish()
         XCTAssertEqual(text, "火山终帧直达")
     }
+
+    func testVolcengineHotwordsUseCorpusContextAndKeepBoostingTableSeparateAndAutoOmitsLanguage() throws {
+        let adapter = VolcengineSeedASRAdapter(appKey: "example-app", accessToken: "example-token", useGzip: false)
+        let hints = RealtimeProviderHints(
+            hotwords: ["VoxKit", "WhisperKit", "voxkit"],
+            recentContext: "上一句上下文",
+            boostingTableName: "my_custom_table"
+        )
+        let frames = try adapter.openFrames(language: "auto", hints: hints)
+        guard case .binary(let packet) = try XCTUnwrap(frames.first) else {
+            return XCTFail("Expected binary SAUC packet")
+        }
+        let jsonData = Data(packet.dropFirst(8))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: jsonData) as? [String: Any])
+        let audioObj = try XCTUnwrap(object["audio"] as? [String: Any])
+        XCTAssertNil(audioObj["language"], "auto language must not hard-lock Volcengine SAUC to a single locale")
+
+        let requestObj = try XCTUnwrap(object["request"] as? [String: Any])
+        let corpus = try XCTUnwrap(requestObj["corpus"] as? [String: Any])
+        XCTAssertEqual(corpus["boosting_table_name"] as? String, "my_custom_table")
+        let contextString = try XCTUnwrap(corpus["context"] as? String)
+        let contextObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contextString.utf8)) as? [String: Any])
+        let hotwordsList = try XCTUnwrap(contextObj["hotwords"] as? [[String: String]])
+        XCTAssertEqual(hotwordsList.compactMap { $0["word"] }, ["VoxKit", "WhisperKit"])
+        XCTAssertEqual(contextObj["dialog_history"] as? String, "上一句上下文")
+
+        // Without boostingTableName, boosting_table_name must not be populated with comma-joined hotwords.
+        let hotwordsOnly = try adapter.openFrames(language: nil, hints: .init(hotwords: ["TermA", "TermB"]))
+        guard case .binary(let packet2) = try XCTUnwrap(hotwordsOnly.first) else {
+            return XCTFail("Expected binary SAUC packet")
+        }
+        let object2 = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(packet2.dropFirst(8))) as? [String: Any])
+        let audio2 = try XCTUnwrap(object2["audio"] as? [String: Any])
+        XCTAssertNil(audio2["language"])
+        let corpus2 = try XCTUnwrap((object2["request"] as? [String: Any])?["corpus"] as? [String: Any])
+        XCTAssertNil(corpus2["boosting_table_name"])
+        XCTAssertNotNil(corpus2["context"] as? String)
+
+        let headers = VolcengineSAUCConfiguration.headers(appKey: "app-id", accessToken: "access-token", connectID: "conn-1")
+        XCTAssertEqual(VolcengineSAUCConfiguration.defaultEndpoint.scheme, "wss")
+        XCTAssertEqual(headers["X-Api-App-Key"], "app-id")
+        XCTAssertEqual(headers["X-Api-Access-Key"], "access-token")
+        XCTAssertEqual(headers["X-Api-Resource-Id"], VolcengineSAUCConfiguration.defaultResourceID)
+        XCTAssertEqual(headers["X-Api-Connect-Id"], "conn-1")
+    }
+
+    func testDualRailPipelinePropagatesDynamicHintsToRealtimeSessions() async throws {
+        final class DynamicHints: RecognitionHintsProviding, Sendable {
+            private let words: Mutex<[String]>
+            init(_ words: [String]) { self.words = Mutex(words) }
+            func set(_ words: [String]) { self.words.withLock { $0 = words } }
+            func currentRecognitionHints() -> RecognitionHints {
+                let current = words.withLock { $0 }
+                return RecognitionHints(hotwords: current.map { HotwordEntry($0) }, maximumHotwords: max(current.count, 1))
+            }
+        }
+
+        let capturedOpenFrames = Mutex<[Data]>([])
+        let transportFactory: @Sendable (ASRProviderID, AzureRealtimeTranscriptionConfig) -> any RealtimeTranscriptionTransport = { _, _ in
+            CapturingRealtimeTransport { payload in
+                capturedOpenFrames.withLock { $0.append(payload) }
+            }
+        }
+        let hints = DynamicHints(["InitialWord", "CodeSwitch"])
+        let config = try AzureRealtimeTranscriptionConfig(
+            endpoint: URL(string: "https://primary.invalid")!,
+            apiKey: Credential(rawValue: "key"),
+            deployment: "live"
+        ).withAutoDetectLanguage(true)
+        let maker = DefaultRealtimeSessionMaker(cancellation: {}, transportFactory: transportFactory)
+        let pipeline = maker.makePipeline(config: config, hintsProvider: hints, onPartial: { _ in }, onFallback: {})
+        await pipeline.start(language: Locale(identifier: "zh-Hans"))
+        pipeline.append(audio(frames: 4800))
+        let result = try await pipeline.finish()
+        XCTAssertEqual(result, "captured-final")
+
+        let firstPayload = try XCTUnwrap(capturedOpenFrames.withLock { $0.first })
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: firstPayload) as? [String: Any])
+        let transcription = try XCTUnwrap((((object["session"] as? [String: Any])?["audio"] as? [String: Any])?["input"] as? [String: Any])?["transcription"] as? [String: Any])
+        XCTAssertNil(transcription["language"])
+        XCTAssertEqual(transcription["prompt"] as? String, "InitialWord, CodeSwitch")
+    }
+}
+
+private actor CapturingRealtimeTransport: RealtimeTranscriptionTransport {
+    private let onOpenPayload: @Sendable (Data) -> Void
+    private var pending: [Data] = []
+    private var waiters: [CheckedContinuation<Data, Error>] = []
+    private var closed = false
+
+    init(onOpenPayload: @escaping @Sendable (Data) -> Void) {
+        self.onOpenPayload = onOpenPayload
+    }
+
+    func connect(request: URLRequest) async throws {}
+
+    func send(_ data: Data) async throws {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = object["type"] as? String else { return }
+        if type == "session.update" {
+            onOpenPayload(data)
+            enqueue(#"{"type":"session.updated"}"#)
+        } else if type == "input_audio_buffer.commit" {
+            enqueue(#"{"type":"input_audio_buffer.committed","item_id":"cap","sequence":0}"#)
+            enqueue(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"cap","transcript":"captured-final"}"#)
+        }
+    }
+
+    func receive() async throws -> Data {
+        if !pending.isEmpty { return pending.removeFirst() }
+        if closed { throw RealtimeTranscriptionError.connectionFailed }
+        return try await withCheckedThrowingContinuation { waiters.append($0) }
+    }
+
+    func close() async {
+        closed = true
+        let current = waiters; waiters.removeAll()
+        current.forEach { $0.resume(throwing: RealtimeTranscriptionError.connectionFailed) }
+    }
+
+    private func enqueue(_ json: String) {
+        let data = Data(json.utf8)
+        if !waiters.isEmpty { waiters.removeFirst().resume(returning: data) }
+        else { pending.append(data) }
+    }
 }
 
 private struct LocalCancellingSendAttempt: RealtimeASRAttempt {

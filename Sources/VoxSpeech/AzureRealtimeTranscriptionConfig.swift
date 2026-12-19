@@ -16,6 +16,10 @@ public struct AzureRealtimeTranscriptionConfig: Sendable, CustomStringConvertibl
     let backupEndpoint: URL?
     let backupApiKey: Credential?
     let backupDeployment: String?
+    /// 当为 `true` 时，向实时转写端点省略 `language` 字段，启用多语/中英混合自动识别。
+    public let autoDetectLanguage: Bool
+    /// 可选热词列表，在未通过外部 `hintsProvider` 动态注入时作为静态提示。
+    public let hotwords: [String]
 
     public init(endpoint: URL, apiKey: Credential, deployment: String) throws {
         try self.init(
@@ -24,7 +28,9 @@ public struct AzureRealtimeTranscriptionConfig: Sendable, CustomStringConvertibl
             deployment: deployment,
             backupEndpoint: nil,
             backupApiKey: nil,
-            backupDeployment: nil
+            backupDeployment: nil,
+            autoDetectLanguage: false,
+            hotwords: []
         )
     }
 
@@ -38,13 +44,41 @@ public struct AzureRealtimeTranscriptionConfig: Sendable, CustomStringConvertibl
             deployment: deployment,
             backupEndpoint: backupEndpoint,
             backupApiKey: backupApiKey,
-            backupDeployment: backupDeployment
+            backupDeployment: backupDeployment,
+            autoDetectLanguage: false,
+            hotwords: []
+        )
+    }
+
+    public func withAutoDetectLanguage(_ enabled: Bool) -> AzureRealtimeTranscriptionConfig {
+        AzureRealtimeTranscriptionConfig(
+            trustedEndpoint: endpoint,
+            apiKey: apiKey,
+            deployment: deployment,
+            backupEndpoint: backupEndpoint,
+            backupApiKey: backupApiKey,
+            backupDeployment: backupDeployment,
+            autoDetectLanguage: enabled,
+            hotwords: hotwords
+        )
+    }
+
+    public func withHotwords(_ hotwords: [String]) -> AzureRealtimeTranscriptionConfig {
+        AzureRealtimeTranscriptionConfig(
+            trustedEndpoint: endpoint,
+            apiKey: apiKey,
+            deployment: deployment,
+            backupEndpoint: backupEndpoint,
+            backupApiKey: backupApiKey,
+            backupDeployment: backupDeployment,
+            autoDetectLanguage: autoDetectLanguage,
+            hotwords: hotwords
         )
     }
 
     private init(validatedEndpoint endpoint: URL, apiKey: Credential, deployment: String,
                  backupEndpoint: URL?, backupApiKey: Credential?,
-                 backupDeployment: String?) throws {
+                 backupDeployment: String?, autoDetectLanguage: Bool, hotwords: [String]) throws {
         guard endpoint.scheme == "https", endpoint.host?.isEmpty == false,
               endpoint.user == nil, endpoint.password == nil, endpoint.query == nil, endpoint.fragment == nil,
               endpoint.path.isEmpty || endpoint.path == "/",
@@ -72,6 +106,21 @@ public struct AzureRealtimeTranscriptionConfig: Sendable, CustomStringConvertibl
         self.backupEndpoint = backupEndpoint
         self.backupApiKey = backupApiKey
         self.backupDeployment = backupDeployment
+        self.autoDetectLanguage = autoDetectLanguage
+        self.hotwords = hotwords
+    }
+
+    private init(trustedEndpoint endpoint: URL, apiKey: Credential, deployment: String,
+                 backupEndpoint: URL?, backupApiKey: Credential?,
+                 backupDeployment: String?, autoDetectLanguage: Bool, hotwords: [String]) {
+        self.endpoint = endpoint
+        self.apiKey = apiKey
+        self.deployment = deployment
+        self.backupEndpoint = backupEndpoint
+        self.backupApiKey = backupApiKey
+        self.backupDeployment = backupDeployment
+        self.autoDetectLanguage = autoDetectLanguage
+        self.hotwords = hotwords
     }
 
     public var description: String { "AzureRealtimeTranscriptionConfig(configured: true)" }

@@ -162,6 +162,53 @@ final class WhisperKitTranscriberBehaviorTests: XCTestCase {
         XCTAssertEqual(finalTexts.withLock { $0.last }, "一二三四五六七八九十甲乙")
         XCTAssertFalse(liveTexts.withLock { $0.contains("一二三四五") })
     }
+
+    func testAutoDetectLanguagePassesNilLanguageCodeToStreamingAndAccumulatedDecode() async throws {
+        let engine = LanguageCapturingWhisperEngine()
+        let sut = AsyncTestCoordinator.wrap(WhisperKitTranscriber(
+            config: LocalWhisperKitConfig(preloadOnStart: false, autoDetectLanguage: true),
+            logger: NoopVoxLogger(),
+            recorder: MicrophoneRecorder(logger: NoopVoxLogger(), storageLocations: testStorageLocations),
+            telemetry: NoopVoxTelemetry(),
+            permissionRequester: { true },
+            hasPermissionProvider: { true },
+            engineFactory: { _, _ in engine },
+            autoPreload: false
+        ))
+
+        try await sut.start(language: Locale(identifier: "zh-Hans"))
+        await sut.stop()
+
+        XCTAssertEqual(engine.capturedStartLanguages, [nil])
+        XCTAssertEqual(engine.capturedAccumulatedLanguages, [nil])
+    }
+}
+
+private final class LanguageCapturingWhisperEngine: LocalWhisperEngine {
+    private let state = Mutex<(start: [String?], accumulated: [String?])>(([], []))
+    var capturedStartLanguages: [String?] { state.withLock { $0.start } }
+    var capturedAccumulatedLanguages: [String?] { state.withLock { $0.accumulated } }
+
+    func prepare(onProgress: (@Sendable (Double) -> Void)?) async throws {}
+
+    func startStreaming(
+        languageCode: String?,
+        onPartial: @escaping @Sendable (String) -> Void,
+        onAudioLevel: @escaping @Sendable (Float) -> Void
+    ) async throws {
+        state.withLock { $0.start.append(languageCode) }
+    }
+
+    func stopStreaming() async {}
+    func pauseStreaming() async {}
+    func resumeStreaming() async {}
+
+    func transcribeAccumulatedAudio(languageCode: String?) async throws -> String? {
+        state.withLock { $0.accumulated.append(languageCode) }
+        return "auto-detect result"
+    }
+
+    func transcribeAudioFile(atPath path: String, languageCode: String?) async throws -> String? { nil }
 }
 
 private final class FakeLocalWhisperEngine: LocalWhisperEngine {

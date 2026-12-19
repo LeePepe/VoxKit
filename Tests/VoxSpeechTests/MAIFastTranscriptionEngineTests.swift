@@ -135,6 +135,51 @@ final class MAIFastTranscriptionEngineTests: XCTestCase {
         XCTAssertTrue(json2.contains("term-199"))
         XCTAssertFalse(json2.contains("term-200"))
     }
+
+    func testSupportsDynamicHintsProviderPerRequestHotwordsAndAutoLocaleOmission() async throws {
+        final class MutableHintsProvider: RecognitionHintsProviding, Sendable {
+            private let words: Mutex<[String]>
+            init(_ words: [String]) { self.words = Mutex(words) }
+            func update(_ next: [String]) { words.withLock { $0 = next } }
+            func currentRecognitionHints() -> RecognitionHints {
+                let current = words.withLock { $0 }
+                return RecognitionHints(hotwords: current.map { HotwordEntry($0) }, maximumHotwords: max(current.count, 1))
+            }
+        }
+
+        let bodies = Mutex<[String]>([])
+        let session = makeStubbedSession { _, body in
+            if let body, let text = String(data: body, encoding: .utf8) {
+                bodies.withLock { $0.append(text) }
+            }
+        }
+        let provider = MutableHintsProvider(["AlphaTerm"])
+        let config = MAIFastTranscriptionConfig(
+            endpoint: URL(string: "https://example.invalid")!,
+            apiKey: Credential(rawValue: "fixture-key"),
+            forceLocale: "auto"
+        )
+        let engine = MAIFastTranscriptionEngine(
+            config: config,
+            session: session,
+            hintsProvider: provider,
+            storageLocations: storageLocations
+        )
+
+        _ = try await engine.transcribe(audioData: Data([1, 2, 3]), language: Locale(identifier: "zh-Hans"))
+        provider.update(["BetaTerm", "GammaTerm"])
+        _ = try await engine.transcribe(audioData: Data([1, 2, 3]), language: Locale(identifier: "zh-Hans"))
+        _ = try await engine.transcribe(audioData: Data([1, 2, 3]), language: Locale(identifier: "zh-Hans"), hotwords: ["PerRequestTerm"])
+        _ = try await engine.withHotwords(["RebuiltViewTerm"]).transcribe(audioData: Data([1, 2, 3]), language: Locale(identifier: "zh-Hans"))
+
+        let recorded = bodies.withLock { $0 }
+        XCTAssertEqual(recorded.count, 4)
+        XCTAssertTrue(recorded[0].contains(#""phrases":["AlphaTerm"]"#))
+        XCTAssertFalse(recorded[0].contains(#""locales""#))
+        XCTAssertTrue(recorded[1].contains(#""phrases":["BetaTerm","GammaTerm"]"#))
+        XCTAssertTrue(recorded[2].contains(#""phrases":["PerRequestTerm"]"#))
+        XCTAssertTrue(recorded[3].contains(#""phrases":["RebuiltViewTerm"]"#))
+    }
 }
 
 private final class MAIFastStubURLProtocol: URLProtocol, @unchecked Sendable { // Sendable: test-only URLProtocol stub synchronized via static Mutex.
