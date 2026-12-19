@@ -9,6 +9,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
     private let onFallback: @Sendable () -> Void
     private let health: ProviderHealthTracker
     private let owner: RotatingRealtimeSession
+    private let hintsProvider: any RecognitionHintsProviding
     private let attemptFactory: (@Sendable (ASRProviderID) -> any RealtimeASRAttempt)?
     private let transportFactory: (@Sendable (ASRProviderID, AzureRealtimeTranscriptionConfig) -> any RealtimeTranscriptionTransport)?
     private let stream: AsyncThrowingStream<RealtimeAudioSnapshot, Error>
@@ -26,12 +27,14 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
          onFallback: @escaping @Sendable () -> Void,
          health: ProviderHealthTracker = ProviderHealthTracker(),
          clock: RealtimeClock = .init(),
+         hintsProvider: any RecognitionHintsProviding = StaticRecognitionHintsProvider(),
          attemptFactory: (@Sendable (ASRProviderID) -> any RealtimeASRAttempt)? = nil,
          transportFactory: (@Sendable (ASRProviderID, AzureRealtimeTranscriptionConfig) -> any RealtimeTranscriptionTransport)? = nil) {
         self.config = config
         self.onPartial = onPartial
         self.onFallback = onFallback
         self.health = health
+        self.hintsProvider = hintsProvider
         owner = RotatingRealtimeSession(clock: clock)
         self.attemptFactory = attemptFactory
         self.transportFactory = transportFactory
@@ -45,12 +48,14 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
     }
 
     private func makeFactory() -> RotatingRealtimeSession.Factory {
-        { [config, attemptFactory, transportFactory, weak owner] provider, id in
+        { [config, hintsProvider, attemptFactory, transportFactory, weak owner] provider, id in
             if let attemptFactory { return attemptFactory(provider) }
             let providerConfig: AzureRealtimeTranscriptionConfig
             if provider == .azureRealtime, let endpoint = config.backupEndpoint,
                let apiKey = config.backupApiKey, let deployment = config.backupDeployment {
-                providerConfig = (try? AzureRealtimeTranscriptionConfig(endpoint: endpoint, apiKey: apiKey, deployment: deployment)) ?? config
+                providerConfig = (try? AzureRealtimeTranscriptionConfig(endpoint: endpoint, apiKey: apiKey, deployment: deployment))?
+                    .withAutoDetectLanguage(config.autoDetectLanguage)
+                    .withHotwords(config.hotwords) ?? config
             } else {
                 providerConfig = config
             }
@@ -60,6 +65,7 @@ package final class DualRailRealtimePipeline: RealtimePipelining, Sendable {
             let transport = transportFactory?(provider, providerConfig) ?? DefaultRealtimeTranscriptionTransport()
             return SessionAttempt(session: DefaultRealtimeTranscriptionSession(
                 config: providerConfig, transport: transport, adapter: adapter,
+                hintsProvider: { RealtimeProviderHints(recognitionHints: hintsProvider.currentRecognitionHints()) },
                 onPartial: { [weak owner] text in await owner?.partial(text, attemptID: id) },
                 onAcknowledgement: { [weak owner] sequence in _ = await owner?.acknowledge(upTo: sequence, attemptID: id) },
                 onProgress: { [weak owner] in await owner?.progress(attemptID: id) }))

@@ -10,7 +10,9 @@ public final class HybridLocalWhisperTranscriber: SpeechAvailabilityProviding, S
     public let merger: (any TranscriptionMerger)?
 
     public init(config: LocalWhisperKitConfig = .default, logger: any VoxLogger = NoopVoxLogger(),
-                merger: (any TranscriptionMerger)? = nil, storageLocations: VoxStorageLocations) {
+                merger: (any TranscriptionMerger)? = nil,
+                hintsProvider: any RecognitionHintsProviding = StaticRecognitionHintsProvider(),
+                storageLocations: VoxStorageLocations) {
         let engine = SharedLocalWhisperEngineHandle(config: config, logger: logger, storageLocations: storageLocations)
         self.engine = engine
         self.merger = merger
@@ -20,6 +22,7 @@ public final class HybridLocalWhisperTranscriber: SpeechAvailabilityProviding, S
             speechAuthorizationProvider: SystemSpeechAuthorizationProvider(),
             whisperEngine: LocalWhisperBatchAdapter(engine: engine, config: config),
             realtimeSessionMaker: DefaultRealtimeSessionMaker(), logger: logger, merger: merger,
+            hintsProvider: hintsProvider,
             storageLocations: storageLocations)
         if config.preloadOnStart { startModelPreloadIfNeeded() }
     }
@@ -28,12 +31,14 @@ public final class HybridLocalWhisperTranscriber: SpeechAvailabilityProviding, S
          speechAuthorizationProvider: any SpeechAuthorizationProviding, batchTranscriber: any BatchTranscribing,
          whisperEngine: any LocalWhisperEngine, config: LocalWhisperKitConfig = .default,
          logger: any VoxLogger = NoopVoxLogger(), merger: (any TranscriptionMerger)? = nil,
+         hintsProvider: any RecognitionHintsProviding = StaticRecognitionHintsProvider(),
          storageLocations: VoxStorageLocations) {
         engine = whisperEngine
         self.merger = merger
         core = HybridWhisperTranscriber(recorder: recorder, speechRecognizer: speechRecognizer,
             speechAuthorizationProvider: speechAuthorizationProvider, whisperEngine: batchTranscriber,
             realtimeSessionMaker: DefaultRealtimeSessionMaker(), logger: logger, merger: merger,
+            hintsProvider: hintsProvider,
             storageLocations: storageLocations)
     }
 

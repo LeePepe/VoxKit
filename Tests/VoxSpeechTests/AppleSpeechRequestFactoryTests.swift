@@ -28,4 +28,22 @@ final class AppleSpeechRequestFactoryTests: XCTestCase {
         XCTAssertTrue(second.addsPunctuation)
         XCTAssertTrue(second.shouldReportPartialResults)
     }
+
+    func testRequestWithHotwordsDeduplicatesTrimsAndCapsAt100() {
+        var words = ["  VoxKit  ", "voxkit", "", "   ", "SwiftUI"]
+        words.append(contentsOf: (0..<120).map { "Term-\($0)" })
+        let request = DefaultAppleSpeechRequestFactory.makeRequestWithHotwords(words)
+
+        XCTAssertEqual(request.contextualStrings.count, DefaultAppleSpeechRequestFactory.maximumContextualStrings)
+        XCTAssertEqual(request.contextualStrings.prefix(3), ["VoxKit", "SwiftUI", "Term-0"])
+    }
+
+    func testRequestWithHintsExpandsEntriesAndCapsAt100() {
+        let hints = RecognitionHints(
+            hotwords: [HotwordEntry("VoxKit", aliases: ["vox kit"]), HotwordEntry("WhisperKit")],
+            maximumHotwords: 20
+        )
+        let request = DefaultAppleSpeechRequestFactory.makeRequestWithHints(hints)
+        XCTAssertEqual(request.contextualStrings, ["VoxKit", "vox kit", "WhisperKit"])
+    }
 }

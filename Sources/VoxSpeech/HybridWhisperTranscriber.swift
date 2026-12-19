@@ -45,6 +45,7 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
 
     private let temporaryAudioStore: TemporaryAudioStore?
     private let logger: any VoxLogger
+    private let hintsProvider: any RecognitionHintsProviding
     private let recording = HybridRecordingLifecycle()
     private let sessionEffects: QuickRecordingSessionEffects?
 
@@ -64,6 +65,60 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
         logger: any VoxLogger = NoopVoxLogger(),
         session: URLSession = .shared,
         merger: (any TranscriptionMerger)? = nil,
+        hotwords: [String] = [],
+        storageLocations: VoxStorageLocations
+    ) {
+        let initialWords = hotwords.isEmpty ? (whisperConfig.hotwords.isEmpty ? (realtimeConfig?.hotwords ?? []) : whisperConfig.hotwords) : hotwords
+        let effectiveWhisper = initialWords.isEmpty ? whisperConfig : whisperConfig.withHotwords(initialWords)
+        let provider = StaticRecognitionHintsProvider(hotwords: initialWords)
+        self.recorder = MicrophoneRecorder(logger: logger, storageLocations: storageLocations)
+        self.temporaryAudioStore = TemporaryAudioStore(storageLocations: storageLocations)
+        self.whisperEngine = WhisperEngine(config: effectiveWhisper, session: session,
+                                           logger: logger, storageLocations: storageLocations)
+        self.speechRecognizerProvider = SystemSpeechRecognizer(locale: Locale(identifier: "zh-Hans"))
+        self.speechAuthorizationProvider = SystemSpeechAuthorizationProvider()
+        self.realtimeSessionMaker = DefaultRealtimeSessionMaker()
+        self.logger = logger
+        self.hintsProvider = provider
+        self.realtimeConfig = realtimeConfig
+        self.merger = merger
+        self.sessionEffects = nil
+        super.init()
+    }
+
+    public init(
+        whisperConfig: AzureWhisperConfig,
+        realtimeConfig: AzureRealtimeTranscriptionConfig? = nil,
+        logger: any VoxLogger = NoopVoxLogger(),
+        session: URLSession = .shared,
+        merger: (any TranscriptionMerger)? = nil,
+        recognitionHints: RecognitionHints,
+        storageLocations: VoxStorageLocations
+    ) {
+        let words = recognitionHints.providerWords(limit: recognitionHints.maximumHotwords)
+        let effectiveWhisper = words.isEmpty ? whisperConfig : whisperConfig.withHotwords(words)
+        self.recorder = MicrophoneRecorder(logger: logger, storageLocations: storageLocations)
+        self.temporaryAudioStore = TemporaryAudioStore(storageLocations: storageLocations)
+        self.whisperEngine = WhisperEngine(config: effectiveWhisper, session: session,
+                                           logger: logger, storageLocations: storageLocations)
+        self.speechRecognizerProvider = SystemSpeechRecognizer(locale: Locale(identifier: "zh-Hans"))
+        self.speechAuthorizationProvider = SystemSpeechAuthorizationProvider()
+        self.realtimeSessionMaker = DefaultRealtimeSessionMaker()
+        self.logger = logger
+        self.hintsProvider = StaticRecognitionHintsProvider(hints: recognitionHints)
+        self.realtimeConfig = realtimeConfig
+        self.merger = merger
+        self.sessionEffects = nil
+        super.init()
+    }
+
+    public init(
+        whisperConfig: AzureWhisperConfig,
+        realtimeConfig: AzureRealtimeTranscriptionConfig? = nil,
+        logger: any VoxLogger = NoopVoxLogger(),
+        session: URLSession = .shared,
+        merger: (any TranscriptionMerger)? = nil,
+        hintsProvider: any RecognitionHintsProviding,
         storageLocations: VoxStorageLocations
     ) {
         self.recorder = MicrophoneRecorder(logger: logger, storageLocations: storageLocations)
@@ -74,6 +129,7 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
         self.speechAuthorizationProvider = SystemSpeechAuthorizationProvider()
         self.realtimeSessionMaker = DefaultRealtimeSessionMaker()
         self.logger = logger
+        self.hintsProvider = hintsProvider
         self.realtimeConfig = realtimeConfig
         self.merger = merger
         self.sessionEffects = nil
@@ -86,16 +142,73 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
         logger: any VoxLogger = NoopVoxLogger(),
         session: URLSession = .shared,
         merger: (any TranscriptionMerger)? = nil,
+        hotwords: [String] = [],
+        storageLocations: VoxStorageLocations
+    ) {
+        let initialWords = hotwords.isEmpty ? (maiFastConfig.hotwords.isEmpty ? (realtimeConfig?.hotwords ?? []) : maiFastConfig.hotwords) : hotwords
+        let effectiveMAI = initialWords.isEmpty ? maiFastConfig : maiFastConfig.withHotwords(initialWords)
+        let provider = StaticRecognitionHintsProvider(hotwords: initialWords)
+        self.recorder = MicrophoneRecorder(logger: logger, storageLocations: storageLocations)
+        self.temporaryAudioStore = TemporaryAudioStore(storageLocations: storageLocations)
+        self.whisperEngine = MAIFastTranscriptionEngine(config: effectiveMAI, session: session,
+                                                        logger: logger, hintsProvider: provider,
+                                                        storageLocations: storageLocations)
+        self.speechRecognizerProvider = SystemSpeechRecognizer(locale: Locale(identifier: "zh-Hans"))
+        self.speechAuthorizationProvider = SystemSpeechAuthorizationProvider()
+        self.realtimeSessionMaker = DefaultRealtimeSessionMaker()
+        self.logger = logger
+        self.hintsProvider = provider
+        self.realtimeConfig = realtimeConfig
+        self.merger = merger
+        self.sessionEffects = nil
+        super.init()
+    }
+
+    public init(
+        maiFastConfig: MAIFastTranscriptionConfig,
+        realtimeConfig: AzureRealtimeTranscriptionConfig? = nil,
+        logger: any VoxLogger = NoopVoxLogger(),
+        session: URLSession = .shared,
+        merger: (any TranscriptionMerger)? = nil,
+        recognitionHints: RecognitionHints,
+        storageLocations: VoxStorageLocations
+    ) {
+        let provider = StaticRecognitionHintsProvider(hints: recognitionHints)
+        self.recorder = MicrophoneRecorder(logger: logger, storageLocations: storageLocations)
+        self.temporaryAudioStore = TemporaryAudioStore(storageLocations: storageLocations)
+        self.whisperEngine = MAIFastTranscriptionEngine(config: maiFastConfig, session: session,
+                                                        logger: logger, hintsProvider: provider,
+                                                        storageLocations: storageLocations)
+        self.speechRecognizerProvider = SystemSpeechRecognizer(locale: Locale(identifier: "zh-Hans"))
+        self.speechAuthorizationProvider = SystemSpeechAuthorizationProvider()
+        self.realtimeSessionMaker = DefaultRealtimeSessionMaker()
+        self.logger = logger
+        self.hintsProvider = provider
+        self.realtimeConfig = realtimeConfig
+        self.merger = merger
+        self.sessionEffects = nil
+        super.init()
+    }
+
+    public init(
+        maiFastConfig: MAIFastTranscriptionConfig,
+        realtimeConfig: AzureRealtimeTranscriptionConfig? = nil,
+        logger: any VoxLogger = NoopVoxLogger(),
+        session: URLSession = .shared,
+        merger: (any TranscriptionMerger)? = nil,
+        hintsProvider: any RecognitionHintsProviding,
         storageLocations: VoxStorageLocations
     ) {
         self.recorder = MicrophoneRecorder(logger: logger, storageLocations: storageLocations)
         self.temporaryAudioStore = TemporaryAudioStore(storageLocations: storageLocations)
         self.whisperEngine = MAIFastTranscriptionEngine(config: maiFastConfig, session: session,
-                                                        logger: logger, storageLocations: storageLocations)
+                                                        logger: logger, hintsProvider: hintsProvider,
+                                                        storageLocations: storageLocations)
         self.speechRecognizerProvider = SystemSpeechRecognizer(locale: Locale(identifier: "zh-Hans"))
         self.speechAuthorizationProvider = SystemSpeechAuthorizationProvider()
         self.realtimeSessionMaker = DefaultRealtimeSessionMaker()
         self.logger = logger
+        self.hintsProvider = hintsProvider
         self.realtimeConfig = realtimeConfig
         self.merger = merger
         self.sessionEffects = nil
@@ -111,6 +224,7 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
         realtimeSessionMaker = DefaultRealtimeSessionMaker()
         realtimeConfig = nil
         logger = NoopVoxLogger()
+        hintsProvider = StaticRecognitionHintsProvider(hotwords: whisperConfig.hotwords)
         sessionEffects = effects
         self.merger = merger
         super.init()
@@ -124,6 +238,7 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
                   realtimeConfig: AzureRealtimeTranscriptionConfig? = nil,
                   logger: any VoxLogger = NoopVoxLogger(),
                   merger: (any TranscriptionMerger)? = nil,
+                  hintsProvider: any RecognitionHintsProviding = StaticRecognitionHintsProvider(),
                   storageLocations: VoxStorageLocations) {
         self.temporaryAudioStore = TemporaryAudioStore(storageLocations: storageLocations)
         self.recorder = recorder
@@ -133,6 +248,7 @@ public final class HybridWhisperTranscriber: NSObject, @unchecked Sendable { // 
         self.realtimeSessionMaker = realtimeSessionMaker
         self.realtimeConfig = realtimeConfig
         self.logger = logger
+        self.hintsProvider = hintsProvider
         self.merger = merger
         self.sessionEffects = nil
         super.init()
@@ -224,7 +340,7 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
         }
         recognitionTask?.finish()
         recognitionTask = nil
-        let request = DefaultAppleSpeechRequestFactory.makeRequest()
+        let request = DefaultAppleSpeechRequestFactory.makeRequestWithHints(hintsProvider.currentRecognitionHints())
         recognitionRequest = request
         let realtime = makeRealtime(language: language, id: id)
         try recording.attach(realtime.0, id: id, cancelRealtime: realtime.1)
@@ -260,7 +376,7 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
     private func makeRealtime(language: Locale, id: UUID)
         -> ((any RealtimePipelining)?, (@Sendable () async -> Void)?) {
         guard let config = realtimeConfig else { return (nil, nil) }
-        let pipeline = realtimeSessionMaker.makePipeline(config: config, onPartial: { [weak self] text in
+        let pipeline = realtimeSessionMaker.makePipeline(config: config, hintsProvider: hintsProvider, onPartial: { [weak self] text in
             self?.receiveCloudText(text, id: id, locale: language)
         }, onFallback: { [weak self] in
             guard let self, let text = self.recording.restoreApplePreview(id), !text.isEmpty else { return }
@@ -405,7 +521,8 @@ extension HybridWhisperTranscriber: SpeechAvailabilityProviding, SessionDriving,
             }
         }
         try Task.checkCancellation()
-        return try await whisperEngine.transcribe(fileURL: fileURL, language: snapshot.locale)
+        return try await whisperEngine.transcribe(fileURL: fileURL, language: snapshot.locale,
+                                                  hints: hintsProvider.currentRecognitionHints())
     }
 
     private func stopCapture() async -> URL? {

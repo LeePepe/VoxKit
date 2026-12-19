@@ -8,6 +8,7 @@ actor DefaultRealtimeTranscriptionSession {
     private let config: AzureRealtimeTranscriptionConfig
     private let adapter: any RealtimeProtocolAdapter
     private let transport: any RealtimeTranscriptionTransport
+    private let hintsProvider: @Sendable () -> RealtimeProviderHints
     private let onPartial: @Sendable (String) async -> Void
     private let timeout: Duration
     private let onAcknowledgement: @Sendable (UInt64) async -> Void
@@ -26,6 +27,8 @@ actor DefaultRealtimeTranscriptionSession {
     init(config: AzureRealtimeTranscriptionConfig,
          transport: any RealtimeTranscriptionTransport = DefaultRealtimeTranscriptionTransport(),
          adapter: (any RealtimeProtocolAdapter)? = nil,
+         hints: RealtimeProviderHints = .init(),
+         hintsProvider: (@Sendable () -> RealtimeProviderHints)? = nil,
          timeout: Duration = .seconds(8),
          onPartial: @escaping @Sendable (String) async -> Void,
          onAcknowledgement: @escaping @Sendable (UInt64) async -> Void = { _ in },
@@ -34,6 +37,7 @@ actor DefaultRealtimeTranscriptionSession {
         self.config = config
         self.adapter = adapter ?? OpenAIRealtimeAdapter(configuration: config)
         self.transport = transport
+        self.hintsProvider = hintsProvider ?? { hints }
         self.timeout = timeout
         self.onPartial = onPartial
         self.onAcknowledgement = onAcknowledgement
@@ -41,7 +45,7 @@ actor DefaultRealtimeTranscriptionSession {
         self.onFinalWaiterRegistered = onFinalWaiterRegistered
     }
 
-    func open(language: String) async throws {
+    func open(language: String, hints: RealtimeProviderHints? = nil) async throws {
         guard phase == .idle else { throw RealtimeTranscriptionError.protocolRejected }
         phase = .configuring
         armDeadline()
@@ -49,7 +53,8 @@ actor DefaultRealtimeTranscriptionSession {
             try await transport.connect(request: config.request())
             guard phase == .configuring else { throw failure ?? RealtimeTranscriptionError.cancelled }
             startReceiver()
-            for frame in try adapter.openFrames(language: language, hints: .init()) {
+            let effectiveHints = hints ?? hintsProvider()
+            for frame in try adapter.openFrames(language: language, hints: effectiveHints) {
                 try await send(frame)
             }
             try await waitUntilReady()

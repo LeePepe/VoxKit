@@ -71,7 +71,8 @@ public final class WorkflowRuntime: Sendable {
     }
 
     /// Executes the quick-dictation speech rail and hands both rail results into one refine call.
-    public func quickDictation(input: WorkflowNodeValue = .none) async throws -> RefinementResponse {
+    public func quickDictation(input: WorkflowNodeValue = .none,
+                               context refinementContext: RefinementContext? = nil) async throws -> RefinementResponse {
         let events = try await execute(Preset.quickDictation.speech, input: input)
         var primary: String?
         var secondary: String?
@@ -85,7 +86,19 @@ public final class WorkflowRuntime: Sendable {
             }
         }
         guard let primary else { throw WorkflowRuntimeError.nodeFailed }
-        let context = secondary == primary ? RefinementContext() : RefinementContext(secondaryTranscript: secondary)
+        let resolvedSecondary = secondary == primary ? nil : secondary
+        let configuredHints = configuration.hintsProvider.currentRecognitionHints()
+        let effectiveHints = refinementContext?.recognitionHints
+            ?? (configuredHints.hotwords.isEmpty ? nil : configuredHints)
+        let context = RefinementContext(
+            matchedHotwords: refinementContext?.matchedHotwords ?? [],
+            secondaryTranscript: refinementContext?.secondaryTranscript ?? resolvedSecondary,
+            precedingRefinedText: refinementContext?.precedingRefinedText,
+            userInstructions: refinementContext?.userInstructions,
+            activeApp: refinementContext?.activeApp,
+            cursor: refinementContext?.cursor,
+            recognitionHints: effectiveHints
+        )
         return try await refine(
             RefinementRequest(text: primary, context: context),
             preset: .quickDictation
@@ -280,13 +293,6 @@ private actor WorkflowExecution {
 
     private func invoke(_ node: NodeSpec, inputs: [WorkflowNodeValue], label: VoxLabel) async throws -> WorkflowNodeValue {
         guard let handler = registry.handler(for: node.kind) else { throw WorkflowRuntimeError.nodeFailed }
-        let fallbackTargetIDs = Set(definition.nodes.flatMap { node -> [String] in
-            switch node.onFailure {
-            case .fallback(let id): return [id]
-            case .fallbackChain(let ids): return ids
-            default: return []
-            }
-        })
         let terminal = definition.nodes.last { $0.kind == .outputText } ?? definition.nodes.last
         let nodesByID = Dictionary(uniqueKeysWithValues: definition.nodes.map { ($0.id, $0) })
         var primaryReachableIDs = Set<String>()
@@ -295,7 +301,6 @@ private actor WorkflowExecution {
             guard primaryReachableIDs.insert(ancestorID).inserted, let ancestor = nodesByID[ancestorID] else { continue }
             ancestors.append(contentsOf: ancestor.inputs.map(\.nodeID))
         }
-        let fallbackOnlyIDs = fallbackTargetIDs.subtracting(primaryReachableIDs)
         let speechKinds = definition.nodes.filter { spec in
             primaryReachableIDs.contains(spec.id) &&
             spec.inputs.contains { $0.nodeID == node.id } &&

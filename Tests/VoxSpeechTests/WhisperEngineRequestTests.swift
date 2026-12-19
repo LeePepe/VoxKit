@@ -67,4 +67,44 @@ final class WhisperEngineRequestTests: XCTestCase {
                                                 language: Locale(identifier: "zh-Hans"))
         XCTAssertEqual(result, "几点开始？")
     }
+
+    func testWhisperEngineIncludesRequestLevelHintsInPromptField() async throws {
+        final class PromptCapturingProtocol: URLProtocol, @unchecked Sendable {
+            static let capturedBody = Mutex<String?>(nil)
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let body = request.httpBody ?? request.httpBodyStream.map { stream -> Data in
+                    stream.open()
+                    defer { stream.close() }
+                    var data = Data()
+                    var buffer = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let count = stream.read(&buffer, maxLength: buffer.count)
+                        if count > 0 { data.append(buffer, count: count) } else { break }
+                    }
+                    return data
+                }
+                Self.capturedBody.withLock { $0 = body.flatMap { String(data: $0, encoding: .utf8) } }
+                client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(#"{"text":"热词生效"}"#.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PromptCapturingProtocol.self]
+        let engine = WhisperEngine(
+            config: .init(endpoint: URL(string: "https://example.invalid/audio/transcriptions")!, apiKey: Credential(rawValue: "test-key")),
+            session: URLSession(configuration: configuration),
+            storageLocations: testStorageLocations
+        )
+        let hints = RecognitionHints(hotwords: [HotwordEntry("VoxKit"), HotwordEntry("SwiftUI")], maximumHotwords: 10)
+        let result = try await engine.transcribe(audioData: Data("audio".utf8), language: Locale(identifier: "zh-Hans"), hints: hints)
+        XCTAssertEqual(result, "热词生效")
+        let body = try XCTUnwrap(PromptCapturingProtocol.capturedBody.withLock { $0 })
+        XCTAssertTrue(body.contains(#"name="prompt""#))
+        XCTAssertTrue(body.contains("VoxKit, SwiftUI"))
+    }
 }

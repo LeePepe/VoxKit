@@ -86,6 +86,20 @@ public struct MAIFastTranscriptionConfig: Sendable, CustomStringConvertible {
         )
     }
 
+    public func withForceLocale(_ forceLocale: String?) -> MAIFastTranscriptionConfig {
+        MAIFastTranscriptionConfig(
+            endpoint: endpoint,
+            apiKey: apiKey,
+            model: model,
+            transcribeStyle: transcribeStyle,
+            timestamps: timestamps,
+            diarizationEnabled: diarizationEnabled,
+            hotwords: hotwords,
+            forceLocale: forceLocale,
+            apiVersion: apiVersion
+        )
+    }
+
     public var description: String {
         "MAIFastTranscriptionConfig(model: \(model.rawValue), style: \(transcribeStyle.rawValue), configured: true)"
     }
@@ -128,34 +142,88 @@ public struct MAIFastTranscriptionEngine: Sendable, BatchTranscribing {
     private let session: URLSession
     private let logger: any VoxLogger
     private let temporaryAudioStore: TemporaryAudioStore
+    private let hintsProvider: (any RecognitionHintsProviding)?
 
     public init(
         config: MAIFastTranscriptionConfig,
         session: URLSession = .shared,
         logger: any VoxLogger = NoopVoxLogger(),
+        hintsProvider: (any RecognitionHintsProviding)? = nil,
         storageLocations: VoxStorageLocations
     ) {
         self.config = config
         self.session = session
         self.logger = logger
+        self.hintsProvider = hintsProvider
         self.temporaryAudioStore = TemporaryAudioStore(storageLocations: storageLocations)
     }
 
+    /// 返回携带更新后热词列表的轻量引擎视图，无需重新配置底层传输与存储。
+    public func withHotwords(_ hotwords: [String]) -> MAIFastTranscriptionEngine {
+        MAIFastTranscriptionEngine(
+            config: config.withHotwords(hotwords),
+            session: session,
+            logger: logger,
+            hintsProvider: nil,
+            temporaryAudioStore: temporaryAudioStore
+        )
+    }
+
+    private init(
+        config: MAIFastTranscriptionConfig,
+        session: URLSession,
+        logger: any VoxLogger,
+        hintsProvider: (any RecognitionHintsProviding)?,
+        temporaryAudioStore: TemporaryAudioStore
+    ) {
+        self.config = config
+        self.session = session
+        self.logger = logger
+        self.hintsProvider = hintsProvider
+        self.temporaryAudioStore = temporaryAudioStore
+    }
+
     public func transcribe(fileURL: URL, language: Locale) async throws -> String {
+        try await transcribe(fileURL: fileURL, language: language, hints: nil)
+    }
+
+    public func transcribe(fileURL: URL, language: Locale, hints: RecognitionHints) async throws -> String {
+        try await transcribe(fileURL: fileURL, language: language, hints: Optional(hints))
+    }
+
+    public func transcribe(fileURL: URL, language: Locale, hotwords: [String]) async throws -> String {
+        try await transcribe(fileURL: fileURL, language: language,
+                             hints: StaticRecognitionHintsProvider(hotwords: hotwords).currentRecognitionHints())
+    }
+
+    private func transcribe(fileURL: URL, language: Locale, hints: RecognitionHints?) async throws -> String {
         let requestURL = try config.resolvedRequestURL()
         let audioData = try temporaryAudioStore.read(from: fileURL)
-        return try await performTranscription(audioData: audioData, requestURL: requestURL, language: language)
+        return try await performTranscription(audioData: audioData, requestURL: requestURL, language: language, hints: hints)
     }
 
     public func transcribe(audioData: Data, language: Locale) async throws -> String {
-        let requestURL = try config.resolvedRequestURL()
-        return try await performTranscription(audioData: audioData, requestURL: requestURL, language: language)
+        try await transcribe(audioData: audioData, language: language, hints: nil)
     }
 
-    private func performTranscription(audioData: Data, requestURL: URL, language: Locale) async throws -> String {
+    public func transcribe(audioData: Data, language: Locale, hints: RecognitionHints) async throws -> String {
+        try await transcribe(audioData: audioData, language: language, hints: Optional(hints))
+    }
+
+    public func transcribe(audioData: Data, language: Locale, hotwords: [String]) async throws -> String {
+        try await transcribe(audioData: audioData, language: language,
+                             hints: StaticRecognitionHintsProvider(hotwords: hotwords).currentRecognitionHints())
+    }
+
+    private func transcribe(audioData: Data, language: Locale, hints: RecognitionHints?) async throws -> String {
+        let requestURL = try config.resolvedRequestURL()
+        return try await performTranscription(audioData: audioData, requestURL: requestURL, language: language, hints: hints)
+    }
+
+    private func performTranscription(audioData: Data, requestURL: URL, language: Locale, hints: RecognitionHints?) async throws -> String {
         logger.debug("MAI fast transcription started", fields: [.int("byte_count", audioData.count), .label("language", .source("locale"))])
 
-        let definitionJSON = try buildDefinitionJSON()
+        let definitionJSON = try buildDefinitionJSON(hints: hints)
         let boundary = "Boundary-\(UUID().uuidString)"
         var body = Data()
         body.appendFormField(
@@ -220,7 +288,14 @@ public struct MAIFastTranscriptionEngine: Sendable, BatchTranscribing {
         return transcript
     }
 
-    func buildDefinitionJSON() throws -> String {
+    func buildDefinitionJSON(hints: RecognitionHints? = nil) throws -> String {
+        let effectiveHints = hints ?? hintsProvider?.currentRecognitionHints()
+        let overridePhrases: [String] = effectiveHints.map {
+            let cap = min($0.maximumHotwords, config.model.maxPhraseCount)
+            return $0.providerWords(limit: cap)
+        } ?? []
+        let sourcePhrases = overridePhrases.isEmpty ? config.hotwords : overridePhrases
+
         var enhancedMode: [String: Any] = [
             "enabled": true,
             "model": config.model.rawValue
@@ -237,15 +312,18 @@ public struct MAIFastTranscriptionEngine: Sendable, BatchTranscribing {
         if config.diarizationEnabled {
             definition["diarization"] = ["enabled": true]
         }
-        let trimmedPhrases = config.hotwords
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        let trimmedPhrases = DefaultAppleSpeechRequestFactory.normalizedHotwords(
+            sourcePhrases,
+            limit: config.model.maxPhraseCount
+        )
         if !trimmedPhrases.isEmpty {
             definition["phraseList"] = [
-                "phrases": Array(trimmedPhrases.prefix(config.model.maxPhraseCount))
+                "phrases": trimmedPhrases
             ]
         }
-        if let locale = config.forceLocale?.trimmingCharacters(in: .whitespacesAndNewlines), !locale.isEmpty {
+        if let locale = config.forceLocale?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !locale.isEmpty,
+           locale.lowercased() != "auto" {
             definition["locales"] = [locale]
         }
 

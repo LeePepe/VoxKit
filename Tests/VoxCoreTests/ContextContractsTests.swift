@@ -24,4 +24,7 @@ import Testing
     let negative = try JSONDecoder().decode(RecognitionHints.self, from: Data(#"{"hotwords":[{"phrase":"a","aliases":[],"weight":1}],"maximumHotwords":-1}"#.utf8))
     #expect(negative.hotwords.isEmpty)
     #expect(PassthroughAudioFrameGate().shouldForward(frameIndex: 0, timestamp: 0))
+
+    let staticProvider = StaticRecognitionHintsProvider(hotwords: ["  VoxKit  ", "", "SwiftUI"])
+    #expect(staticProvider.currentRecognitionHints().providerWords(limit: 10) == ["VoxKit", "SwiftUI"])
 }

@@ -86,14 +86,30 @@ public struct WhisperEngine: Sendable {
     ///   - language: 音频语言（仅用于日志）
     /// - Returns: 转录文本
     public func transcribe(fileURL: URL, language: Locale) async throws -> String {
+        try await transcribe(fileURL: fileURL, language: language, hints: nil)
+    }
+
+    public func transcribe(fileURL: URL, language: Locale, hints: RecognitionHints) async throws -> String {
+        try await transcribe(fileURL: fileURL, language: language, hints: Optional(hints))
+    }
+
+    private func transcribe(fileURL: URL, language: Locale, hints: RecognitionHints?) async throws -> String {
         try validateConfiguration()
-        return try await transcribe(audioData: temporaryAudioStore.read(from: fileURL), language: language)
+        return try await transcribe(audioData: temporaryAudioStore.read(from: fileURL), language: language, hints: hints)
     }
 
     /// 调用方已校验的音频快照；避免校验后重新按路径打开造成输入替换。
     public func transcribe(audioData: Data, language: Locale) async throws -> String {
+        try await transcribe(audioData: audioData, language: language, hints: nil)
+    }
+
+    public func transcribe(audioData: Data, language: Locale, hints: RecognitionHints) async throws -> String {
+        try await transcribe(audioData: audioData, language: language, hints: Optional(hints))
+    }
+
+    private func transcribe(audioData: Data, language: Locale, hints: RecognitionHints?) async throws -> String {
         try validateConfiguration()
-        return try await performTranscription(audioData: audioData, language: language)
+        return try await performTranscription(audioData: audioData, language: language, hints: hints)
     }
 
     private func validateConfiguration() throws {
@@ -105,25 +121,27 @@ public struct WhisperEngine: Sendable {
         }
     }
 
-    private func performTranscription(audioData: Data, language: Locale) async throws -> String {
+    private func performTranscription(audioData: Data, language: Locale, hints: RecognitionHints?) async throws -> String {
         logger.debug("Transcribing audio", fields: [.int("byte_count", audioData.count), .label("language", .source("locale"))])
 
+        let effectiveConfig = resolvedConfig(for: hints)
         let boundary = "Boundary-\(UUID().uuidString)"
         var body = Data()
         body.appendFormField(
             name: "file", filename: "audio.wav",
             contentType: "audio/wav", data: audioData, boundary: boundary
         )
-        if !config.hotwords.isEmpty {
-            body.appendTextField(name: "prompt", value: config.hotwords.joined(separator: ", "), boundary: boundary)
+        let promptWords = DefaultAppleSpeechRequestFactory.normalizedHotwords(effectiveConfig.hotwords)
+        if !promptWords.isEmpty {
+            body.appendTextField(name: "prompt", value: promptWords.joined(separator: ", "), boundary: boundary)
         }
         // 使用默认 JSON 响应，保持与新旧模型的最小请求契约一致。
         body.append("--\(boundary)--\r\n".utf8Data)
 
-        var request = URLRequest(url: config.endpoint)
+        var request = URLRequest(url: effectiveConfig.endpoint)
         request.httpMethod = "POST"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        request.setValue(config.apiKey.rawValue, forHTTPHeaderField: "api-key")
+        request.setValue(effectiveConfig.apiKey.rawValue, forHTTPHeaderField: "api-key")
         request.httpBody = body
 
         let started = Date()
@@ -155,6 +173,13 @@ public struct WhisperEngine: Sendable {
         let result = try JSONDecoder().decode(WhisperResponse.self, from: data)
         logger.log(.info, "Cloud transcription succeeded", fields: [.durationMs("duration_ms", Date().timeIntervalSince(started) * 1000), .int("text_length", result.text.count)])
         return result.text
+    }
+
+    private func resolvedConfig(for hints: RecognitionHints?) -> AzureWhisperConfig {
+        guard let hints else { return config }
+        let hintWords = hints.providerWords(limit: hints.maximumHotwords)
+        guard !hintWords.isEmpty else { return config }
+        return config.withHotwords(hintWords)
     }
 }
 

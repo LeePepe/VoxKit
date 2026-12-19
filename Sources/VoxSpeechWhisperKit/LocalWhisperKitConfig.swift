@@ -7,6 +7,8 @@ public struct LocalWhisperKitConfig: Sendable {
     public let model: String
     /// 首次开始时是否预热模型
     public let preloadOnStart: Bool
+    /// 启用自动语种识别（设为 `true` 时向 WhisperKit 传递 `language = nil`，支持中英混合口述）。
+    public let autoDetectLanguage: Bool
 
     public static var platformDefaultModel: String {
 #if os(iOS)
@@ -18,10 +20,16 @@ public struct LocalWhisperKitConfig: Sendable {
 
     public init(
         model: String = LocalWhisperKitConfig.platformDefaultModel,
-        preloadOnStart: Bool = true
+        preloadOnStart: Bool = true,
+        autoDetectLanguage: Bool = false
     ) {
         self.model = model
         self.preloadOnStart = preloadOnStart
+        self.autoDetectLanguage = autoDetectLanguage
+    }
+
+    public func withAutoDetectLanguage(_ enabled: Bool) -> LocalWhisperKitConfig {
+        LocalWhisperKitConfig(model: model, preloadOnStart: preloadOnStart, autoDetectLanguage: enabled)
     }
 
     public static let `default` = LocalWhisperKitConfig()
@@ -48,9 +56,16 @@ public struct LocalWhisperKitConfig: Sendable {
         }
     }
 
-    /// 根据 locale 生成 Whisper 语言 hint（BCP-47 -> ISO-639 简码）
+    /// 根据 locale 生成 Whisper 语言 hint（BCP-47 -> ISO-639 简码）。
+    /// 当 `autoDetectLanguage == true` 或 locale 为 `"auto"` / 空时返回 `nil`，由模型原生自动检测。
     public func languageHint(for locale: Locale) -> String? {
-        let identifier = locale.identifier.lowercased()
+        if autoDetectLanguage {
+            return nil
+        }
+        let identifier = locale.identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if identifier.isEmpty || identifier == "auto" {
+            return nil
+        }
         if identifier.hasPrefix("zh") {
             return "zh"
         }

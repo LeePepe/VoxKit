@@ -106,6 +106,27 @@ import VoxSpeech
     #expect(calls.values.contains { $0.contains("secondaryTranscript") && $0.contains("speech.apple") })
 }
 
+@Test func testQuickDictationPropagatesConfiguredAndExplicitHotwordsWithoutLeakingLogs() async throws {
+    let calls = WorkflowCalls()
+    let canaryLogger = CanaryLogger()
+    let hints = RecognitionHints(hotwords: [HotwordEntry("VoxKit", aliases: ["speech.azure.realtime"])], maximumHotwords: 12)
+    let base = workflowConfiguration(calls: calls, completionResult: "{\"text\":\"VoxKit\"}")
+    let configuration = WorkflowExecutionConfiguration(
+        providers: base.providers,
+        merger: base.merger,
+        speechFactories: base.speechFactories,
+        hintsProvider: StaticRecognitionHintsProvider(hints: hints),
+        logger: canaryLogger
+    )
+    let runtime = WorkflowRuntime(configuration: configuration)
+    let response = try await runtime.quickDictation(
+        context: RefinementContext(matchedHotwords: [HotwordEntry("SwiftUI")], recognitionHints: hints)
+    )
+    #expect(response.refinedText == "VoxKit")
+    #expect(calls.values.contains { $0.contains("\"matchedHotwords\":[\"SwiftUI\",\"VoxKit\"]") })
+    #expect(canaryLogger.assertNoCanaryLeak(canaryStrings: ["VoxKit", "SwiftUI"]))
+}
+
 @Test func testQuickDictationUsesCloudPrimaryWhenAppleFails() async throws {
     let calls = WorkflowCalls()
     let runtime = WorkflowRuntime(configuration: workflowConfiguration(calls: calls, appleFails: true, completionResult: "{\"text\":\"cloud refined\"}"))

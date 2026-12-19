@@ -113,8 +113,74 @@ final class RealtimeSessionTests: XCTestCase {
         let transcriptionDict = try XCTUnwrap(inputDict["transcription"] as? [String: Any])
         XCTAssertEqual(Set(transcriptionDict.keys), ["model", "language"])
         XCTAssertEqual(transcriptionDict["model"] as? String, "example-mai-transcribe-2")
-        XCTAssertEqual(transcriptionDict["language"] as? String, "zh-Hans")
+        XCTAssertEqual(transcriptionDict["language"] as? String, "zh")
         XCTAssertNil(transcriptionDict["delay"])
+    }
+
+    func testSessionOpenPassesStaticAndDynamicRealtimeHintsToAdapter() async throws {
+        let socket = FakeRealtimeTransport()
+        let session = DefaultRealtimeTranscriptionSession(
+            config: try config(),
+            transport: socket,
+            hints: RealtimeProviderHints(hotwords: ["VoxKit", "SwiftUI", "voxkit"], recentContext: "recent-turn"),
+            onPartial: { _ in }
+        )
+        try await session.open(language: "en-US")
+
+        let payloads = await socket.sentPayloads
+        let updatePayload = try XCTUnwrap(payloads.first)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: updatePayload) as? [String: Any])
+        let sessionDict = try XCTUnwrap(object["session"] as? [String: Any])
+        let audioDict = try XCTUnwrap(sessionDict["audio"] as? [String: Any])
+        let inputDict = try XCTUnwrap(audioDict["input"] as? [String: Any])
+        let transcriptionDict = try XCTUnwrap(inputDict["transcription"] as? [String: Any])
+        XCTAssertEqual(transcriptionDict["language"] as? String, "en")
+        XCTAssertEqual(transcriptionDict["prompt"] as? String, "VoxKit, SwiftUI")
+        XCTAssertEqual(transcriptionDict["context"] as? String, "recent-turn")
+    }
+
+    func testOpenAIAndAzureAdaptersOmitLanguageForAutoDetectAndNormalizeRegionalCodes() throws {
+        let baseConfig = try config()
+        let autoConfig = baseConfig.withAutoDetectLanguage(true)
+        let adapters: [any RealtimeProtocolAdapter] = [
+            OpenAIRealtimeAdapter(configuration: baseConfig),
+            AzureRealtimeAdapter(configuration: baseConfig)
+        ]
+
+        for adapter in adapters {
+            for autoValue in ["", "   ", "auto", "AUTO"] {
+                let frame = try XCTUnwrap(adapter.openFrames(language: autoValue, hints: .init(hotwords: ["VoxKit"])).first)
+                guard case .text(let data) = frame else { return XCTFail("Expected text frame") }
+                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                let transcription = try XCTUnwrap((((object["session"] as? [String: Any])?["audio"] as? [String: Any])?["input"] as? [String: Any])?["transcription"] as? [String: Any])
+                XCTAssertNil(transcription["language"], "Expected omitted language for '\(autoValue)'")
+                XCTAssertEqual(transcription["prompt"] as? String, "VoxKit")
+            }
+
+            let regionalFrame = try XCTUnwrap(adapter.openFrames(language: "zh-Hans", hints: .init()).first)
+            guard case .text(let regionalData) = regionalFrame else { return XCTFail("Expected text frame") }
+            let regionalObject = try XCTUnwrap(JSONSerialization.jsonObject(with: regionalData) as? [String: Any])
+            let regionalTranscription = try XCTUnwrap((((regionalObject["session"] as? [String: Any])?["audio"] as? [String: Any])?["input"] as? [String: Any])?["transcription"] as? [String: Any])
+            XCTAssertEqual(regionalTranscription["language"] as? String, "zh")
+        }
+
+        let nilLanguageOpenAI = try XCTUnwrap(OpenAIRealtimeAdapter(configuration: baseConfig).openFrames(language: nil).first)
+        if case .text(let data) = nilLanguageOpenAI {
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let transcription = try XCTUnwrap((((object["session"] as? [String: Any])?["audio"] as? [String: Any])?["input"] as? [String: Any])?["transcription"] as? [String: Any])
+            XCTAssertNil(transcription["language"])
+        } else {
+            XCTFail("Expected text frame")
+        }
+
+        let autoFlagFrame = try XCTUnwrap(AzureRealtimeAdapter(configuration: autoConfig).openFrames(language: "zh-Hans").first)
+        if case .text(let data) = autoFlagFrame {
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let transcription = try XCTUnwrap((((object["session"] as? [String: Any])?["audio"] as? [String: Any])?["input"] as? [String: Any])?["transcription"] as? [String: Any])
+            XCTAssertNil(transcription["language"])
+        } else {
+            XCTFail("Expected text frame")
+        }
     }
 
     func testPartialArrivesBeforeFinishAndFinishCommitsOnce() async throws {

@@ -4,10 +4,65 @@ import VoxCore
 public struct RealtimeProviderHints: Sendable, Equatable {
     public let hotwords: [String]
     public let recentContext: String?
+    /// Optional provider-managed boosting table identifier (e.g. Volcengine SAUC `corpus.boosting_table_name`).
+    public let boostingTableName: String?
 
-    public init(hotwords: [String] = [], recentContext: String? = nil) {
+    public init(hotwords: [String] = [], recentContext: String? = nil, boostingTableName: String? = nil) {
         self.hotwords = hotwords
         self.recentContext = recentContext
+        self.boostingTableName = boostingTableName
+    }
+
+    public init(recognitionHints: RecognitionHints, recentContext: String? = nil, boostingTableName: String? = nil,
+                maximumHotwords: Int = 100) {
+        let effectiveLimit = min(max(0, maximumHotwords), recognitionHints.maximumHotwords)
+        let words = DefaultAppleSpeechRequestFactory.normalizedHotwords(
+            recognitionHints.providerWords(limit: effectiveLimit),
+            limit: effectiveLimit
+        )
+        self.init(hotwords: words, recentContext: recentContext, boostingTableName: boostingTableName)
+    }
+}
+
+/// Normalizes a requested ASR language identifier for cloud realtime providers.
+///
+/// - Returns `nil` for auto-detect / code-switching (`nil`, empty, whitespace, or `"auto"`),
+///   signaling adapters to omit the single-language lock field.
+/// - Converts regional BCP-47 tags such as `"zh-Hans"`, `"zh-CN"`, `"en-US"` to ISO-639-1
+///   codes (`"zh"`, `"en"`) when `iso639Only` is enabled.
+enum RealtimeLanguageResolver {
+    static func normalized(_ raw: String?, iso639Only: Bool) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.lowercased() != "auto" else {
+            return nil
+        }
+        guard iso639Only else { return trimmed }
+        let normalizedTag = trimmed.replacingOccurrences(of: "_", with: "-")
+        let primary = normalizedTag.split(separator: "-").first.map(String.init)?.lowercased() ?? ""
+        guard !primary.isEmpty, primary != "auto", primary != "und" else { return nil }
+        return primary
+    }
+}
+
+/// Public protocol constants and header builder for Volcengine Seed-ASR SAUC v3 WebSocket connections.
+/// Never stores or logs secret credentials.
+public enum VolcengineSAUCConfiguration: Sendable {
+    public static let defaultEndpoint = URL(string: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel")!
+    public static let defaultResourceID = "volc.bigasr.sauc.duration"
+
+    public static func headers(
+        appKey: String,
+        accessToken: String,
+        resourceID: String = defaultResourceID,
+        connectID: String = UUID().uuidString
+    ) -> [String: String] {
+        [
+            "X-Api-App-Key": appKey,
+            "X-Api-Access-Key": accessToken,
+            "X-Api-Resource-Id": resourceID,
+            "X-Api-Connect-Id": connectID
+        ]
     }
 }
 
@@ -107,8 +162,18 @@ public struct OpenAIRealtimeAdapter: RealtimeProtocolAdapter {
     public init(configuration: AzureRealtimeTranscriptionConfig) { self.configuration = configuration }
 
     public func openFrames(language: String, hints: RealtimeProviderHints = .init()) throws -> [RealtimeWireFrame] {
-        var transcription: [String: Any] = ["model": configuration.deployment, "language": language]
-        if !hints.hotwords.isEmpty { transcription["prompt"] = hints.hotwords.joined(separator: ", ") }
+        try openFrames(language: Optional(language), hints: hints)
+    }
+
+    public func openFrames(language: String?, hints: RealtimeProviderHints = .init()) throws -> [RealtimeWireFrame] {
+        var transcription: [String: Any] = ["model": configuration.deployment]
+        if !configuration.autoDetectLanguage,
+           let resolvedLanguage = RealtimeLanguageResolver.normalized(language, iso639Only: true) {
+            transcription["language"] = resolvedLanguage
+        }
+        let effectiveHotwords = hints.hotwords.isEmpty ? configuration.hotwords : hints.hotwords
+        let words = DefaultAppleSpeechRequestFactory.normalizedHotwords(effectiveHotwords)
+        if !words.isEmpty { transcription["prompt"] = words.joined(separator: ", ") }
         if let recentContext = hints.recentContext, !recentContext.isEmpty { transcription["context"] = recentContext }
         let object: [String: Any] = ["type": "session.update", "session": ["type": "transcription", "audio": ["input": ["format": ["type": "audio/pcm", "rate": targetSampleRate], "turn_detection": NSNull(), "transcription": transcription]]]]
         return [.text(try jsonData(object))]
@@ -140,6 +205,10 @@ public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter {
         self.appKey = appKey; self.accessToken = accessToken; self.useGzip = useGzip
     }
     public func openFrames(language: String, hints: RealtimeProviderHints = .init()) throws -> [RealtimeWireFrame] {
+        try openFrames(language: Optional(language), hints: hints)
+    }
+
+    public func openFrames(language: String?, hints: RealtimeProviderHints = .init()) throws -> [RealtimeWireFrame] {
         var requestObj: [String: Any] = [
             "model_name": "bigmodel",
             "enable_itn": true,
@@ -147,23 +216,39 @@ public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter {
             "result_type": "single"
         ]
         var corpus: [String: Any] = [:]
-        if let recentContext = hints.recentContext, !recentContext.isEmpty {
-            corpus["context"] = recentContext
+        if let tableName = hints.boostingTableName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !tableName.isEmpty {
+            corpus["boosting_table_name"] = tableName
         }
-        if !hints.hotwords.isEmpty {
-            corpus["boosting_table_name"] = hints.hotwords.joined(separator: ",")
+        let words = DefaultAppleSpeechRequestFactory.normalizedHotwords(hints.hotwords)
+        let trimmedContext = hints.recentContext?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !words.isEmpty {
+            var contextObject: [String: Any] = [
+                "hotwords": words.map { ["word": $0] }
+            ]
+            if !trimmedContext.isEmpty {
+                contextObject["dialog_history"] = trimmedContext
+            }
+            let contextData = try jsonData(contextObject)
+            if let contextJSON = String(data: contextData, encoding: .utf8) {
+                corpus["context"] = contextJSON
+            }
+        } else if !trimmedContext.isEmpty {
+            corpus["context"] = trimmedContext
         }
         if !corpus.isEmpty {
             requestObj["corpus"] = corpus
         }
-        let audioObj: [String: Any] = [
+        var audioObj: [String: Any] = [
             "format": "pcm",
             "codec": "raw",
             "rate": targetSampleRate,
             "bits": 16,
-            "channel": 1,
-            "language": language
+            "channel": 1
         ]
+        if let resolvedLanguage = RealtimeLanguageResolver.normalized(language, iso639Only: false) {
+            audioObj["language"] = resolvedLanguage
+        }
         let json = try jsonData([
             "user": ["uid": "voxkit-client"],
             "audio": audioObj,

@@ -39,6 +39,7 @@ public final class AppleSpeechTranscriber: NSObject, @unchecked Sendable { // Se
     private let sessionEffects: QuickRecordingSessionEffects?
     private let temporaryAudioStore: TemporaryAudioStore?
     private let logger: any VoxLogger
+    private let hintsProvider: any RecognitionHintsProviding
 
     // MARK: - Sub-services
 
@@ -46,11 +47,41 @@ public final class AppleSpeechTranscriber: NSObject, @unchecked Sendable { // Se
     // MARK: - Init
 
     public init(locale: Locale = Locale(identifier: "zh-Hans"), logger: any VoxLogger = NoopVoxLogger(),
+                hotwords: [String] = [],
                 storageLocations: VoxStorageLocations) {
         recorder = MicrophoneRecorder(logger: logger, storageLocations: storageLocations)
         speechRecognizerProvider = SystemSpeechRecognizer(locale: locale)
         speechAuthorizationProvider = SystemSpeechAuthorizationProvider()
         self.logger = logger
+        self.hintsProvider = StaticRecognitionHintsProvider(hotwords: hotwords, locale: locale)
+        temporaryAudioStore = TemporaryAudioStore(storageLocations: storageLocations)
+        sessionEffects = nil
+        super.init()
+    }
+
+    public init(locale: Locale = Locale(identifier: "zh-Hans"),
+                logger: any VoxLogger = NoopVoxLogger(),
+                recognitionHints: RecognitionHints,
+                storageLocations: VoxStorageLocations) {
+        recorder = MicrophoneRecorder(logger: logger, storageLocations: storageLocations)
+        speechRecognizerProvider = SystemSpeechRecognizer(locale: locale)
+        speechAuthorizationProvider = SystemSpeechAuthorizationProvider()
+        self.logger = logger
+        self.hintsProvider = StaticRecognitionHintsProvider(hints: recognitionHints)
+        temporaryAudioStore = TemporaryAudioStore(storageLocations: storageLocations)
+        sessionEffects = nil
+        super.init()
+    }
+
+    public init(locale: Locale = Locale(identifier: "zh-Hans"),
+                logger: any VoxLogger = NoopVoxLogger(),
+                hintsProvider: any RecognitionHintsProviding,
+                storageLocations: VoxStorageLocations) {
+        recorder = MicrophoneRecorder(logger: logger, storageLocations: storageLocations)
+        speechRecognizerProvider = SystemSpeechRecognizer(locale: locale)
+        speechAuthorizationProvider = SystemSpeechAuthorizationProvider()
+        self.logger = logger
+        self.hintsProvider = hintsProvider
         temporaryAudioStore = TemporaryAudioStore(storageLocations: storageLocations)
         sessionEffects = nil
         super.init()
@@ -62,20 +93,23 @@ public final class AppleSpeechTranscriber: NSObject, @unchecked Sendable { // Se
         speechRecognizerProvider = SystemSpeechRecognizer(locale: Locale(identifier: "zh-Hans"))
         speechAuthorizationProvider = SystemSpeechAuthorizationProvider()
         logger = NoopVoxLogger()
+        hintsProvider = StaticRecognitionHintsProvider()
         sessionEffects = effects
         super.init()
     }
 
-    internal init(recorder: any AudioBufferSource,
+    package init(recorder: any AudioBufferSource,
                   speechRecognizer: any SpeechRecognizing,
                   speechAuthorizationProvider: any SpeechAuthorizationProviding,
                   logger: any VoxLogger = NoopVoxLogger(),
+                  hintsProvider: any RecognitionHintsProviding = StaticRecognitionHintsProvider(),
                   storageLocations: VoxStorageLocations) {
         self.temporaryAudioStore = TemporaryAudioStore(storageLocations: storageLocations)
         self.recorder = recorder
         self.speechRecognizerProvider = speechRecognizer
         self.speechAuthorizationProvider = speechAuthorizationProvider
         self.logger = logger
+        self.hintsProvider = hintsProvider
         self.sessionEffects = nil
         super.init()
     }
@@ -144,7 +178,7 @@ extension AppleSpeechTranscriber: SpeechAvailabilityProviding, SessionDriving {
         }
         recognitionTask?.finish()
         recognitionTask = nil
-        let request = DefaultAppleSpeechRequestFactory.makeRequest()
+        let request = DefaultAppleSpeechRequestFactory.makeRequestWithHints(hintsProvider.currentRecognitionHints())
         recognitionRequest = request
         try await recorder.startIfAllowed(shouldStart: { [recording] in recording.isStarting(id) }) { buffer in
             request.append(buffer)
