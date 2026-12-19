@@ -60,7 +60,8 @@
         "VoxSpeech/TemporaryAudioStore.swift",
         "VoxSpeech/TranscriptionInjectionSeams.swift",
         "VoxSpeech/VolcengineSAUC.swift",
-        "VoxSpeech/WhisperEngine.swift"
+        "VoxSpeech/WhisperEngine.swift",
+        "VoxSpeech/MAIFastTranscriptionEngine.swift"
       ]
     },
     "VoxSpeechWhisperKit": {
