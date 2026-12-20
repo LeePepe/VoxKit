@@ -107,6 +107,7 @@ public final class NodeRegistry: Sendable {
             .init(kind: .speechApple, allowedEntries: speech, inputTypes: [.audio], outputType: .text),
             .init(kind: .speechAzureBatch, allowedEntries: speech, inputTypes: [.audio], outputType: .text),
             .init(kind: .speechAzureRealtime, allowedEntries: speech, inputTypes: [.audio], outputType: .text),
+            .init(kind: .speechVolcengineRealtime, allowedEntries: speech, inputTypes: [.audio], outputType: .text),
             .init(kind: .speechWhisperKitLocal, allowedEntries: speech, inputTypes: [.audio], outputType: .text),
             .init(kind: .mergeLLM, allowedEntries: speech, inputTypes: [.text, .text], outputType: .text),
             .init(kind: .selectText, allowedEntries: speech, inputTypes: [.text, .text], outputType: .text),
@@ -132,6 +133,7 @@ public final class NodeRegistry: Sendable {
         case .speechApple: return .node("speech.apple")
         case .speechAzureBatch: return .node("speech.azure.batch")
         case .speechAzureRealtime: return .node("speech.azure.realtime")
+        case .speechVolcengineRealtime: return .node("speech.volcengine.realtime")
         case .speechWhisperKitLocal: return .node("speech.whisperkit.local")
         case .mergeLLM: return .node("merge.llm")
         case .selectText: return .node("select.text")

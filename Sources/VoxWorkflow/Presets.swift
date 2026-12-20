@@ -51,6 +51,20 @@ public extension Preset {
         refine: Preset.refineDefinition(provider: .llmApple)
     )
 
+    static let hybridVolcengine = Preset(
+        id: "hybrid.volcengine",
+        speech: WorkflowDefinition(entry: .speech) {
+            NodeSpec(id: "capture", kind: .captureMicrophone)
+            NodeSpec(id: "apple", kind: .speechApple, inputs: [PortRef(nodeID: "capture", port: "audio")],
+                     onFailure: .defaultValue(.string("")))
+            NodeSpec(id: "volcengineRealtime", kind: .speechVolcengineRealtime,
+                     inputs: [PortRef(nodeID: "capture", port: "audio")],
+                     onFailure: .fallback(nodeID: "apple"))
+            NodeSpec(id: "output", kind: .outputText, inputs: [PortRef(nodeID: "volcengineRealtime", port: "text")])
+        },
+        refine: Preset.refineDefinition(provider: .llmApple)
+    )
+
     private static func refineDefinition(provider: NodeKindID) -> WorkflowDefinition {
         let steps = ["intent", "entities", "tags", "params", "tone"]
         let analysis = steps.map { step in

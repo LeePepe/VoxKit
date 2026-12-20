@@ -4,9 +4,16 @@ import Foundation
 /// 一次录音一个 session。调用方串行提供 PCM；服务器文本仅经回调/返回值传出，不进入日志。
 actor DefaultRealtimeTranscriptionSession {
     static let minimumAudioBytes = 4800
+    static func minimumAudioBytes(forSampleRate sampleRate: Int) -> Int {
+        // 100ms of mono PCM16: sampleRate * 2 bytes/sec * 0.1s (4800 at 24kHz, 3200 at 16kHz)
+        max(2, (sampleRate * 2) / 10)
+    }
+
     private enum Phase { case idle, configuring, streaming, finishing, completed, failed }
-    private let config: AzureRealtimeTranscriptionConfig
-    private let adapter: any RealtimeProtocolAdapter
+    private let requestFactory: @Sendable () throws -> URLRequest
+    let adapter: any RealtimeProtocolAdapter
+    nonisolated let targetSampleRate: Int
+    nonisolated let minimumAudioBytes: Int
     private let transport: any RealtimeTranscriptionTransport
     private let hintsProvider: @Sendable () -> RealtimeProviderHints
     private let onPartial: @Sendable (String) async -> Void
@@ -34,8 +41,60 @@ actor DefaultRealtimeTranscriptionSession {
          onAcknowledgement: @escaping @Sendable (UInt64) async -> Void = { _ in },
          onProgress: @escaping @Sendable () async -> Void = {},
          onFinalWaiterRegistered: (@Sendable () -> Void)? = nil) {
-        self.config = config
-        self.adapter = adapter ?? OpenAIRealtimeAdapter(configuration: config)
+        let resolvedAdapter = adapter ?? OpenAIRealtimeAdapter(configuration: config)
+        self.init(
+            requestFactory: { try config.request() },
+            adapter: resolvedAdapter,
+            transport: transport,
+            hints: hints,
+            hintsProvider: hintsProvider,
+            timeout: timeout,
+            onPartial: onPartial,
+            onAcknowledgement: onAcknowledgement,
+            onProgress: onProgress,
+            onFinalWaiterRegistered: onFinalWaiterRegistered
+        )
+    }
+
+    init(config: VolcengineRealtimeTranscriptionConfig,
+         transport: any RealtimeTranscriptionTransport = DefaultRealtimeTranscriptionTransport(),
+         adapter: (any RealtimeProtocolAdapter)? = nil,
+         hints: RealtimeProviderHints = .init(),
+         hintsProvider: (@Sendable () -> RealtimeProviderHints)? = nil,
+         timeout: Duration = .seconds(8),
+         onPartial: @escaping @Sendable (String) async -> Void,
+         onAcknowledgement: @escaping @Sendable (UInt64) async -> Void = { _ in },
+         onProgress: @escaping @Sendable () async -> Void = {},
+         onFinalWaiterRegistered: (@Sendable () -> Void)? = nil) {
+        let resolvedAdapter = adapter ?? VolcengineSeedASRAdapter(configuration: config)
+        self.init(
+            requestFactory: { config.makeWebSocketRequest() },
+            adapter: resolvedAdapter,
+            transport: transport,
+            hints: hints,
+            hintsProvider: hintsProvider,
+            timeout: timeout,
+            onPartial: onPartial,
+            onAcknowledgement: onAcknowledgement,
+            onProgress: onProgress,
+            onFinalWaiterRegistered: onFinalWaiterRegistered
+        )
+    }
+
+    init(requestFactory: @escaping @Sendable () throws -> URLRequest,
+         adapter: any RealtimeProtocolAdapter,
+         transport: any RealtimeTranscriptionTransport = DefaultRealtimeTranscriptionTransport(),
+         hints: RealtimeProviderHints = .init(),
+         hintsProvider: (@Sendable () -> RealtimeProviderHints)? = nil,
+         timeout: Duration = .seconds(8),
+         onPartial: @escaping @Sendable (String) async -> Void,
+         onAcknowledgement: @escaping @Sendable (UInt64) async -> Void = { _ in },
+         onProgress: @escaping @Sendable () async -> Void = {},
+         onFinalWaiterRegistered: (@Sendable () -> Void)? = nil) {
+        self.requestFactory = requestFactory
+        self.adapter = adapter
+        self.targetSampleRate = adapter.targetSampleRate
+        self.minimumAudioBytes = Self.minimumAudioBytes(forSampleRate: adapter.targetSampleRate)
         self.transport = transport
         self.hintsProvider = hintsProvider ?? { hints }
         self.timeout = timeout
@@ -50,14 +109,23 @@ actor DefaultRealtimeTranscriptionSession {
         phase = .configuring
         armDeadline()
         do {
-            try await transport.connect(request: config.request())
+            try await transport.connect(request: try requestFactory())
             guard phase == .configuring else { throw failure ?? RealtimeTranscriptionError.cancelled }
             startReceiver()
             let effectiveHints = hints ?? hintsProvider()
             for frame in try adapter.openFrames(language: language, hints: effectiveHints) {
                 try await send(frame)
             }
-            try await waitUntilReady()
+            if adapter.awaitsServerReady {
+                try await waitUntilReady()
+            } else {
+                guard phase == .configuring || phase == .streaming else {
+                    throw failure ?? RealtimeTranscriptionError.cancelled
+                }
+                if phase == .configuring {
+                    markReady()
+                }
+            }
         } catch let error as CancellationError {
             await fail(.cancelled)
             throw error
@@ -92,7 +160,7 @@ actor DefaultRealtimeTranscriptionSession {
         if let failure { throw failure }
         guard phase == .streaming || phase == .finishing else { throw RealtimeTranscriptionError.protocolRejected }
         if phase == .streaming {
-            guard audioBytes >= Self.minimumAudioBytes else { await fail(.emptyTranscript); throw RealtimeTranscriptionError.emptyTranscript }
+            guard audioBytes >= minimumAudioBytes else { await fail(.emptyTranscript); throw RealtimeTranscriptionError.emptyTranscript }
             phase = .finishing
             armDeadline()
             do {
@@ -143,10 +211,7 @@ actor DefaultRealtimeTranscriptionSession {
         switch event.kind {
         case .ready:
             guard phase == .configuring else { return }
-            phase = .streaming
-            deadline?.cancel(); deadline = nil
-            let waiters = readyWaiters; readyWaiters.removeAll()
-            waiters.forEach { $0.resume() }
+            markReady()
         case .failure:
             throw RealtimeTranscriptionError.protocolRejected
         case .completed:
@@ -155,7 +220,12 @@ actor DefaultRealtimeTranscriptionSession {
             if let sequence = adapter.acknowledgementSequence(from: event) { await onAcknowledgement(sequence) }
             guard phase == .finishing else { return }
             try transcript.commit(itemID: id)
-            if let text = event.text {
+            if event.isReplacement {
+                try transcript.finalizeReplacement(itemID: id, text: event.text)
+                if !transcript.partialText.isEmpty {
+                    await onPartial(transcript.partialText)
+                }
+            } else if let text = event.text {
                 try transcript.complete(itemID: id, text: text)
                 await onPartial(transcript.partialText)
             }
@@ -163,17 +233,32 @@ actor DefaultRealtimeTranscriptionSession {
             guard let id = event.itemID, let text = event.text else { throw RealtimeTranscriptionError.invalidEvent }
             await onProgress()
             guard phase != .completed, phase != .failed else { return }
-            try transcript.append(itemID: id, delta: text)
+            if event.isReplacement {
+                try transcript.replace(itemID: id, text: text, isFinal: false)
+            } else {
+                try transcript.append(itemID: id, delta: text)
+            }
             await onPartial(transcript.partialText)
         case .final:
             guard let id = event.itemID, let text = event.text, !event.hasInvalidSequence else { throw RealtimeTranscriptionError.invalidEvent }
             await onProgress()
             if let sequence = adapter.acknowledgementSequence(from: event) { await onAcknowledgement(sequence) }
             guard phase != .completed, phase != .failed else { return }
-            try transcript.complete(itemID: id, text: text)
+            if event.isReplacement {
+                try transcript.replace(itemID: id, text: text, isFinal: true)
+            } else {
+                try transcript.complete(itemID: id, text: text)
+            }
             await onPartial(transcript.partialText)
         }
         await finishIfComplete()
+    }
+
+    private func markReady() {
+        phase = .streaming
+        deadline?.cancel(); deadline = nil
+        let waiters = readyWaiters; readyWaiters.removeAll()
+        waiters.forEach { $0.resume() }
     }
 
     private func finishIfComplete() async {

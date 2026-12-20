@@ -92,6 +92,8 @@ public final class RealtimePCMConverter {
 
 final class RealtimeAudioPipeline: Sendable {
     private let session: DefaultRealtimeTranscriptionSession
+    private let targetSampleRate: Double
+    private let minimumAudioBytes: Double
     private let stream: AsyncThrowingStream<RealtimeAudioSnapshot, Error>
     private let continuation: AsyncThrowingStream<RealtimeAudioSnapshot, Error>.Continuation
     private let onFailure: @Sendable () -> Void
@@ -102,14 +104,16 @@ final class RealtimeAudioPipeline: Sendable {
     }
     private let worker = Mutex(WorkerState())
 
-    /// 按帧数折算 24kHz 单声道 PCM16；不等待连接或识别 partial 来判断快速松手。
+    /// 按目标采样率折算单声道 PCM16；不等待连接或识别 partial 来判断快速松手。
     var hasMinimumAudio: Bool {
-        worker.withLock { $0.capturedPCMBytes >= Double(DefaultRealtimeTranscriptionSession.minimumAudioBytes) }
+        worker.withLock { $0.capturedPCMBytes >= minimumAudioBytes }
     }
 
     init(session: DefaultRealtimeTranscriptionSession, capacity: Int = 128,
          onFailure: @escaping @Sendable () -> Void = {}) {
         self.session = session
+        self.targetSampleRate = Double(session.targetSampleRate)
+        self.minimumAudioBytes = Double(session.minimumAudioBytes)
         self.onFailure = onFailure
         let pair = AsyncThrowingStream<RealtimeAudioSnapshot, Error>.makeStream(bufferingPolicy: .bufferingOldest(capacity))
         stream = pair.stream
@@ -119,9 +123,11 @@ final class RealtimeAudioPipeline: Sendable {
     func append(_ buffer: AVAudioPCMBuffer) {
         do {
             let snapshot = try RealtimeAudioSnapshot(buffer)
+            let bytesPerSecond = targetSampleRate * 2
+            let minimum = minimumAudioBytes
             worker.withLock {
-                $0.capturedPCMBytes = min(Double(DefaultRealtimeTranscriptionSession.minimumAudioBytes),
-                                         $0.capturedPCMBytes + Double(snapshot.frames) * 48_000 / snapshot.sampleRate)
+                $0.capturedPCMBytes = min(minimum,
+                                         $0.capturedPCMBytes + Double(snapshot.frames) * bytesPerSecond / snapshot.sampleRate)
             }
             if case .dropped = continuation.yield(snapshot) {
                 continuation.finish(throwing: RealtimeTranscriptionError.audioOverflow)
@@ -133,10 +139,11 @@ final class RealtimeAudioPipeline: Sendable {
     func start(language: String) {
         worker.withLock { state in
             guard state.task == nil, !state.cancelled else { return }
+            let targetSampleRate = self.targetSampleRate
             state.task = Task.detached { [stream, session, onFailure] in
                 do {
                     try await session.open(language: language)
-                    let converter = RealtimePCMConverter()
+                    let converter = RealtimePCMConverter(targetSampleRate: targetSampleRate)
                     for try await snapshot in stream {
                         try Task.checkCancellation()
                         let data = try converter.convert(snapshot)

@@ -15,7 +15,7 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
                 context.configuration.logger.info("开始内容分析", fields: [.int("text_length", request.text.count)])
             }
             return .refinementRequest(request)
-        case .speechApple, .speechAzureBatch, .speechAzureRealtime, .speechWhisperKitLocal:
+        case .speechApple, .speechAzureBatch, .speechAzureRealtime, .speechVolcengineRealtime, .speechWhisperKitLocal:
             return try await Self.transcribe(context: context)
         case .mergeLLM: return try await merge(context: context)
         case .selectText:

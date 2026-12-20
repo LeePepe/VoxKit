@@ -108,11 +108,15 @@ final class HybridRecordingLifecycle: Sendable {
         }
     }
 
-    func receiveCloud(_ text: String, id: UUID) -> Bool {
+    func receiveCloud(_ text: String, id: UUID, countsAsRecognizedSpeech: Bool = false) -> Bool {
         state.withLock { state in
             guard state.session?.id == id, state.phase == .recording || state.phase == .finishing,
                   state.session?.release?.hasRecognizedSpeech != false else { return false }
             state.session?.cloudText = text
+            if countsAsRecognizedSpeech, state.session?.release == nil,
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                state.session?.hasRecognizedSpeech = true
+            }
             return true
         }
     }

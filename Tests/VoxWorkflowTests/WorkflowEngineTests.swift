@@ -6,6 +6,29 @@ import VoxRefine
 import VoxSpeech
 @testable import VoxWorkflow
 
+@Test func testHybridVolcenginePresetValidatesAndResolvesSpeechSource() async throws {
+    try Preset.hybridVolcengine.speech.validate()
+    try Preset.hybridVolcengine.refine.validate()
+    #expect(Preset.hybridVolcengine.speech.nodes.contains { $0.kind == .speechVolcengineRealtime })
+    #expect(NodeRegistry.builtIn.label(for: .speechVolcengineRealtime) == .node("speech.volcengine.realtime"))
+
+    let config = try VolcengineRealtimeTranscriptionConfig(
+        appID: "synthetic-app",
+        accessToken: "synthetic-token"
+    )
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("voxkit-wf-volc-\(UUID().uuidString)")
+    let storage = VoxStorageLocations(
+        temporaryAudio: root.appendingPathComponent("audio"),
+        modelCache: root.appendingPathComponent("models")
+    )
+    let wfConfig = WorkflowExecutionConfiguration(
+        volcengineRealtimeConfig: config,
+        storageLocations: storage
+    )
+    let source = try await wfConfig.speechSource(for: .speechVolcengineRealtime)
+    #expect(source is VolcengineHybridTranscriber)
+}
+
 @Test func testEntryPointsSpeechAndRefine() async throws {
     let calls = WorkflowCalls()
     let runtime = WorkflowRuntime(configuration: workflowConfiguration(calls: calls))

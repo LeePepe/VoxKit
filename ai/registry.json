@@ -1,1 +1,1 @@
-{"schema":1,"name":"VoxKit","version":"0.2.0","modules":["VoxCore","VoxSpeech","VoxSpeechWhisperKit","VoxRefine","VoxLLM","VoxWorkflow","VoxWorkflowWhisperKit","VoxSpeechSenseVoice","VoxWorkflowSenseVoice"]}
+{"schema":1,"name":"VoxKit","version":"0.2.1","modules":["VoxCore","VoxSpeech","VoxSpeechWhisperKit","VoxRefine","VoxLLM","VoxWorkflow","VoxWorkflowWhisperKit","VoxSpeechSenseVoice","VoxWorkflowSenseVoice"]}

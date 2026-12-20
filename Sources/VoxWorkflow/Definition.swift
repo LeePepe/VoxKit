@@ -15,6 +15,7 @@ public struct NodeKindID: RawRepresentable, ExpressibleByStringLiteral, Codable,
     public static let speechApple: Self = "speech.apple"
     public static let speechAzureBatch: Self = "speech.azure.batch"
     public static let speechAzureRealtime: Self = "speech.azure.realtime"
+    public static let speechVolcengineRealtime: Self = "speech.volcengine.realtime"
     public static let speechWhisperKitLocal: Self = "speech.whisperkit.local"
     public static let mergeLLM: Self = "merge.llm"
     public static let selectText: Self = "select.text"
