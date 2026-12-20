@@ -28,6 +28,36 @@ struct RealtimeTranscriptBuffer: Sendable {
         storedBytes += delta.utf8.count
     }
 
+    mutating func replace(itemID: String, text: String, isFinal: Bool) throws {
+        try ensureItem(itemID)
+        let previous = items[itemID]?.final ?? items[itemID]?.partial ?? ""
+        let nextBytes = storedBytes - previous.utf8.count + text.utf8.count
+        guard nextBytes <= maximumBytes else { throw RealtimeTranscriptionError.invalidEvent }
+        storedBytes = nextBytes
+        if isFinal {
+            items[itemID]?.partial = ""
+            items[itemID]?.final = text
+        } else {
+            items[itemID]?.final = nil
+            items[itemID]?.partial = text
+        }
+    }
+
+    mutating func finalizeReplacement(itemID: String, text: String?) throws {
+        try ensureItem(itemID)
+        let candidate = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let text, !candidate.isEmpty {
+            try replace(itemID: itemID, text: text, isFinal: true)
+            return
+        }
+        let existing = items[itemID]?.final ?? items[itemID]?.partial ?? ""
+        if !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try replace(itemID: itemID, text: existing, isFinal: true)
+        } else {
+            try replace(itemID: itemID, text: text ?? "", isFinal: true)
+        }
+    }
+
     mutating func complete(itemID: String, text: String) throws {
         try ensureItem(itemID)
         if let existing = items[itemID]?.final, existing != text { throw RealtimeTranscriptionError.invalidEvent }

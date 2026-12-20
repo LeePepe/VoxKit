@@ -43,12 +43,44 @@ enum RealtimeLanguageResolver {
         guard !primary.isEmpty, primary != "auto", primary != "und" else { return nil }
         return primary
     }
+    /// Maps regional BCP-47 tags to Volcengine SAUC accepted locale codes (e.g. `zh-Hans` -> `zh-CN`).
+    /// Returns `nil` for auto-detect / code-switching (`nil`, empty, whitespace, or `"auto"`).
+    static func normalizedForVolcengine(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.lowercased() != "auto" else {
+            return nil
+        }
+        let normalizedTag = trimmed.replacingOccurrences(of: "_", with: "-")
+        let lower = normalizedTag.lowercased()
+        switch lower {
+        case "zh", "zh-hans", "zh-hans-cn", "zh-cn", "zh-sg", "zh-hans-sg":
+            return "zh-CN"
+        case "zh-hant", "zh-hant-tw", "zh-tw":
+            return "zh-TW"
+        case "zh-hant-hk", "zh-hk", "zh-yue":
+            return "zh-HK"
+        case "en", "en-us":
+            return "en-US"
+        case "en-gb":
+            return "en-GB"
+        case "ja", "ja-jp":
+            return "ja-JP"
+        case "ko", "ko-kr":
+            return "ko-KR"
+        case "und":
+            return nil
+        default:
+            return normalizedTag
+        }
+    }
 }
 
 /// Public protocol constants and header builder for Volcengine Seed-ASR SAUC v3 WebSocket connections.
 /// Never stores or logs secret credentials.
 public enum VolcengineSAUCConfiguration: Sendable {
-    public static let defaultEndpoint = URL(string: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel")!
+    public static let defaultEndpoint = URL(string: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async")!
+    public static let legacyBigmodelEndpoint = URL(string: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel")!
     public static let defaultResourceID = "volc.bigasr.sauc.duration"
 
     public static func headers(
@@ -74,6 +106,9 @@ public enum RealtimeWireFrame: Sendable, Equatable {
 public protocol RealtimeProtocolAdapter: Sendable {
     var providerID: ASRProviderID { get }
     var targetSampleRate: Int { get }
+    /// Whether the session must wait for an explicit `.ready` event from the server before streaming audio.
+    /// OpenAI/Azure require `session.updated`; Volcengine SAUC v3 allows immediate audio streaming after the full-client request.
+    var awaitsServerReady: Bool { get }
     func openFrames(language: String, hints: RealtimeProviderHints) throws -> [RealtimeWireFrame]
     func audioFrame(_ pcm16: Data) -> RealtimeWireFrame
     func audioFrame(_ pcm16: Data, sequence: UInt64) -> RealtimeWireFrame
@@ -83,6 +118,8 @@ public protocol RealtimeProtocolAdapter: Sendable {
 }
 
 public extension RealtimeProtocolAdapter {
+    var awaitsServerReady: Bool { true }
+
     func audioFrame(_ pcm16: Data, sequence: UInt64) -> RealtimeWireFrame { audioFrame(pcm16) }
 
     /// Generic providers must return an explicit sequence on an acknowledgement
@@ -97,11 +134,14 @@ public struct RealtimeProtocolEvent: Sendable, Equatable {
     public let itemID: String?
     public let sequence: UInt64?
     public let hasInvalidSequence: Bool
+    /// When `true`, `text` is a full replacement snapshot for the current session/utterance rather than an incremental delta to append.
+    public let isReplacement: Bool
 
     public init(kind: Kind, text: String? = nil, itemID: String? = nil, sequence: UInt64? = nil,
-                hasInvalidSequence: Bool = false) {
+                hasInvalidSequence: Bool = false, isReplacement: Bool = false) {
         self.kind = kind; self.text = text; self.itemID = itemID; self.sequence = sequence
         self.hasInvalidSequence = hasInvalidSequence
+        self.isReplacement = isReplacement
     }
 }
 
@@ -194,16 +234,48 @@ public struct OpenAIRealtimeAdapter: RealtimeProtocolAdapter {
     public func parse(_ frame: Data) throws -> RealtimeProtocolEvent? { try parseOpenAI(frame) }
 }
 
-public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter {
+public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public let providerID = ASRProviderID.volcengineSeedASR
     public let targetSampleRate = 16_000
+    public let awaitsServerReady = false
     public let appKey: String
     public let accessToken: String
     public let useGzip: Bool
+    public let autoDetectLanguage: Bool
+    public let defaultHotwords: [String]
+    public let defaultBoostingTableName: String?
+
+    public var description: String {
+        "VolcengineSeedASRAdapter(targetSampleRate: \(targetSampleRate), useGzip: \(useGzip), autoDetectLanguage: \(autoDetectLanguage))"
+    }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror {
+        Mirror(self, children: [
+            "providerID": providerID,
+            "targetSampleRate": targetSampleRate,
+            "useGzip": useGzip,
+            "autoDetectLanguage": autoDetectLanguage
+        ])
+    }
 
     public init(appKey: String, accessToken: String, useGzip: Bool = true) {
-        self.appKey = appKey; self.accessToken = accessToken; self.useGzip = useGzip
+        self.appKey = appKey
+        self.accessToken = accessToken
+        self.useGzip = useGzip
+        self.autoDetectLanguage = false
+        self.defaultHotwords = []
+        self.defaultBoostingTableName = nil
     }
+
+    public init(configuration: VolcengineRealtimeTranscriptionConfig) {
+        self.appKey = configuration.appID.rawValue
+        self.accessToken = configuration.accessToken.rawValue
+        self.useGzip = configuration.useGzip
+        self.autoDetectLanguage = configuration.autoDetectLanguage
+        self.defaultHotwords = configuration.hotwords
+        self.defaultBoostingTableName = configuration.boostingTableName
+    }
+
     public func openFrames(language: String, hints: RealtimeProviderHints = .init()) throws -> [RealtimeWireFrame] {
         try openFrames(language: Optional(language), hints: hints)
     }
@@ -213,14 +285,17 @@ public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter {
             "model_name": "bigmodel",
             "enable_itn": true,
             "enable_punc": true,
-            "result_type": "single"
+            "show_utterances": true,
+            "result_type": "full"
         ]
         var corpus: [String: Any] = [:]
-        if let tableName = hints.boostingTableName?.trimmingCharacters(in: .whitespacesAndNewlines),
+        let rawTable = hints.boostingTableName ?? defaultBoostingTableName
+        if let tableName = rawTable?.trimmingCharacters(in: .whitespacesAndNewlines),
            !tableName.isEmpty {
             corpus["boosting_table_name"] = tableName
         }
-        let words = DefaultAppleSpeechRequestFactory.normalizedHotwords(hints.hotwords)
+        let effectiveHotwords = hints.hotwords.isEmpty ? defaultHotwords : hints.hotwords
+        let words = DefaultAppleSpeechRequestFactory.normalizedHotwords(effectiveHotwords)
         let trimmedContext = hints.recentContext?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !words.isEmpty {
             var contextObject: [String: Any] = [
@@ -246,7 +321,8 @@ public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter {
             "bits": 16,
             "channel": 1
         ]
-        if let resolvedLanguage = RealtimeLanguageResolver.normalized(language, iso639Only: false) {
+        if !autoDetectLanguage,
+           let resolvedLanguage = RealtimeLanguageResolver.normalizedForVolcengine(language) {
             audioObj["language"] = resolvedLanguage
         }
         let json = try jsonData([
@@ -337,36 +413,74 @@ public struct VolcengineSeedASRAdapter: RealtimeProtocolAdapter {
             guard let event = try parseGeneric(data) else { return nil }
             let kind: RealtimeProtocolEvent.Kind = (isLastPacket && (event.kind == .partial || event.kind == .final)) ? .completed : event.kind
             let seq = event.sequence ?? envelopeSequence
-            if kind != event.kind || seq != event.sequence {
-                return .init(
-                    kind: kind,
-                    text: event.text,
-                    itemID: event.itemID,
-                    sequence: seq,
-                    hasInvalidSequence: event.hasInvalidSequence
-                )
-            }
-            return event
+            return .init(
+                kind: kind,
+                text: event.text,
+                itemID: event.itemID,
+                sequence: seq,
+                hasInvalidSequence: event.hasInvalidSequence,
+                isReplacement: true
+            )
         }
         guard let result = object["result"] as? [String: Any] else {
             throw RealtimeAdapterError.invalidFrame
         }
-        let text = result["text"] as? String
         let utterances = result["utterances"] as? [[String: Any]] ?? []
+        let resolvedText = resolvedVolcengineText(result: result, utterances: utterances)
         let hasDefinite = isLastPacket || utterances.contains { ($0["definite"] as? Bool) == true }
         let parsedSeq = sequence(object)
         let effectiveSeq = parsedSeq.value ?? envelopeSequence
         let itemID = stableItemID(object)
         if isLastPacket {
-            return .init(kind: .completed, text: text, itemID: itemID, sequence: effectiveSeq, hasInvalidSequence: parsedSeq.invalid)
+            return .init(
+                kind: .completed,
+                text: resolvedText,
+                itemID: itemID,
+                sequence: effectiveSeq,
+                hasInvalidSequence: parsedSeq.invalid,
+                isReplacement: true
+            )
         }
         if hasDefinite {
-            return .init(kind: .final, text: text, itemID: itemID, sequence: effectiveSeq, hasInvalidSequence: parsedSeq.invalid)
+            return .init(
+                kind: .final,
+                text: resolvedText,
+                itemID: itemID,
+                sequence: effectiveSeq,
+                hasInvalidSequence: parsedSeq.invalid,
+                isReplacement: true
+            )
         }
-        if let text, !text.isEmpty {
-            return .init(kind: .partial, text: text, itemID: itemID, sequence: effectiveSeq, hasInvalidSequence: parsedSeq.invalid)
+        if let resolvedText, !resolvedText.isEmpty {
+            return .init(
+                kind: .partial,
+                text: resolvedText,
+                itemID: itemID,
+                sequence: effectiveSeq,
+                hasInvalidSequence: parsedSeq.invalid,
+                isReplacement: true
+            )
         }
-        return .init(kind: .ready, itemID: itemID, sequence: effectiveSeq, hasInvalidSequence: parsedSeq.invalid)
+        return .init(
+            kind: .ready,
+            itemID: itemID,
+            sequence: effectiveSeq,
+            hasInvalidSequence: parsedSeq.invalid,
+            isReplacement: true
+        )
+    }
+
+    private func resolvedVolcengineText(result: [String: Any], utterances: [[String: Any]]) -> String? {
+        if let text = result["text"] as? String {
+            if !text.isEmpty || utterances.isEmpty {
+                return text
+            }
+        }
+        let utteranceTexts = utterances.compactMap { $0["text"] as? String }.filter { !$0.isEmpty }
+        if !utteranceTexts.isEmpty {
+            return utteranceTexts.joined()
+        }
+        return result["text"] as? String
     }
 
     private func saucPacket(messageType: UInt8, flags: UInt8, serialization: UInt8, compression: UInt8, payload: Data) -> Data {

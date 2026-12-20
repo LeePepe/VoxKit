@@ -8,6 +8,7 @@ public struct WorkflowExecutionConfiguration: Sendable {
     public let azureFoundryConfig: LLMProviderConfig?
     public let whisperConfig: AzureWhisperConfig?
     public let realtimeConfig: AzureRealtimeTranscriptionConfig?
+    public let volcengineRealtimeConfig: VolcengineRealtimeTranscriptionConfig?
     public let hintsProvider: any RecognitionHintsProviding
     public let logger: any VoxLogger
     public let telemetry: any VoxTelemetry
@@ -18,12 +19,14 @@ public struct WorkflowExecutionConfiguration: Sendable {
 
     public init(azureFoundryConfig: LLMProviderConfig? = nil, whisperConfig: AzureWhisperConfig? = nil,
                 realtimeConfig: AzureRealtimeTranscriptionConfig? = nil,
+                volcengineRealtimeConfig: VolcengineRealtimeTranscriptionConfig? = nil,
                 hintsProvider: any RecognitionHintsProviding = StaticRecognitionHintsProvider(),
                 logger: any VoxLogger = NoopVoxLogger(), telemetry: any VoxTelemetry = NoopVoxTelemetry(),
                 storageLocations: VoxStorageLocations? = nil) {
         self.azureFoundryConfig = azureFoundryConfig
         self.whisperConfig = whisperConfig
         self.realtimeConfig = realtimeConfig
+        self.volcengineRealtimeConfig = volcengineRealtimeConfig
         self.hintsProvider = hintsProvider
         self.logger = logger
         self.telemetry = telemetry
@@ -42,6 +45,7 @@ public struct WorkflowExecutionConfiguration: Sendable {
         azureFoundryConfig = nil
         whisperConfig = nil
         realtimeConfig = nil
+        volcengineRealtimeConfig = nil
         self.hintsProvider = hintsProvider
         storageLocations = nil
         self.providers = providers
@@ -72,6 +76,11 @@ public struct WorkflowExecutionConfiguration: Sendable {
             guard let whisperConfig, let realtimeConfig else { throw WorkflowRuntimeError.nodeFailed }
             return HybridWhisperTranscriber(whisperConfig: whisperConfig, realtimeConfig: realtimeConfig,
                                            logger: logger, hintsProvider: hintsProvider, storageLocations: storageLocations)
+        case .speechVolcengineRealtime:
+            guard let volcengineRealtimeConfig else { throw WorkflowRuntimeError.nodeFailed }
+            return VolcengineHybridTranscriber(config: volcengineRealtimeConfig, logger: logger,
+                                               merger: merger, hintsProvider: hintsProvider,
+                                               storageLocations: storageLocations)
         default: throw WorkflowRuntimeError.nodeFailed
         }
     }

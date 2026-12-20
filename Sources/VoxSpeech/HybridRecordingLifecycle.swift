@@ -96,9 +96,10 @@ final class HybridRecordingLifecycle: Sendable {
         waiters.forEach { $0.resume() }
     }
 
-    func receiveApple(_ text: String, id: UUID, retainText: Bool = true) -> Bool {
+    func receiveApple(_ text: String, id: UUID, retainText: Bool = true, allowDuringFinishing: Bool = false) -> Bool {
         state.withLock { state in
-            guard state.session?.id == id, state.phase == .starting || state.phase == .recording,
+            let validPhase = state.phase == .starting || state.phase == .recording || (allowDuringFinishing && state.phase == .finishing)
+            guard state.session?.id == id, validPhase,
                   state.session?.release?.hasRecognizedSpeech != false else { return false }
             if retainText, !text.isEmpty { state.session?.appleText = text }
             if state.session?.release == nil, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -108,11 +109,15 @@ final class HybridRecordingLifecycle: Sendable {
         }
     }
 
-    func receiveCloud(_ text: String, id: UUID) -> Bool {
+    func receiveCloud(_ text: String, id: UUID, countsAsRecognizedSpeech: Bool = false) -> Bool {
         state.withLock { state in
             guard state.session?.id == id, state.phase == .recording || state.phase == .finishing,
                   state.session?.release?.hasRecognizedSpeech != false else { return false }
             state.session?.cloudText = text
+            if countsAsRecognizedSpeech, state.session?.release == nil,
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                state.session?.hasRecognizedSpeech = true
+            }
             return true
         }
     }

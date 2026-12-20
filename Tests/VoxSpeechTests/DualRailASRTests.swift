@@ -625,7 +625,7 @@ final class DualRailASRTests: XCTestCase {
         rawFrame.append(payload)
         XCTAssertEqual(
             try adapter.parse(rawFrame),
-            RealtimeProtocolEvent(kind: .final, text: "二进制帧成功", itemID: "default", sequence: 1)
+            RealtimeProtocolEvent(kind: .final, text: "二进制帧成功", itemID: "default", sequence: 1, isReplacement: true)
         )
 
         // Terminal frame with flags == 0x2 (last packet, NO 4-byte sequence field)
@@ -636,7 +636,7 @@ final class DualRailASRTests: XCTestCase {
         terminalNoSeq.append(partialPayload)
         XCTAssertEqual(
             try adapter.parse(terminalNoSeq),
-            RealtimeProtocolEvent(kind: .completed, text: "终帧文本", itemID: "default")
+            RealtimeProtocolEvent(kind: .completed, text: "终帧文本", itemID: "default", isReplacement: true)
         )
 
         // Terminal frame with generic typed partial payload -> promoted to .completed
@@ -647,7 +647,7 @@ final class DualRailASRTests: XCTestCase {
         genericTerminal.append(genericPartial)
         XCTAssertEqual(
             try adapter.parse(genericTerminal),
-            RealtimeProtocolEvent(kind: .completed, text: "泛型终帧", itemID: "default")
+            RealtimeProtocolEvent(kind: .completed, text: "泛型终帧", itemID: "default", isReplacement: true)
         )
 
         let gzipped = makeStoredGzip(payload)
@@ -657,7 +657,7 @@ final class DualRailASRTests: XCTestCase {
         gzFrame.append(gzipped)
         XCTAssertEqual(
             try adapter.parse(gzFrame),
-            RealtimeProtocolEvent(kind: .final, text: "二进制帧成功", itemID: "default")
+            RealtimeProtocolEvent(kind: .final, text: "二进制帧成功", itemID: "default", isReplacement: true)
         )
 
         var errFrame = Data([0x11, 0xF0, 0x10, 0x00])

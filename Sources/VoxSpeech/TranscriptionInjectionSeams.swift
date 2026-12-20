@@ -151,7 +151,7 @@ struct RealtimePipelineAdapter: RealtimePipelining, Sendable {
     var hasMinimumAudio: Bool { pipeline.hasMinimumAudio }
 
     func start(language: Locale) async {
-        pipeline.start(language: language.language.languageCode?.identifier ?? "zh")
+        pipeline.start(language: language.identifier)
     }
 
     func append(_ buffer: AVAudioPCMBuffer) {
