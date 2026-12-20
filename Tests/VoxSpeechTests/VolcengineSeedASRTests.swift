@@ -288,10 +288,13 @@ final class VolcengineSeedASRTests: XCTestCase {
         XCTAssertNil(audioObj["language"])
     }
 
-    func testVolcengineHybridTranscriberFallsBackToAppleSpeechOnErrorFrame0xF() async throws {
+    func testVolcengineHybridTranscriberFallsBackToAppleSpeechOnErrorFrame0xFAndAwaitsFinalUpdate() async throws {
         let transport = MockSAUCTransport(behavior: .serverErrorFrame0xF)
         let recorder = MockAudioSource()
-        let recognizer = MockSpeechRecognizer(emitOnStart: "苹果本地兜底文本")
+        let recognizer = MockSpeechRecognizer(
+            emitOnStart: "苹果本地兜底",
+            emitFinalAfterStop: "苹果本地兜底完整终稿。"
+        )
         let auth = MockSpeechAuth(authorized: true)
         let config = try VolcengineRealtimeTranscriptionConfig(
             appID: "synthetic-app",
@@ -306,6 +309,7 @@ final class VolcengineSeedASRTests: XCTestCase {
             speechRecognizer: recognizer,
             speechAuthorizationProvider: auth,
             transportFactory: { transport },
+            appleFallbackGracePeriod: .milliseconds(500),
             storageLocations: testStorageLocations
         )
 
@@ -323,10 +327,14 @@ final class VolcengineSeedASRTests: XCTestCase {
             recorder.emit(makePCMBuffer(rate: 48_000, channels: 2, frames: 1000))
         }
         await transport.waitForOpenFrame()
-        await session.stop()
+        let stopTask = Task { await session.stop() }
+        await recorder.waitForStop()
+        // Deliver Apple Speech's late final update after microphone capture ended
+        recognizer.deliverLateFinal()
+        await stopTask.value
         try await consumer.value
 
-        XCTAssertEqual(finals.withLock { $0 }, ["苹果本地兜底文本"])
+        XCTAssertEqual(finals.withLock { $0 }, ["苹果本地兜底完整终稿。"])
     }
 
     func testVolcengineHybridTranscriberWorksWithoutAppleSpeechFallback() async throws {
@@ -440,7 +448,8 @@ final class VolcengineSeedASRTests: XCTestCase {
 
     private func decodeOpenFrameJSON(_ frame: RealtimeWireFrame) throws -> [String: Any] {
         guard case .binary(let packet) = frame else {
-            throw XCTSkip("Expected binary frame")
+            XCTFail("Expected binary frame")
+            throw RealtimeAdapterError.invalidFrame
         }
         let jsonData = Data(packet.dropFirst(8))
         return try XCTUnwrap(JSONSerialization.jsonObject(with: jsonData) as? [String: Any])
@@ -590,19 +599,21 @@ private struct MockSpeechAuth: SpeechAuthorizationProviding {
     var speechAuthorizationStatus: SFSpeechRecognizerAuthorizationStatus { authorized ? .authorized : .denied }
 }
 
-private final class MockSpeechTask: SpeechRecognitionTasking, Sendable {
-    func finish() {}
-    func cancel() {}
-}
-
 private final class MockSpeechRecognizer: SpeechRecognizing, Sendable {
+    private struct CallbackState: Sendable {
+        var handler: (@Sendable (RecognitionUpdate) -> Void)?
+        var cancelled = false
+    }
     private let available: Bool
     private let emitOnStart: String?
+    private let emitFinalAfterStop: String?
     private let captured = Mutex<[[String]]>([])
+    private let callbackState = Mutex(CallbackState())
 
-    init(available: Bool = true, emitOnStart: String? = nil) {
+    init(available: Bool = true, emitOnStart: String? = nil, emitFinalAfterStop: String? = nil) {
         self.available = available
         self.emitOnStart = emitOnStart
+        self.emitFinalAfterStop = emitFinalAfterStop
     }
 
     var isAvailable: Bool { available }
@@ -612,11 +623,27 @@ private final class MockSpeechRecognizer: SpeechRecognizing, Sendable {
     func recognitionTask(locale: Locale, request: SFSpeechAudioBufferRecognitionRequest,
                          handler: @escaping @Sendable (RecognitionUpdate) -> Void) throws -> any SpeechRecognitionTasking {
         captured.withLock { $0.append(request.contextualStrings) }
+        callbackState.withLock { $0.handler = handler; $0.cancelled = false }
         if let emitOnStart {
             handler(RecognitionUpdate(text: emitOnStart, isFinal: false))
         }
-        return MockSpeechTask()
+        return MockSpeechTask(onCancel: { [weak self] in
+            self?.callbackState.withLock { $0.cancelled = true }
+        })
     }
+
+    func deliverLateFinal() {
+        let (handler, cancelled) = callbackState.withLock { ($0.handler, $0.cancelled) }
+        guard !cancelled, let emitFinalAfterStop else { return }
+        handler?(RecognitionUpdate(text: emitFinalAfterStop, isFinal: true))
+    }
+}
+
+private final class MockSpeechTask: SpeechRecognitionTasking, Sendable {
+    private let onCancel: @Sendable () -> Void
+    init(onCancel: @escaping @Sendable () -> Void = {}) { self.onCancel = onCancel }
+    func finish() {}
+    func cancel() { onCancel() }
 }
 
 private final class MockAudioSource: AudioBufferSource, @unchecked Sendable { // Sendable: test double guards handler and state with NSLock.
@@ -626,6 +653,8 @@ private final class MockAudioSource: AudioBufferSource, @unchecked Sendable { //
     private struct State: Sendable {
         var captureState: AudioCaptureState = .idle
         var handler: BufferCallbackBox?
+        var stopped = false
+        var stopWaiters: [CheckedContinuation<Void, Never>] = []
     }
     private let stateBox = Mutex(State())
     var state: AudioCaptureState { stateBox.withLock { $0.captureState } }
@@ -634,15 +663,26 @@ private final class MockAudioSource: AudioBufferSource, @unchecked Sendable { //
     func audioLevels() -> AsyncStream<Float> { AsyncStream { $0.finish() } }
     func captureStates() -> AsyncStream<AudioCaptureState> { AsyncStream { $0.finish() } }
 
+    func waitForStop() async {
+        await withCheckedContinuation { continuation in
+            let alreadyStopped = stateBox.withLock { state -> Bool in
+                if state.stopped { return true }
+                state.stopWaiters.append(continuation)
+                return false
+            }
+            if alreadyStopped { continuation.resume() }
+        }
+    }
+
     func start(bufferHandler: ((AVAudioPCMBuffer) -> Void)?) async throws {
         let box = bufferHandler.map(BufferCallbackBox.init)
-        stateBox.withLock { $0.captureState = .recording; $0.handler = box }
+        stateBox.withLock { $0.captureState = .recording; $0.handler = box; $0.stopped = false }
     }
 
     func startIfAllowed(shouldStart: @escaping @Sendable () -> Bool, bufferHandler: ((AVAudioPCMBuffer) -> Void)?) async throws {
         guard shouldStart() else { throw CancellationError() }
         let box = bufferHandler.map(BufferCallbackBox.init)
-        stateBox.withLock { $0.captureState = .recording; $0.handler = box }
+        stateBox.withLock { $0.captureState = .recording; $0.handler = box; $0.stopped = false }
     }
 
     func emit(_ buffer: AVAudioPCMBuffer) {
@@ -654,7 +694,15 @@ private final class MockAudioSource: AudioBufferSource, @unchecked Sendable { //
     func resume() { stateBox.withLock { $0.captureState = .recording } }
 
     func stop() -> URL? {
-        stateBox.withLock { $0.captureState = .idle; $0.handler = nil }
+        let waiters = stateBox.withLock { state -> [CheckedContinuation<Void, Never>] in
+            state.captureState = .idle
+            state.handler = nil
+            state.stopped = true
+            let w = state.stopWaiters
+            state.stopWaiters.removeAll()
+            return w
+        }
+        waiters.forEach { $0.resume() }
         return testStorageLocations.temporaryAudio.appendingPathComponent("mock-volc-\(UUID().uuidString).wav")
     }
 }

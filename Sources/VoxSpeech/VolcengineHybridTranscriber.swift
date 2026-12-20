@@ -23,6 +23,8 @@ public final class VolcengineHybridTranscriber: NSObject, @unchecked Sendable { 
     private struct State: @unchecked Sendable { // Sendable: Apple Speech request/task callback references are guarded by stateMutex.
         var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
         var recognitionTask: (any SpeechRecognitionTasking)?
+        var appleFinalWaiter: CheckedContinuation<Void, Never>?
+        var appleFinalReceived = false
     }
     private let stateMutex = Mutex(State())
     private struct RelayBindingState: Sendable { var relayID: UUID? }
@@ -48,6 +50,7 @@ public final class VolcengineHybridTranscriber: NSObject, @unchecked Sendable { 
     private let logger: any VoxLogger
     private let hintsProvider: any RecognitionHintsProviding
     private let recording = HybridRecordingLifecycle()
+    private let appleFallbackGracePeriod: Duration
 
     /// 可选的 LLM 合并器；当开启 Apple Speech 预览且配置了合并器时，可与云端结果合并。
     public let merger: (any TranscriptionMerger)?
@@ -72,6 +75,7 @@ public final class VolcengineHybridTranscriber: NSObject, @unchecked Sendable { 
         self.speechAuthorizationProvider = SystemSpeechAuthorizationProvider()
         self.transportFactory = { DefaultRealtimeTranscriptionTransport() }
         self.sessionTimeout = .seconds(8)
+        self.appleFallbackGracePeriod = .milliseconds(800)
         self.logger = logger
         self.hintsProvider = StaticRecognitionHintsProvider(hotwords: initialWords)
         self.merger = merger
@@ -94,6 +98,7 @@ public final class VolcengineHybridTranscriber: NSObject, @unchecked Sendable { 
         self.speechAuthorizationProvider = SystemSpeechAuthorizationProvider()
         self.transportFactory = { DefaultRealtimeTranscriptionTransport() }
         self.sessionTimeout = .seconds(8)
+        self.appleFallbackGracePeriod = .milliseconds(800)
         self.logger = logger
         self.hintsProvider = StaticRecognitionHintsProvider(hints: recognitionHints)
         self.merger = merger
@@ -116,6 +121,7 @@ public final class VolcengineHybridTranscriber: NSObject, @unchecked Sendable { 
         self.speechAuthorizationProvider = SystemSpeechAuthorizationProvider()
         self.transportFactory = { DefaultRealtimeTranscriptionTransport() }
         self.sessionTimeout = .seconds(8)
+        self.appleFallbackGracePeriod = .milliseconds(800)
         self.logger = logger
         self.hintsProvider = hintsProvider
         self.merger = merger
@@ -132,6 +138,7 @@ public final class VolcengineHybridTranscriber: NSObject, @unchecked Sendable { 
         speechAuthorizationProvider: any SpeechAuthorizationProviding,
         transportFactory: @escaping @Sendable () -> any RealtimeTranscriptionTransport,
         sessionTimeout: Duration = .seconds(8),
+        appleFallbackGracePeriod: Duration = .milliseconds(800),
         logger: any VoxLogger = NoopVoxLogger(),
         merger: (any TranscriptionMerger)? = nil,
         hintsProvider: any RecognitionHintsProviding = StaticRecognitionHintsProvider(),
@@ -145,6 +152,7 @@ public final class VolcengineHybridTranscriber: NSObject, @unchecked Sendable { 
         self.speechAuthorizationProvider = speechAuthorizationProvider
         self.transportFactory = transportFactory
         self.sessionTimeout = sessionTimeout
+        self.appleFallbackGracePeriod = appleFallbackGracePeriod
         self.logger = logger
         self.hintsProvider = hintsProvider
         self.merger = merger
@@ -312,6 +320,10 @@ extension VolcengineHybridTranscriber: SpeechAvailabilityProviding, SessionDrivi
 
     private func startAppleTask(request: SFSpeechAudioBufferRecognitionRequest,
                                 language: Locale, id: UUID) throws {
+        stateMutex.withLock {
+            $0.appleFinalReceived = false
+            $0.appleFinalWaiter = nil
+        }
         recognitionTask = try speechRecognizerProvider.recognitionTask(locale: language, request: request) { [weak self] update in
             guard let self else { return }
             if let text = update.text {
@@ -329,11 +341,60 @@ extension VolcengineHybridTranscriber: SpeechAvailabilityProviding, SessionDrivi
             if let recognitionError = update.error {
                 self.logger.error("Apple Speech failed", fields: [.int("error_code", (recognitionError as NSError).code)])
             }
+            if update.isFinal || update.error != nil {
+                self.signalAppleFinalized()
+            }
         }
     }
 
+    private func signalAppleFinalized() {
+        let waiter = stateMutex.withLock { state -> CheckedContinuation<Void, Never>? in
+            state.appleFinalReceived = true
+            let waiter = state.appleFinalWaiter
+            state.appleFinalWaiter = nil
+            return waiter
+        }
+        waiter?.resume()
+    }
+
+    private func awaitAppleFinalization() async {
+        let hasActiveTask = stateMutex.withLock { $0.recognitionTask != nil && !$0.appleFinalReceived }
+        guard hasActiveTask else { return }
+
+        let grace = appleFallbackGracePeriod
+        let timeoutTask = Task { [weak self] in
+            do { try await Task.sleep(for: grace) } catch { return }
+            self?.signalAppleFinalized()
+        }
+        defer { timeoutTask.cancel() }
+
+        await withCheckedContinuation { continuation in
+            let alreadyDone = stateMutex.withLock { state -> Bool in
+                if state.appleFinalReceived || state.recognitionTask == nil {
+                    return true
+                }
+                state.appleFinalWaiter = continuation
+                return false
+            }
+            if alreadyDone { continuation.resume() }
+        }
+    }
+
+    private func finishAppleTask() {
+        let (task, waiter) = stateMutex.withLock { state -> ((any SpeechRecognitionTasking)?, CheckedContinuation<Void, Never>?) in
+            let task = state.recognitionTask
+            let waiter = state.appleFinalWaiter
+            state.recognitionRequest = nil
+            state.recognitionTask = nil
+            state.appleFinalWaiter = nil
+            return (task, waiter)
+        }
+        waiter?.resume()
+        task?.cancel()
+    }
+
     private func receiveAppleResult(_ result: TranscriptionResult, id: UUID) {
-        guard recording.receiveApple(result.text, id: id) else { return }
+        guard recording.receiveApple(result.text, id: id, allowDuringFinishing: true) else { return }
         sessionRelay.send(.partial(result))
     }
 
@@ -378,13 +439,16 @@ extension VolcengineHybridTranscriber: SpeechAvailabilityProviding, SessionDrivi
     }
 
     private func finishRecording(_ snapshot: HybridRecordingLifecycle.Session) async {
-        defer { recording.complete(snapshot.id) }
+        defer {
+            finishAppleTask()
+            recording.complete(snapshot.id)
+        }
+        let fileURL = await stopMicrophoneOnly()
         recognitionRequest?.endAudio()
-        let fileURL = await stopCapture()
-        let appleSpeechText = snapshot.appleText
 
         guard snapshot.shouldFinalize else {
             await snapshot.realtime?.cancel()
+            finishAppleTask()
             logger.info("No speech or minimum audio captured → skipping Volcengine finalize")
             try? await removeAudio(fileURL)
             return
@@ -403,6 +467,8 @@ extension VolcengineHybridTranscriber: SpeechAvailabilityProviding, SessionDrivi
                 .int("text_length", cloudText.count)
             ])
 
+            let appleSpeechText = recording.session(snapshot.id)?.appleText ?? snapshot.appleText
+            finishAppleTask()
             let useMerger = merger != nil && !appleSpeechText.isEmpty && appleSpeechText != cloudText
             let finalText = await mergedTranscription(
                 appleSpeech: appleSpeechText,
@@ -419,19 +485,26 @@ extension VolcengineHybridTranscriber: SpeechAvailabilityProviding, SessionDrivi
         } catch {
             if isASRCancellation(error) {
                 await snapshot.realtime?.cancel()
+                finishAppleTask()
                 sessionRelay.finish(throwing: CancellationError())
                 try? await removeAudio(fileURL)
                 return
             }
 
-            let trimmedApple = appleSpeechText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if enableAppleSpeechFallback {
+                await awaitAppleFinalization()
+            }
+            let latestAppleText = recording.session(snapshot.id)?.appleText ?? snapshot.appleText
+            finishAppleTask()
+
+            let trimmedApple = latestAppleText.trimmingCharacters(in: .whitespacesAndNewlines)
             if enableAppleSpeechFallback && !trimmedApple.isEmpty {
                 logger.warning("Volcengine Seed-ASR failed; falling back to Apple Speech", fields: [
                     .label("provider", .provider("volcengine")),
                     .label("path", .source("apple_fallback"))
                 ])
                 let result = TranscriptionResult(
-                    text: appleSpeechText, type: .final,
+                    text: latestAppleText, type: .final,
                     confidence: nil, timestamp: Date(), locale: snapshot.locale
                 )
                 sessionRelay.send(.partial(result))
@@ -445,6 +518,15 @@ extension VolcengineHybridTranscriber: SpeechAvailabilityProviding, SessionDrivi
         }
 
         try? await removeAudio(fileURL)
+    }
+
+    private func stopMicrophoneOnly() async -> URL? {
+        await MainActor.run {
+            let url = self.recorder.stop()
+            self.captureStateSubject.send(.idle)
+            self.sessionRelay.send(.state(.idle))
+            return url
+        }
     }
 
     private func stopCapture() async -> URL? {
@@ -466,9 +548,7 @@ extension VolcengineHybridTranscriber: SpeechAvailabilityProviding, SessionDrivi
     @discardableResult
     private func stopRecorder() -> URL? {
         let url = recorder.stop()
-        recognitionRequest = nil
-        recognitionTask?.cancel()
-        recognitionTask = nil
+        finishAppleTask()
         captureStateSubject.send(.idle)
         sessionRelay.send(.state(.idle))
         return url
