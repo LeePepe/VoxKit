@@ -22,7 +22,22 @@ public final class OpenAICompatibleLLMProvider: LLMProvider, Sendable {
 
     private let logger: any VoxLogger
     private let session: URLSession
+    private let redirectDelegate = RedirectBlockingDelegate()
     private let activeTasks = Mutex<[UUID: Task<Void, Never>]>([:])
+
+    private final class RedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            // Reject all redirects so POST bodies and Authorization headers can never be
+            // forwarded across schemes/hosts (e.g., loopback HTTP -> remote plaintext HTTP).
+            completionHandler(nil)
+        }
+    }
 
     public init(
         config: OpenAICompatibleLLMConfig,
@@ -99,6 +114,7 @@ public final class OpenAICompatibleLLMProvider: LLMProvider, Sendable {
 
         let taskID = UUID()
         let session = self.session
+        let redirectDelegate = self.redirectDelegate
         let logger = self.logger
 
         return AsyncThrowingStream { continuation in
@@ -108,7 +124,11 @@ public final class OpenAICompatibleLLMProvider: LLMProvider, Sendable {
                 }
                 do {
                     try Task.checkCancellation()
-                    let (bytes, response) = try await Self.performBytes(session: session, request: request)
+                    let (bytes, response) = try await Self.performBytes(
+                        session: session,
+                        request: request,
+                        delegate: redirectDelegate
+                    )
                     try Task.checkCancellation()
 
                     guard let http = response as? HTTPURLResponse else {
@@ -121,6 +141,7 @@ public final class OpenAICompatibleLLMProvider: LLMProvider, Sendable {
                     var thinkFilter = ThinkTagStreamFilter()
                     var emittedAny = false
                     var sawDone = false
+                    var sawStopFinishReason = false
 
                     for try await rawLine in bytes.lines {
                         try Task.checkCancellation()
@@ -135,25 +156,34 @@ public final class OpenAICompatibleLLMProvider: LLMProvider, Sendable {
                         }
                         guard let data = payload.data(using: .utf8) else { continue }
                         if let chunk = try? JSONDecoder().decode(ChatCompletionStreamChunk.self, from: data),
-                           let choice = chunk.choices.first,
-                           let deltaText = choice.delta?.resolvedText,
-                           !deltaText.isEmpty {
-                            let filtered = thinkFilter.process(deltaText)
-                            if !filtered.isEmpty {
-                                emittedAny = true
-                                continuation.yield(filtered)
+                           let choice = chunk.choices.first {
+                            if let finishReason = choice.finish_reason, !finishReason.isEmpty {
+                                guard finishReason == "stop" else {
+                                    throw VoxKitError.llmResponseInvalid
+                                }
+                                sawStopFinishReason = true
+                            }
+                            if let deltaText = choice.delta?.resolvedText, !deltaText.isEmpty {
+                                let filtered = thinkFilter.process(deltaText)
+                                if !filtered.isEmpty {
+                                    emittedAny = true
+                                    continuation.yield(filtered)
+                                }
                             }
                         }
                     }
 
                     try Task.checkCancellation()
+                    guard sawDone || sawStopFinishReason else {
+                        throw VoxKitError.llmResponseInvalid
+                    }
                     let trailing = thinkFilter.finish()
                     if !trailing.isEmpty {
                         emittedAny = true
                         continuation.yield(trailing)
                     }
 
-                    if !emittedAny && !sawDone {
+                    guard emittedAny else {
                         throw VoxKitError.llmResponseInvalid
                     }
 
@@ -377,7 +407,7 @@ public final class OpenAICompatibleLLMProvider: LLMProvider, Sendable {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, delegate: redirectDelegate)
         } catch {
             throw Self.mapTransportError(error)
         }
@@ -419,15 +449,18 @@ public final class OpenAICompatibleLLMProvider: LLMProvider, Sendable {
 
     private static func performBytes(
         session: URLSession,
-        request: URLRequest
+        request: URLRequest,
+        delegate: any URLSessionTaskDelegate
     ) async throws -> (URLSession.AsyncBytes, URLResponse) {
-        try await session.bytes(for: request)
+        try await session.bytes(for: request, delegate: delegate)
     }
 
     // MARK: - Error Mapping (Privacy-Safe, No Server Body or Secrets)
 
     private static func mapHTTPStatusError(_ statusCode: Int) -> VoxKitError {
         switch statusCode {
+        case 300..<400:
+            return .llmRequestFailed(reason: .reason("redirect_rejected"))
         case 401, 403:
             return .llmInvalidAPIKey
         case 404:

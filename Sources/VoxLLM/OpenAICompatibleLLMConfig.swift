@@ -37,13 +37,13 @@ public struct OpenAICompatibleLLMConfig: Sendable, Equatable, CustomStringConver
     public init(
         baseURL: URL,
         model: String,
-        apiKey: String?,
+        apiKey: String,
         timeoutInterval: TimeInterval = 30,
         maxTokens: Int = 2048,
         temperature: Double = 0.2
     ) {
-        let trimmed = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let credential = (trimmed?.isEmpty == false) ? trimmed.map(Credential.init(rawValue:)) : nil
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let credential = trimmed.isEmpty ? nil : Credential(rawValue: trimmed)
         self.init(
             baseURL: baseURL,
             model: model,

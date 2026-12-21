@@ -12,6 +12,7 @@ final class OpenAICompatibleLLMProviderTests: XCTestCase {
 
     private enum MockBehavior: Sendable {
         case response(HTTPURLResponse, Data)
+        case redirect(statusCode: Int, location: URL)
         case chunks(HTTPURLResponse, [Data], delayNs: UInt64)
         case failure(any Error)
         case hangUntilCancelled
@@ -37,6 +38,18 @@ final class OpenAICompatibleLLMProviderTests: XCTestCase {
                 case .response(let response, let data):
                     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
                     client?.urlProtocol(self, didLoad: data)
+                    client?.urlProtocolDidFinishLoading(self)
+                case .redirect(let statusCode, let location):
+                    let response = HTTPURLResponse(
+                        url: request.url!,
+                        statusCode: statusCode,
+                        httpVersion: nil,
+                        headerFields: ["Location": location.absoluteString]
+                    )!
+                    var redirectedRequest = request
+                    redirectedRequest.url = location
+                    client?.urlProtocol(self, wasRedirectedTo: redirectedRequest, redirectResponse: response)
+                    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
                     client?.urlProtocolDidFinishLoading(self)
                 case .chunks(let response, let chunks, let delayNs):
                     let task = Task<Void, Never> { @Sendable [weak self] in
@@ -417,6 +430,134 @@ final class OpenAICompatibleLLMProviderTests: XCTestCase {
         var trailingBracket = OpenAICompatibleLLMProvider.ThinkTagStreamFilter()
         let emitted2 = trailingBracket.process("x <") + trailingBracket.finish()
         XCTAssertEqual(emitted2, "x <")
+    }
+
+    func testBatchAndStreamingRejectHTTPRedirectsWithoutFollowingDestination() async throws {
+        let visitedURLs = Mutex<[String]>([])
+        MockURLProtocol.handler = { request in
+            let urlString = request.url?.absoluteString ?? ""
+            visitedURLs.withLock { $0.append(urlString) }
+            if urlString.contains("127.0.0.1") {
+                return .redirect(
+                    statusCode: 307,
+                    location: URL(string: "http://example.invalid/v1/chat/completions")!
+                )
+            }
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return .response(response, Data(#"{"choices":[{"finish_reason":"stop","message":{"content":"should not follow"}}]}"#.utf8))
+        }
+
+        let config = OpenAICompatibleLLMConfig(
+            baseURL: URL(string: "http://127.0.0.1:11434")!,
+            model: "qwen3:4b",
+            apiKey: Credential(rawValue: "sk-secret")
+        )
+        let provider = OpenAICompatibleLLMProvider(config: config, session: makeSession())
+
+        do {
+            _ = try await provider.complete(prompt: "PRIVATE_TEXT")
+            XCTFail("Expected batch redirect rejection")
+        } catch let error as VoxKitError {
+            XCTAssertEqual(error, .llmRequestFailed(reason: .reason("redirect_rejected")))
+        }
+
+        do {
+            let stream = try await provider.completeStreaming(prompt: "PRIVATE_TEXT")
+            for try await _ in stream {}
+            XCTFail("Expected streaming redirect rejection")
+        } catch let error as VoxKitError {
+            XCTAssertEqual(error, .llmRequestFailed(reason: .reason("redirect_rejected")))
+        }
+
+        let urls = visitedURLs.withLock { $0 }
+        XCTAssertFalse(urls.contains { $0.contains("example.invalid") })
+    }
+
+    func testStreamingRejectsUnsuccessfulFinishReasonsAndPrematureEOF() async throws {
+        let invalidStreams: [(String, [String])] = [
+            (
+                "length finish_reason",
+                [
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                ]
+            ),
+            (
+                "content_filter finish_reason",
+                [
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                ]
+            ),
+            (
+                "premature EOF without finish_reason or [DONE]",
+                [
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                ]
+            ),
+            (
+                "empty stream with only [DONE]",
+                [
+                    "data: [DONE]\n\n",
+                ]
+            ),
+        ]
+
+        let config = OpenAICompatibleLLMConfig(
+            baseURL: URL(string: "http://127.0.0.1:11434/v1")!,
+            model: "qwen3:4b"
+        )
+        let provider = OpenAICompatibleLLMProvider(config: config, session: makeSession())
+
+        for (label, lines) in invalidStreams {
+            MockURLProtocol.handler = { request in
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "text/event-stream"]
+                )!
+                return .chunks(response, lines.map { Data($0.utf8) }, delayNs: 0)
+            }
+
+            do {
+                let stream = try await provider.completeStreaming(prompt: "hello")
+                for try await _ in stream {}
+                XCTFail("Expected llmResponseInvalid for \(label)")
+            } catch let error as VoxKitError {
+                XCTAssertEqual(error, .llmResponseInvalid, "Unexpected error for \(label)")
+            }
+        }
+    }
+
+    func testStreamingAcceptsStopFinishReasonWithoutDoneSentinel() async throws {
+        MockURLProtocol.handler = { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "text/event-stream"]
+            )!
+            let lines = [
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"。\"},\"finish_reason\":\"stop\"}]}\n\n",
+            ]
+            return .chunks(response, lines.map { Data($0.utf8) }, delayNs: 0)
+        }
+
+        let config = OpenAICompatibleLLMConfig(
+            baseURL: URL(string: "http://127.0.0.1:11434/v1")!,
+            model: "qwen3:4b"
+        )
+        let provider = OpenAICompatibleLLMProvider(config: config, session: makeSession())
+        let stream = try await provider.completeStreaming(prompt: "hello")
+        var collected = ""
+        for try await chunk in stream {
+            collected += chunk
+        }
+        XCTAssertEqual(collected, "你好。")
     }
 
     // MARK: - Error Mapping & Privacy
