@@ -121,7 +121,7 @@ public final class WorkflowRuntime: Sendable {
         configuration.logger.info("开始流式文本优化", fields: [.int("text_length", request.text.count)])
         let nodes = preset.refine.nodes.map { node in
             var params = node.params
-            if [.llmApple, .llmAzure].contains(node.kind) { params["streaming"] = .bool(true) }
+            if [.llmApple, .llmAzure, .llmOpenAICompatible].contains(node.kind) { params["streaming"] = .bool(true) }
             return NodeSpec(id: node.id, kind: node.kind, inputs: node.inputs, params: params,
                             onFailure: node.onFailure, concurrency: node.concurrency)
         }

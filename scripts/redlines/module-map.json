@@ -117,7 +117,9 @@
         "VoxLLM/LLMProvider.swift",
         "VoxLLM/LLMProvider+Structured.swift",
         "VoxLLM/LLMService.swift",
-        "VoxLLM/LLMTranscriptionMerger.swift"
+        "VoxLLM/LLMTranscriptionMerger.swift",
+        "VoxLLM/OpenAICompatibleLLMConfig.swift",
+        "VoxLLM/OpenAICompatibleLLMProvider.swift"
       ]
     },
     "VoxWorkflow": {

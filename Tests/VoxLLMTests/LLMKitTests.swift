@@ -14,8 +14,12 @@ final class LLMKitTests: XCTestCase {
         XCTAssertNotNil(LLMProviderType(rawValue: "azureFoundry"))
     }
 
-    func testProviderTypesAreAppleAndAzureFoundry() {
-        XCTAssertEqual(Set(LLMProviderType.allCases), Set([.appleIntelligence, .azureFoundry]))
+    func testProviderTypesIncludeAppleAzureAndOpenAICompatible() {
+        XCTAssertEqual(
+            Set(LLMProviderType.allCases),
+            Set([.appleIntelligence, .azureFoundry, .openAICompatible])
+        )
+        XCTAssertEqual(LLMProviderType(rawValue: "openAICompatible"), .openAICompatible)
     }
 
     func testAzureFoundryProviderValidateRequiresEndpointAndAPIKey() async {

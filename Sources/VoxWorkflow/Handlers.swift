@@ -25,7 +25,7 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
             return try await analyze(context: context)
         case .refinePrompt: return .prompt(try prompt(context: context))
         case .fastRefinePrompt: return .prompt(try fastPrompt(context: context))
-        case .llmApple, .llmAzure: return try await complete(context: context)
+        case .llmApple, .llmAzure, .llmOpenAICompatible: return try await complete(context: context)
         case .outputText:
             guard let value = context.inputs.first else { throw WorkflowRuntimeError.nodeFailed }
             return value
@@ -165,7 +165,12 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
 
     private func complete(context: WorkflowNodeContext) async throws -> WorkflowNodeValue {
         guard case .prompt(let prompt) = context.inputs.first else { throw WorkflowRuntimeError.nodeFailed }
-        let type: LLMProviderType = context.node.kind == .llmAzure ? .azureFoundry : .appleIntelligence
+        let type: LLMProviderType
+        switch context.node.kind {
+        case .llmAzure: type = .azureFoundry
+        case .llmOpenAICompatible: type = .openAICompatible
+        default: type = .appleIntelligence
+        }
         guard let provider = context.configuration.providers[type] else { throw WorkflowRuntimeError.nodeFailed }
         let text: String
         let shouldValidateStructuredOutput = prompt.outputFormat == .json
