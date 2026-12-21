@@ -23,7 +23,8 @@ package final class DefaultLLMService: LLMService, Sendable {
 
     package init(
         logger: (any VoxLogger)? = nil,
-        azureFoundryConfig: LLMProviderConfig? = nil
+        azureFoundryConfig: LLMProviderConfig? = nil,
+        openAICompatibleConfig: OpenAICompatibleLLMConfig? = nil
     ) {
         self.logger = logger ?? NoopVoxLogger()
         let aiProvider = AppleIntelligenceProvider(logger: self.logger)
@@ -35,6 +36,14 @@ package final class DefaultLLMService: LLMService, Sendable {
                 logger: self.logger
             )
             providers[.azureFoundry] = azureProvider
+        }
+
+        if let openAIConfig = openAICompatibleConfig {
+            let openAIProvider = OpenAICompatibleLLMProvider(
+                config: openAIConfig,
+                logger: self.logger
+            )
+            providers[.openAICompatible] = openAIProvider
         }
 
         let initialState = State(providers: providers, currentProvider: aiProvider)

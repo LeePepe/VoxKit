@@ -6,6 +6,7 @@ import VoxSpeech
 
 public struct WorkflowExecutionConfiguration: Sendable {
     public let azureFoundryConfig: LLMProviderConfig?
+    public let openAICompatibleLLMConfig: OpenAICompatibleLLMConfig?
     public let whisperConfig: AzureWhisperConfig?
     public let realtimeConfig: AzureRealtimeTranscriptionConfig?
     public let volcengineRealtimeConfig: VolcengineRealtimeTranscriptionConfig?
@@ -17,13 +18,16 @@ public struct WorkflowExecutionConfiguration: Sendable {
     package let merger: (any TranscriptionMerger)?
     package let speechFactories: [NodeKindID: any SpeechSessionFactory]
 
-    public init(azureFoundryConfig: LLMProviderConfig? = nil, whisperConfig: AzureWhisperConfig? = nil,
+    public init(azureFoundryConfig: LLMProviderConfig? = nil,
+                openAICompatibleLLMConfig: OpenAICompatibleLLMConfig? = nil,
+                whisperConfig: AzureWhisperConfig? = nil,
                 realtimeConfig: AzureRealtimeTranscriptionConfig? = nil,
                 volcengineRealtimeConfig: VolcengineRealtimeTranscriptionConfig? = nil,
                 hintsProvider: any RecognitionHintsProviding = StaticRecognitionHintsProvider(),
                 logger: any VoxLogger = NoopVoxLogger(), telemetry: any VoxTelemetry = NoopVoxTelemetry(),
                 storageLocations: VoxStorageLocations? = nil) {
         self.azureFoundryConfig = azureFoundryConfig
+        self.openAICompatibleLLMConfig = openAICompatibleLLMConfig
         self.whisperConfig = whisperConfig
         self.realtimeConfig = realtimeConfig
         self.volcengineRealtimeConfig = volcengineRealtimeConfig
@@ -33,6 +37,7 @@ public struct WorkflowExecutionConfiguration: Sendable {
         self.storageLocations = storageLocations
         var providers: [LLMProviderType: any LLMProvider] = [.appleIntelligence: AppleIntelligenceProvider(logger: logger)]
         if let azureFoundryConfig { providers[.azureFoundry] = AzureFoundryProvider(config: azureFoundryConfig, logger: logger) }
+        if let openAICompatibleLLMConfig { providers[.openAICompatible] = OpenAICompatibleLLMProvider(config: openAICompatibleLLMConfig, logger: logger) }
         self.providers = providers
         self.merger = Self.makeMerger(providers: providers, logger: logger)
         speechFactories = [:]
@@ -43,6 +48,7 @@ public struct WorkflowExecutionConfiguration: Sendable {
                  hintsProvider: any RecognitionHintsProviding = StaticRecognitionHintsProvider(),
                  logger: any VoxLogger = NoopVoxLogger(), telemetry: any VoxTelemetry = NoopVoxTelemetry()) {
         azureFoundryConfig = nil
+        openAICompatibleLLMConfig = nil
         whisperConfig = nil
         realtimeConfig = nil
         volcengineRealtimeConfig = nil
@@ -57,7 +63,14 @@ public struct WorkflowExecutionConfiguration: Sendable {
 
     private static func makeMerger(providers: [LLMProviderType: any LLMProvider], logger: any VoxLogger) -> any TranscriptionMerger {
         let service = DefaultLLMService(providers: providers, logger: logger)
-        let provider: LLMProviderType = providers[.azureFoundry] == nil ? .appleIntelligence : .azureFoundry
+        let provider: LLMProviderType
+        if providers[.azureFoundry] != nil {
+            provider = .azureFoundry
+        } else if providers[.openAICompatible] != nil {
+            provider = .openAICompatible
+        } else {
+            provider = .appleIntelligence
+        }
         try? service.setProvider(LLMProviderConfig(providerType: provider, modelIdentifier: "workflow"))
         return LLMTranscriptionMerger(llmService: service, logger: logger)
     }

@@ -469,3 +469,46 @@ private struct CancellationHandler: WorkflowNodeHandler {
     for preset in [Preset.hybridAzure, Preset.appleSpeech] { try preset.speech.validate(); try preset.refine.validate() }
     #expect(Preset.default.id == "hybrid.azure")
 }
+
+@Test func testOpenAICompatibleWorkflowRoutingSupportsBatchAndStreamingRefinement() async throws {
+    let calls = WorkflowCalls()
+    let openAIProvider = WorkflowProvider(.openAICompatible, calls: calls, completionResult: "local refined")
+    let configuration = WorkflowExecutionConfiguration(
+        providers: [
+            .appleIntelligence: WorkflowProvider(.appleIntelligence, calls: calls, completionResult: "apple refined"),
+            .openAICompatible: openAIProvider,
+        ]
+    )
+    let runtime = WorkflowRuntime(configuration: configuration)
+    let preset = Preset.default.overriding([
+        "analysis.skip": "true",
+        "refine.provider": "openAICompatible",
+    ])
+    try preset.refine.validate()
+    #expect(preset.refine.nodes.contains { $0.kind == .llmOpenAICompatible })
+    #expect(NodeRegistry.builtIn.label(for: .llmOpenAICompatible) == .node("llm.openai.compatible"))
+    #expect(preset.exportedPipeline().refine == "openAICompatible")
+
+    let request = RefinementRequest(text: "synthetic input", customPrompt: "custom instruction")
+    let response = try await runtime.refine(request, preset: preset)
+    #expect(response.refinedText == "local refined")
+    #expect(calls.values.contains { $0.hasPrefix("openAICompatible:complete:") })
+
+    let chunks = try await Array(runtime.refineStreaming(request, preset: preset))
+    #expect(chunks == ["re", "fined"])
+    #expect(calls.values.contains { $0.hasPrefix("openAICompatible:stream:") })
+
+    let publicConfig = WorkflowExecutionConfiguration(
+        openAICompatibleLLMConfig: OpenAICompatibleLLMConfig(
+            baseURL: URL(string: "http://127.0.0.1:11434/v1")!,
+            model: "qwen3:4b"
+        )
+    )
+    #expect(publicConfig.openAICompatibleLLMConfig?.model == "qwen3:4b")
+    #expect(publicConfig.providers[.openAICompatible] is OpenAICompatibleLLMProvider)
+
+    let quickPreset = Preset.quickDictation.overriding(["refine.provider": "openAICompatible"])
+    try quickPreset.refine.validate()
+    #expect(quickPreset.refine.nodes.contains { $0.kind == .llmOpenAICompatible })
+    #expect(quickPreset.exportedPipeline().refine == "openAICompatible")
+}

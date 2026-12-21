@@ -120,6 +120,7 @@ public final class NodeRegistry: Sendable {
             .init(kind: .fastRefinePrompt, allowedEntries: refine, inputTypes: [.text], outputType: .prompt),
             .init(kind: .llmApple, allowedEntries: refine, inputTypes: [.prompt], outputType: .text),
             .init(kind: .llmAzure, allowedEntries: refine, inputTypes: [.prompt], outputType: .text),
+            .init(kind: .llmOpenAICompatible, allowedEntries: refine, inputTypes: [.prompt], outputType: .text),
             .init(kind: .outputText, allowedEntries: both, inputTypes: [.text], outputType: .text),
             .init(kind: .refineInput, allowedEntries: refine, outputType: .text),
         ]
@@ -147,6 +148,7 @@ public final class NodeRegistry: Sendable {
         case .fastRefinePrompt: return .node("refine.prompt.fast")
         case .llmApple: return .node("llm.apple")
         case .llmAzure: return .node("llm.azure")
+        case .llmOpenAICompatible: return .node("llm.openai.compatible")
         case .outputText: return .node("output.text")
         default: return nil
         }

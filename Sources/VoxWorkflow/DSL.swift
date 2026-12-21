@@ -77,8 +77,12 @@ public struct Preset: Sendable, Equatable, Codable {
             if let value = overrides["analysis.skip"] { params["analysis.skip"] = .string(value) }
             if let value = overrides["refine.provider"] { params["refine.provider"] = .string(value) }
             let kind: NodeKindID
-            if [.llmApple, .llmAzure].contains(node.kind), let provider = overrides["refine.provider"] {
-                kind = provider == "azureFoundry" ? .llmAzure : .llmApple
+            if [.llmApple, .llmAzure, .llmOpenAICompatible].contains(node.kind), let provider = overrides["refine.provider"] {
+                switch provider {
+                case "azureFoundry": kind = .llmAzure
+                case "openAICompatible": kind = .llmOpenAICompatible
+                default: kind = .llmApple
+                }
             } else { kind = node.kind }
             return NodeSpec(id: node.id, kind: kind, inputs: node.inputs, params: params,
                             onFailure: node.onFailure, concurrency: node.concurrency)
@@ -104,8 +108,14 @@ public struct Preset: Sendable, Equatable, Codable {
             guard let provider = node.params["analysis.\(key).provider"].flatMap(Self.stringValue) else { return nil }
             return (key, provider)
         }, uniquingKeysWith: { _, latest in latest })
-        let refineProvider = refine.nodes.first { $0.kind == .llmAzure || $0.kind == .llmApple }?.params["refine.provider"].flatMap(Self.stringValue)
-            ?? (refine.nodes.contains { $0.kind == .llmAzure } ? "azureFoundry" : "appleIntelligence")
+        let refineNode = refine.nodes.first { $0.kind == .llmAzure || $0.kind == .llmApple || $0.kind == .llmOpenAICompatible }
+        let defaultRefineProvider: String
+        switch refineNode?.kind {
+        case .llmAzure: defaultRefineProvider = "azureFoundry"
+        case .llmOpenAICompatible: defaultRefineProvider = "openAICompatible"
+        default: defaultRefineProvider = "appleIntelligence"
+        }
+        let refineProvider = refineNode?.params["refine.provider"].flatMap(Self.stringValue) ?? defaultRefineProvider
         var failure = "none"
         if speech.nodes.contains(where: { $0.kind == .speechAzureBatch }) && !batchConfigured { failure = "batch" }
         if hasRealtime && !realtimeConfigured { failure = "realtime" }

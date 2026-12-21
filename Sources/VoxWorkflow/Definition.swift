@@ -25,6 +25,7 @@ public struct NodeKindID: RawRepresentable, ExpressibleByStringLiteral, Codable,
     public static let fastRefinePrompt: Self = "refine.prompt.fast"
     public static let llmApple: Self = "llm.apple"
     public static let llmAzure: Self = "llm.azure"
+    public static let llmOpenAICompatible: Self = "llm.openai.compatible"
     public static let outputText: Self = "output.text"
 }
 

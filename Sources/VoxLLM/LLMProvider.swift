@@ -8,6 +8,8 @@ public enum LLMProviderType: String, CaseIterable, Sendable {
     case appleIntelligence
     /// Azure AI Foundry 远端模型
     case azureFoundry
+    /// 通用 OpenAI-compatible HTTP 网关（本地 Ollama / LM Studio / LiteLLM 或远端 HTTPS）
+    case openAICompatible
 }
 
 /// LLM 提供者配置
