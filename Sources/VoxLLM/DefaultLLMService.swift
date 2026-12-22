@@ -77,10 +77,14 @@ package final class DefaultLLMService: LLMService, Sendable {
     }
 
     private func collectToString(
-        from stream: AsyncThrowingStream<String, Error>
+        from stream: AsyncThrowingStream<String, Error>,
+        isCumulative: Bool
     ) async throws -> String {
-        let chunks = try await Array(stream)
-        return chunks.joined()
+        var accumulator = RefinementStreamAccumulator(mode: isCumulative ? .cumulative : .delta)
+        for try await chunk in stream {
+            accumulator.append(chunk)
+        }
+        return accumulator.text
     }
 
     // MARK: - LLMService
@@ -255,8 +259,11 @@ package final class DefaultLLMService: LLMService, Sendable {
     // MARK: - 通用文本完成
 
     package func complete(prompt: String) async throws -> String {
-        let stream = try await completeStreaming(prompt: prompt)
-        return try await collectToString(from: stream)
+        guard let provider = currentProvider else {
+            throw VoxKitError.llmProviderNotConfigured
+        }
+        let stream = try await provider.completeStreaming(prompt: prompt)
+        return try await collectToString(from: stream, isCumulative: provider.streamingChunksAreCumulative)
     }
 
     package func completeStreaming(prompt: String) async throws -> AsyncThrowingStream<String, Error> {
@@ -312,10 +319,25 @@ package final class DefaultLLMService: LLMService, Sendable {
                 do {
                     if shouldValidate {
                         var accumulator = RefinementStreamAccumulator(mode: provider.streamingChunksAreCumulative ? .cumulative : .delta)
-                        for try await chunk in stream { accumulator.append(chunk) }
-                        continuation.yield(RefinementOutputValidator().validated(accumulator.text, raw: request.text))
+                        for try await chunk in stream {
+                            try Task.checkCancellation()
+                            accumulator.append(chunk)
+                        }
+                        try Task.checkCancellation()
+                        let validated = RefinementOutputValidator().validated(accumulator.text, raw: request.text)
+                        if !validated.isEmpty { continuation.yield(validated) }
                     } else {
-                        for try await chunk in stream { continuation.yield(chunk) }
+                        var accumulator = RefinementStreamAccumulator(mode: provider.streamingChunksAreCumulative ? .cumulative : .delta)
+                        var lastEmittedSnapshot: String?
+                        for try await chunk in stream {
+                            try Task.checkCancellation()
+                            accumulator.append(chunk)
+                            let snapshot = accumulator.text
+                            if !snapshot.isEmpty && snapshot != lastEmittedSnapshot {
+                                lastEmittedSnapshot = snapshot
+                                continuation.yield(snapshot)
+                            }
+                        }
                     }
                     logger.log(.info, "流式文本优化完成", fields: [])
                     continuation.finish()

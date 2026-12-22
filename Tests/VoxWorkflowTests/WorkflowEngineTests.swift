@@ -46,7 +46,7 @@ import VoxSpeech
     #expect(calls.values.contains("appleIntelligence:complete:custom instruction\n\n原文：synthetic input"))
     for step in AnalysisStep.allCases { #expect(calls.values.contains("appleIntelligence:\(step.rawValue):synthetic input:kept:en")) }
     let chunks = try await Array(runtime.refineStreaming(request, preset: .appleSpeech))
-    #expect(chunks == ["re", "fined"])
+    #expect(chunks == ["re", "refined"])
 }
 
 @Test func testQuickDictationAndFallbackChainRoundTrip() throws {
@@ -189,7 +189,7 @@ import VoxSpeech
     #expect(response.refinedText == "plain corrected")
 
     let chunks = try await Array(runtime.refineStreaming(request, preset: .quickDictation))
-    #expect(chunks == ["re", "fined"])
+    #expect(chunks == ["re", "refined"])
     #expect(calls.values.contains { $0.contains("Keep the output plain") && !$0.contains("输出严格 JSON") })
 }
 
@@ -495,7 +495,7 @@ private struct CancellationHandler: WorkflowNodeHandler {
     #expect(calls.values.contains { $0.hasPrefix("openAICompatible:complete:") })
 
     let chunks = try await Array(runtime.refineStreaming(request, preset: preset))
-    #expect(chunks == ["re", "fined"])
+    #expect(chunks == ["re", "refined"])
     #expect(calls.values.contains { $0.hasPrefix("openAICompatible:stream:") })
 
     let publicConfig = WorkflowExecutionConfiguration(

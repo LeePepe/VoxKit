@@ -176,16 +176,23 @@ package struct BuiltInWorkflowNodeHandler: WorkflowNodeHandler {
         let shouldValidateStructuredOutput = prompt.outputFormat == .json
         if context.node.params["streaming"] == .bool(true) {
             var accumulator = RefinementStreamAccumulator(mode: provider.streamingChunksAreCumulative ? .cumulative : .delta)
+            var lastEmittedSnapshot: String?
             for try await chunk in try await provider.completeStreaming(prompt: prompt.text) {
                 try Task.checkCancellation()
                 accumulator.append(chunk)
-                if !shouldValidateStructuredOutput { context.emit(.refinedChunk(chunk)) }
+                if !shouldValidateStructuredOutput {
+                    let snapshot = accumulator.text
+                    if !snapshot.isEmpty && snapshot != lastEmittedSnapshot {
+                        lastEmittedSnapshot = snapshot
+                        context.emit(.refinedChunk(snapshot))
+                    }
+                }
             }
             try Task.checkCancellation()
             text = accumulator.text
             if shouldValidateStructuredOutput {
                 let validated = RefinementOutputValidator().validated(accumulator.text, raw: prompt.request.text)
-                context.emit(.refinedChunk(validated))
+                if !validated.isEmpty { context.emit(.refinedChunk(validated)) }
             }
         } else { text = try await provider.complete(prompt: prompt.text) }
         try Task.checkCancellation()

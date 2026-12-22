@@ -117,6 +117,11 @@ public final class WorkflowRuntime: Sendable {
         throw WorkflowRuntimeError.nodeFailed
     }
 
+    /// Streams cumulative refinement text snapshots for the given request.
+    ///
+    /// Regardless of whether the underlying `LLMProvider` emits token deltas or cumulative
+    /// snapshots, each element yielded by the returned stream is a non-empty cumulative
+    /// snapshot of the refined text so far.
     public func refineStreaming(_ request: RefinementRequest, preset: Preset = .default) async throws -> AsyncThrowingStream<String, Error> {
         configuration.logger.info("开始流式文本优化", fields: [.int("text_length", request.text.count)])
         let nodes = preset.refine.nodes.map { node in

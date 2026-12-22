@@ -37,7 +37,7 @@ final class LLMGoldenTraceTests: XCTestCase {
             } else {
                 let chunks = try await Array(runtime.refineStreaming(request, preset: preset))
                 XCTAssertEqual(chunks, expected["chunks"] as? [String])
-                XCTAssertEqual(chunks.joined(), expected["refinedText"] as? String)
+                XCTAssertEqual(chunks.last, expected["refinedText"] as? String)
             }
             XCTAssertEqual(normalizedStepCalls(calls.values.map(\.json)), normalizedStepCalls(try XCTUnwrap(expected["calls"] as? [[String: Any]])))
             XCTAssertEqual(logger.messages, expected["logs"] as? [String])
@@ -123,7 +123,7 @@ final class LLMGoldenTraceTests: XCTestCase {
             var chunks: [String] = []
             for try await chunk in try await service.refineStreaming(request) { chunks.append(chunk) }
             trace["chunks"] = chunks
-            trace["refinedText"] = chunks.joined()
+            trace["refinedText"] = chunks.last ?? ""
         }
         assertIntraProviderOrder(calls.values)
         trace["calls"] = calls.normalized.map(\.json)
