@@ -99,6 +99,36 @@ final class StageProviderSnapshotTests: XCTestCase {
         XCTAssertEqual(chunks, ["plain corrected"])
     }
 
+    func testDefaultLLMServiceRefineStreamingAccumulatesDeltaAndCumulativeChunksConsistently() async throws {
+        let deltaProvider = FakeStageProvider(
+            type: .openAICompatible,
+            streamingChunks: ["", "今天", "", "天气", "很好", "。"],
+            cumulativeStreaming: false
+        )
+        let deltaService = DefaultLLMService(providers: [.openAICompatible: deltaProvider])
+        try deltaService.setProvider(.init(providerType: .openAICompatible, modelIdentifier: "fixture"))
+        deltaService.setSkipContentAnalysis(true)
+
+        let deltaChunks = try await Array(deltaService.refineStreaming(.init(text: "今天天气很好")))
+        XCTAssertEqual(deltaChunks, ["今天", "今天天气", "今天天气很好", "今天天气很好。"])
+        XCTAssertEqual(deltaChunks.last, "今天天气很好。")
+
+        let cumulativeProvider = FakeStageProvider(
+            type: .appleIntelligence,
+            streamingChunks: ["", "今天", "今天", "今天天气", "今天天气很好。"],
+            cumulativeStreaming: true
+        )
+        let cumulativeService = DefaultLLMService(providers: [.appleIntelligence: cumulativeProvider])
+        cumulativeService.setSkipContentAnalysis(true)
+
+        let cumulativeChunks = try await Array(cumulativeService.refineStreaming(.init(text: "今天天气很好")))
+        XCTAssertEqual(cumulativeChunks, ["今天", "今天天气", "今天天气很好。"])
+        XCTAssertEqual(cumulativeChunks.last, "今天天气很好。")
+
+        let cumulativeComplete = try await cumulativeService.complete(prompt: "prompt")
+        XCTAssertEqual(cumulativeComplete, "今天天气很好。")
+    }
+
     func testIntentAndToneUseIndependentlySelectedProviders() async throws {
         let apple = FakeStageProvider(type: .appleIntelligence)
         let azure = FakeStageProvider(type: .azureFoundry)
@@ -120,16 +150,31 @@ private final class FakeStageProvider: LLMProvider, Sendable {
     private let gate: FakeAnalysisGate?
     var providerType: LLMProviderType { config.providerType }
     var isAvailable: Bool { true }
+    var streamingChunksAreCumulative: Bool { cumulativeStreaming }
     var steps: Set<AnalysisStep> { captured.withLock { $0 } }
     private let completionResult: String
-    init(type: LLMProviderType, gate: FakeAnalysisGate? = nil, completionResult: String? = nil) {
+    private let streamingChunks: [String]?
+    private let cumulativeStreaming: Bool
+    init(
+        type: LLMProviderType,
+        gate: FakeAnalysisGate? = nil,
+        completionResult: String? = nil,
+        streamingChunks: [String]? = nil,
+        cumulativeStreaming: Bool = false
+    ) {
         config = .init(providerType: type, modelIdentifier: "fixture")
         self.gate = gate
         self.completionResult = completionResult ?? type.rawValue
+        self.streamingChunks = streamingChunks
+        self.cumulativeStreaming = cumulativeStreaming
     }
     func complete(prompt: String) async throws -> String { completionResult }
     func completeStreaming(prompt: String) async throws -> AsyncThrowingStream<String, Error> {
-        AsyncThrowingStream { $0.yield(completionResult); $0.finish() }
+        let chunks = streamingChunks ?? [completionResult]
+        return AsyncThrowingStream { continuation in
+            for chunk in chunks { continuation.yield(chunk) }
+            continuation.finish()
+        }
     }
     func analyze(_ request: AnalysisRequest, steps: Set<AnalysisStep>) async throws -> PartialAnalysis {
         captured.withLock { $0.formUnion(steps) }

@@ -560,6 +560,41 @@ final class OpenAICompatibleLLMProviderTests: XCTestCase {
         XCTAssertEqual(collected, "你好。")
     }
 
+    func testStreamingIgnoresReasoningContentEmptyDeltasLeadingWhitespaceAndPreservesTrailingPunctuation() async throws {
+        MockURLProtocol.handler = { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "text/event-stream"]
+            )!
+            let lines = [
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"先思考一下\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"   \\n\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"  今天\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"天气\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"很好\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"。\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ]
+            return .chunks(response, lines.map { Data($0.utf8) }, delayNs: 0)
+        }
+
+        let config = OpenAICompatibleLLMConfig(
+            baseURL: URL(string: "http://127.0.0.1:11434/v1")!,
+            model: "qwen3:4b"
+        )
+        let provider = OpenAICompatibleLLMProvider(config: config, session: makeSession())
+        let stream = try await provider.completeStreaming(prompt: "今天天气很好")
+        var chunks: [String] = []
+        for try await chunk in stream {
+            chunks.append(chunk)
+        }
+        XCTAssertEqual(chunks, ["今天", "天气", "很好", "。"])
+        XCTAssertEqual(chunks.joined(), "今天天气很好。")
+    }
+
     // MARK: - Error Mapping & Privacy
 
     func testHTTPAndTransportErrorMappingDoesNotLeakBodyOrSecret() async throws {
