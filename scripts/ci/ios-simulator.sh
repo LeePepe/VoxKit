@@ -12,13 +12,28 @@ def runtime_version(key):
     m = re.search(r"iOS-([0-9]+(?:-[0-9]+)*)$", key)
     return tuple(int(part) for part in m.group(1).split("-")) if m else ()
 runtimes = sorted((k for k in devices if "iOS-" in k), key=runtime_version, reverse=True)
-os_match = re.search(r"(?:^|,)OS=([0-9]+(?:\.[0-9]+)*)(?:,|$)", sys.argv[1])
-requested_os = tuple(int(part) for part in os_match.group(1).split(".")) if os_match else None
-name_match = re.search(r"(?:^|,)name=([^,]+)(?:,|$)", sys.argv[1])
-requested_name = name_match.group(1).strip() if name_match else None
+requested_os = None
+requested_os_raw = None
+requested_name = None
+for token in sys.argv[1].split(","):
+    part = token.strip()
+    if "=" not in part:
+        continue
+    key, value = (item.strip() for item in part.split("=", 1))
+    if key == "OS":
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", value):
+            sys.stderr.write(f"[ios] invalid OS destination constraint: {value!r}\n")
+            raise SystemExit(1)
+        requested_os_raw = value
+        requested_os = tuple(int(seg) for seg in value.split("."))
+    elif key == "name":
+        if not value:
+            sys.stderr.write("[ios] empty name destination constraint\n")
+            raise SystemExit(1)
+        requested_name = value
 candidate_runtimes = [r for r in runtimes if runtime_version(r) == requested_os] if requested_os else runtimes
 if requested_os and not candidate_runtimes:
-    sys.stderr.write(f"[ios] no available iOS simulator runtime matches OS={os_match.group(1)}\n")
+    sys.stderr.write(f"[ios] no available iOS simulator runtime matches OS={requested_os_raw}\n")
     raise SystemExit(1)
 if requested_name:
     for runtime in candidate_runtimes:
@@ -27,8 +42,8 @@ if requested_name:
                 print(device["udid"]); raise SystemExit
     sys.stderr.write(f"[ios] no available iOS simulator matches name={requested_name}\n")
     raise SystemExit(1)
-for exact in (True, False):
-    for runtime in candidate_runtimes:
+for runtime in candidate_runtimes:
+    for exact in (True, False):
         for device in devices[runtime]:
             name = device.get("name", "")
             if device.get("isAvailable", True) and (name == "iPhone 17" if exact else name.startswith("iPhone")):
