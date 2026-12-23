@@ -9,7 +9,7 @@
 
 ## Protocol
 
-Follow LeePepe/shared-ci@b97433c8185ac6c7a00c981eaaff5fed2d243e9d/ai/agent-protocol.md (https://github.com/LeePepe/shared-ci/blob/b97433c8185ac6c7a00c981eaaff5fed2d243e9d/ai/agent-protocol.md).
+Follow LeePepe/shared-ci@25177317fce216e4471980d0f375a67de05b4148/ai/agent-protocol.md (https://github.com/LeePepe/shared-ci/blob/25177317fce216e4471980d0f375a67de05b4148/ai/agent-protocol.md).
 
 ## Verify
 
@@ -35,7 +35,7 @@ Follow LeePepe/shared-ci@b97433c8185ac6c7a00c981eaaff5fed2d243e9d/ai/agent-proto
 
 ## Dependencies
 
-- `shared-ci` `b97433c8185ac6c7a00c981eaaff5fed2d243e9d` — https://github.com/LeePepe/shared-ci/blob/b97433c8185ac6c7a00c981eaaff5fed2d243e9d/ai/
+- `shared-ci` `25177317fce216e4471980d0f375a67de05b4148` — https://github.com/LeePepe/shared-ci/blob/25177317fce216e4471980d0f375a67de05b4148/ai/
 
 ## Delivery
 
