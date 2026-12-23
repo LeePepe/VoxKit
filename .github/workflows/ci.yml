@@ -13,9 +13,13 @@ concurrency:
   cancel-in-progress: true
 jobs:
   quality:
-    uses: LeePepe/shared-ci/.github/workflows/quality.yml@b97433c8185ac6c7a00c981eaaff5fed2d243e9d
+    uses: LeePepe/shared-ci/.github/workflows/quality.yml@25177317fce216e4471980d0f375a67de05b4148
     with:
-      runs-on: self-hosted
+      runs-on: ci-light
+      meta-runs-on: ci-light
+      verify-runs-on: ci-light
+      build-runs-on: ci-light
+      test-runs-on: sim-heavy
       changed-only: true
       setup-command: command -v gitleaks >/dev/null 2>&1 || brew install gitleaks
       verify-command: trap 'rm -rf .build' EXIT; scripts/verify --policy

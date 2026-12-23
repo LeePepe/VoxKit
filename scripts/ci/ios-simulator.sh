@@ -68,8 +68,13 @@ elif [[ -n "${RUNNER_TEMP:-}" ]]; then
   derived_data_dir="$(mktemp -d "${RUNNER_TEMP%/}/voxkit-ios-dd.XXXXXX")"
   set -- "$@" -derivedDataPath "$derived_data_dir"
 fi
-"$@" \
+set -- "$@" \
   -only-testing:VoxCoreTests -only-testing:VoxRefineTests -only-testing:VoxLLMTests \
   -only-testing:VoxSpeechTests -only-testing:VoxSpeechWhisperKitTests \
   -only-testing:VoxWorkflowTests -only-testing:CanaryTests -only-testing:GoldenTraceTests \
   -skipMacroValidation CODE_SIGNING_ALLOWED=NO
+if command -v ci-heavy-lock >/dev/null 2>&1; then
+  ci-heavy-lock --pool sim --slots 1 -- "$@"
+else
+  "$@"
+fi

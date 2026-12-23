@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root="$(git rev-parse --show-toplevel)"; cd "$root"
-pin=b97433c8185ac6c7a00c981eaaff5fed2d243e9d
+pin=25177317fce216e4471980d0f375a67de05b4148
 shared_ci="${SHARED_CI:-$root/.shared-ci}"
 provider_git() (
   for name in $(git rev-parse --local-env-vars); do unset "$name"; done
