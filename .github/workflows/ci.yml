@@ -15,9 +15,9 @@ jobs:
   quality:
     uses: LeePepe/shared-ci/.github/workflows/quality.yml@b97433c8185ac6c7a00c981eaaff5fed2d243e9d
     with:
-      runs-on: macos-26
+      runs-on: self-hosted
       changed-only: true
-      setup-command: if [ -d /Applications/Xcode_26.2.app ]; then sudo xcode-select -s /Applications/Xcode_26.2.app; fi; brew list gitleaks >/dev/null 2>&1 || brew install gitleaks
-      verify-command: scripts/verify --policy
-      build-command: swift build
-      test-command: VOXKIT_IOS_DESTINATION="platform=iOS Simulator,name=iPhone 17,OS=26.2" scripts/verify --selected && VOXKIT_IOS_DESTINATION="platform=iOS Simulator,name=iPhone 17,OS=26.2" scripts/verify --ios
+      setup-command: command -v gitleaks >/dev/null 2>&1 || brew install gitleaks
+      verify-command: trap 'rm -rf .build' EXIT; scripts/verify --policy
+      build-command: scratch="$(mktemp -d "${RUNNER_TEMP:-/tmp}/voxkit-build.XXXXXX")"; trap 'rm -rf "$scratch"' EXIT; swift build --scratch-path "$scratch"
+      test-command: trap 'rm -rf .build' EXIT; VOXKIT_IOS_DESTINATION="platform=iOS Simulator,name=iPhone 17" scripts/verify --selected && VOXKIT_IOS_DESTINATION="platform=iOS Simulator,name=iPhone 17" scripts/verify --ios
